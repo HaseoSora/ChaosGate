@@ -3,7 +3,7 @@
   "Name": "Example Plugin",
   "Author": "ChaosGate",
   "Version": "1.0.0",
-  "Description": "A session clock to start your own plugin from: a window you can drag, a toggle key, a settings page and saved settings.",
+  "Description": "A session clock. Start your own plugin from it.",
   "Assembly": "ExamplePlugin.dll",
   "Tags": [
     "example",

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -22,7 +23,20 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
     public PluginLoadContext(string name, string dir) : base(name, isCollectible: true) => _dir = dir;
 
     private readonly List<GameTexture> _textures = new();
-    internal void Track(GameTexture t) { lock (_textures) _textures.Add(t); }
+    private bool _released;
+
+    // False once the plugin's textures were released: a worker that creates one after unload must dispose it.
+    internal bool Track(GameTexture t)
+    {
+        lock (_textures)
+        {
+            if (_released)
+                return false;
+            _textures.Add(t);
+            return true;
+        }
+    }
+
     internal void Forget(GameTexture t) { lock (_textures) _textures.Remove(t); }
 
     // Frees what the plugin did not dispose; returns how many were left.
@@ -31,6 +45,7 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
         GameTexture[] left;
         lock (_textures)
         {
+            _released = true;
             left = _textures.ToArray();
             _textures.Clear();
         }
@@ -58,6 +73,40 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
     }
 }
 
+// One load of a plugin as the window thread sees it. Counted, not locked: the render thread holds the ImGui lock a handler may need.
+internal sealed class PluginSession
+{
+    public readonly PluginContext Context;
+    private int _inFlight, _stopping;
+    public int Faults;
+    public volatile Exception? Fault;
+
+    public PluginSession(PluginContext context) => Context = context;
+
+    public bool TryEnter()
+    {
+        Interlocked.Increment(ref _inFlight);
+        if (Volatile.Read(ref _stopping) == 0)
+            return true;
+        Interlocked.Decrement(ref _inFlight);
+        return false;
+    }
+
+    public void Exit() => Interlocked.Decrement(ref _inFlight);
+
+    // Interlocked on both sides: a handler either sees the flag or is counted. True when none is running.
+    public bool Stop()
+    {
+        Interlocked.Exchange(ref _stopping, 1);
+        return Idle;
+    }
+
+    public bool Idle => Interlocked.CompareExchange(ref _inFlight, 0, 0) == 0;
+}
+
+// A plugin removed from its entry whose Dispose waits until no window message handler is running.
+internal sealed record RetiredPlugin(string Name, IChaosPlugin Instance, PluginContext? Context, PluginLoadContext? Alc, PluginSession? Session);
+
 internal sealed class PluginEntry
 {
     private PluginManifest? _installed, _available, _last;
@@ -72,13 +121,22 @@ internal sealed class PluginEntry
     public PluginLoadContext? Context;
     public IChaosPlugin? Instance;
     public PluginContext? PluginContext;
+    public volatile PluginSession? Session;
+    // Hash of the installed files at the last load attempt, successful or not.
     public string LoadedHash = "";
+    // Hash of the plugins-available folder at the last auto-update attempt; a failed update is retried only after it changes.
+    public string TriedAvailableHash = "";
+    public bool RetryUpdate;
     public string? Error;
+    public string? InstallError;
     public bool SettingsOpen;
     public double DrawMs;
+    public bool StackWarned;
 
     public bool Loaded => Instance != null;
-    public bool UpdateAvailable => Installed != null && Available != null && Available.ParsedVersion > Installed.ParsedVersion;
+    private bool Newer => Installed != null && Available != null && Available.ParsedVersion > Installed.ParsedVersion;
+    public bool UpdateAvailable => Newer && PluginManager.Accepts(Available!.ApiLevel);
+    public bool UpdateBlocked => Newer && !PluginManager.Accepts(Available!.ApiLevel);
 }
 
 internal static class PluginManager
@@ -93,10 +151,23 @@ internal static class PluginManager
 
 // Never reuse a level number: an older ChaosGate that accepted it would load a plugin it cannot run.
 #if CHAOSGATE_EXT
-    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9 };
 #else
-    private static readonly int[] ApiLevels = { 1, 3, 5, 7 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9 };
 #endif
+
+    // First ChaosGate version that accepted each level. 2 and 4 are retired.
+    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4" };
+
+    public static bool Accepts(int level) => ApiLevels.Contains(level);
+
+    public static string? Since(int level) => LevelSince.GetValueOrDefault(level);
+
+    // Completes a sentence that starts with "This plugin" or "Version X".
+    public static string Refusal(int level) =>
+        level > LevelSince.Keys.Max() ? $"needs a newer ChaosGate (this one is {Host.Version})"
+        : LevelSince.ContainsKey(level) ? "is not supported by this ChaosGate build"
+        : "was made for an older ChaosGate";
 
     public static string InstalledRoot => Path.Combine(Host.HomeDir, "plugins");
     public static string AvailableRoot => Path.Combine(Host.AppDir, "plugins-available");
@@ -108,13 +179,14 @@ internal static class PluginManager
         Directory.CreateDirectory(InstalledRoot);
         Rescan();
         // Versions published while the game was closed never raise a watcher event.
+        var attempted = new HashSet<PluginEntry>();
         if (State.AutoUpdate)
             foreach (var e in Entries.Values.Where(e => e.UpdateAvailable).ToList())
             {
-                Host.Log($"auto-updating {e.InternalName} {e.Installed!.Version} -> {e.Available!.Version}");
-                Install(e);
+                attempted.Add(e);
+                AutoUpdate(e);
             }
-        foreach (var e in Entries.Values.Where(e => !e.Loaded && e.Installed != null && State.Enabled.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase)).ToList())
+        foreach (var e in Entries.Values.Where(e => !e.Loaded && !attempted.Contains(e) && e.Installed != null && IsEnabled(e)).ToList())
             Load(e);
         Watch(InstalledRoot);
         Watch(AvailableRoot);
@@ -125,13 +197,28 @@ internal static class PluginManager
         if (!Directory.Exists(root))
             return;
         var w = new FileSystemWatcher(root) { IncludeSubdirectories = true, NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.DirectoryName };
-        FileSystemEventHandler mark = (_, _) => Interlocked.Exchange(ref _dirtySince, Environment.TickCount64);
+        // Install's own .new/.old staging folders must not trigger another round.
+        FileSystemEventHandler mark = (_, a) =>
+        {
+            if (!IsStaging(root, a.FullPath))
+                Interlocked.Exchange(ref _dirtySince, Environment.TickCount64);
+        };
         w.Changed += mark;
         w.Created += mark;
         w.Deleted += mark;
-        w.Renamed += (_, _) => Interlocked.Exchange(ref _dirtySince, Environment.TickCount64);
+        w.Renamed += (_, a) =>
+        {
+            if (!IsStaging(root, a.FullPath) && !IsStaging(root, a.OldFullPath))
+                Interlocked.Exchange(ref _dirtySince, Environment.TickCount64);
+        };
         w.EnableRaisingEvents = true;
         Watchers.Add(w);
+    }
+
+    private static bool IsStaging(string root, string path)
+    {
+        var top = Path.GetRelativePath(root, path).Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+        return top.EndsWith(".new", StringComparison.OrdinalIgnoreCase) || top.EndsWith(".old", StringComparison.OrdinalIgnoreCase);
     }
 
     // Render thread, once per frame. Waits for writes to settle before acting.
@@ -144,13 +231,12 @@ internal static class PluginManager
         Rescan();
         foreach (var e in Entries.Values.ToList())
         {
-            if (e.UpdateAvailable && State.AutoUpdate)
+            // A failed update (for example one copied while its files were still being written) is retried
+            // only once the plugin source changes again.
+            if (State.AutoUpdate && e.Available != null && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
+                && Hash(e.Available) != e.TriedAvailableHash)
             {
-                var from = e.Installed!.Version;
-                Host.Log($"auto-updating {e.InternalName} {from} -> {e.Available!.Version}");
-                Install(e);
-                if (e.Error == null)
-                    Notifications.Add("Plugin updated", $"{e.Display.Name} {from} -> {e.Display.Version}", NotifyKind.Success);
+                AutoUpdate(e);
             }
             else if (e.Loaded && State.HotReload && e.Installed != null && Hash(e.Installed) != e.LoadedHash)
             {
@@ -158,7 +244,26 @@ internal static class PluginManager
                 Unload(e);
                 Load(e);
             }
+            else if (!e.Loaded && e.Error != null && e.Installed != null && State.HotReload && IsEnabled(e) && Hash(e.Installed) != e.LoadedHash)
+            {
+                Host.Log($"retrying {e.InternalName}: its files changed");
+                Load(e);
+            }
         }
+    }
+
+    private static void AutoUpdate(PluginEntry e)
+    {
+        var from = e.Installed?.Version ?? "none";
+        var to = e.Available!.Version;
+        Host.Log($"auto-updating {e.InternalName} {from} -> {to}");
+        e.TriedAvailableHash = Hash(e.Available);
+        var installed = Install(e);
+        e.RetryUpdate = !installed || e.Error != null;
+        if (!e.RetryUpdate)
+            Notifications.Add("Plugin updated", $"{e.Display.Name} {from} -> {to}", NotifyKind.Success);
+        else
+            Notifications.Add("Plugin update failed", $"{e.Display.Name} {to}: {e.InstallError ?? e.Error}", NotifyKind.Error);
     }
 
     public static void Rescan()
@@ -212,17 +317,25 @@ internal static class PluginManager
         if (enabled)
             State.Enabled.Add(e.InternalName);
         SaveState();
-        if (enabled && !e.Loaded)
-            Load(e);
-        else if (!enabled && e.Loaded)
+        if (enabled)
+        {
+            if (!e.Loaded)
+                Load(e);
+            return;
+        }
+        e.SettingsOpen = false;
+        if (e.Loaded)
             Unload(e);
+        e.Error = null;
     }
 
-    public static void Install(PluginEntry e)
+    // True when the plugin source was copied in. Copy errors go to InstallError, load errors to Error.
+    public static bool Install(PluginEntry e)
     {
         if (e.Available == null)
-            return;
+            return false;
         var wasLoaded = e.Loaded;
+        var ok = false;
         Unload(e);
         var target = Path.Combine(InstalledRoot, e.Available.InternalName);
         try
@@ -257,19 +370,23 @@ internal static class PluginManager
                 Host.Log($"{e.InternalName}: old copy left in {old}: {ex.Message}");
             }
             e.Error = null;
+            e.InstallError = null;
+            ok = true;
         }
         catch (Exception ex)
         {
-            e.Error = "install failed: " + ex.Message;
-            Host.Log($"{e.InternalName}: {e.Error}");
+            e.InstallError = "Install failed: " + ex.Message;
+            Host.Log($"{e.InternalName}: {e.InstallError}");
         }
         Rescan();
         if (e.Installed != null && (wasLoaded || IsEnabled(e)))
             Load(e);
+        return ok;
     }
 
     public static void Uninstall(PluginEntry e)
     {
+        e.SettingsOpen = false;
         Unload(e);
         State.Enabled.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         SaveState();
@@ -278,6 +395,7 @@ internal static class PluginManager
             if (e.Installed != null)
                 Directory.Delete(e.Installed.Directory, true);
             e.Error = null;
+            e.InstallError = null;
         }
         catch (Exception ex)
         {
@@ -291,9 +409,11 @@ internal static class PluginManager
         var m = e.Installed;
         if (m == null || e.Loaded)
             return;
-        if (!ApiLevels.Contains(m.ApiLevel))
+        e.LoadedHash = Hash(m);
+        if (!Accepts(m.ApiLevel))
         {
-            e.Error = $"needs API level {m.ApiLevel}; this ChaosGate provides {string.Join(", ", ApiLevels)}";
+            e.Error = $"This plugin {Refusal(m.ApiLevel)}.";
+            Host.Log($"{m.InternalName}: not loaded, API level {m.ApiLevel} is not accepted");
             return;
         }
         PluginLoadContext? alc = null;
@@ -310,8 +430,9 @@ internal static class PluginManager
             e.Context = alc;
             e.Instance = instance;
             e.PluginContext = ctx;
-            e.LoadedHash = Hash(m);
+            e.Session = new PluginSession(ctx);
             e.Error = null;
+            e.StackWarned = false;
             Host.Log($"loaded {m.InternalName} {m.Version}");
         }
         catch (Exception ex)
@@ -329,32 +450,118 @@ internal static class PluginManager
     {
         if (e.Instance == null)
             return;
-        try { e.PluginContext?.Memory.Release(); }
-        catch (Exception ex) { Host.Log($"{e.InternalName}: memory release threw: {ex.Message}"); }
-        try { e.Instance.Dispose(); }
-        catch (Exception ex) { Host.Log($"{e.InternalName}: Dispose threw: {ex.Message}"); }
-        try
-        {
-            var left = e.Context?.ReleaseTextures() ?? 0;
-            if (left > 0)
-                Host.Log($"{e.InternalName}: freed {left} texture(s) it did not dispose");
-        }
-        catch (Exception ex) { Host.Log($"{e.InternalName}: texture release threw: {ex.Message}"); }
+        var retired = new RetiredPlugin(e.InternalName, e.Instance, e.PluginContext, e.Context, e.Session);
         e.Instance = null;
         e.PluginContext = null;
-        e.SettingsOpen = false;
-        e.Context?.Unload();
         e.Context = null;
+        e.Session = null;
         Publish();
-        Host.Log($"unloaded {e.InternalName}");
+        // No handler starts after Stop. One still running finishes first, without the render thread waiting for it.
+        if (retired.Session == null || retired.Session.Stop())
+        {
+            Finish(retired);
+            return;
+        }
+        Host.Log($"{retired.Name}: a window message handler is still running; unload finishes on a later frame");
+        Retiring.Add(retired);
+    }
+
+    private static readonly List<RetiredPlugin> Retiring = new();
+
+    // Render thread, once per frame.
+    public static void FinishRetired()
+    {
+        for (var i = Retiring.Count - 1; i >= 0; i--)
+        {
+            if (Retiring[i].Session?.Idle == false)
+                continue;
+            var r = Retiring[i];
+            Retiring.RemoveAt(i);
+            Finish(r);
+        }
+    }
+
+    private static void Finish(RetiredPlugin r)
+    {
+        // Dispose first, so anything the plugin's own workers apply during Dispose is still released.
+        try { r.Instance.Dispose(); }
+        catch (Exception ex) { Host.Log($"{r.Name}: Dispose threw: {ex.Message}"); }
+        try { r.Context?.Memory.Release(); }
+        catch (Exception ex) { Host.Log($"{r.Name}: memory release threw: {ex.Message}"); }
+        try
+        {
+            var left = r.Alc?.ReleaseTextures() ?? 0;
+            if (left > 0)
+                Host.Log($"{r.Name}: freed {left} texture(s) it did not dispose");
+        }
+        catch (Exception ex) { Host.Log($"{r.Name}: texture release threw: {ex.Message}"); }
+        r.Alc?.Unload();
+        Host.Log($"unloaded {r.Name}");
     }
 
     public static void Fault(PluginEntry e, Exception ex)
     {
-        Host.Log($"{e.InternalName}: disabled after an error: {ex}");
+        Host.Log($"{e.InternalName}: stopped after an error: {ex}");
+        e.SettingsOpen = false;
         Unload(e);
-        e.Error = "stopped after an error: " + ex.Message;
+        e.Error = "Stopped after an error: " + ex.Message;
         Notifications.Add("Plugin stopped", $"{e.Display.Name}: {ex.Message}", NotifyKind.Error);
+    }
+
+    // Name of the plugin whose code is on the exception's stack, for errors raised on plugin threads.
+    public static string? OwnerOf(Exception? ex)
+    {
+        for (var x = ex; x != null; x = x.InnerException)
+            foreach (var f in new StackTrace(x, false).GetFrames())
+                if (f.GetMethod()?.DeclaringType?.Assembly is { } asm && AssemblyLoadContext.GetLoadContext(asm) is PluginLoadContext ctx)
+                    return ctx.Name is { } n && n.StartsWith("plugin:", StringComparison.Ordinal) ? n[7..] : ctx.Name;
+        return null;
+    }
+
+    private static readonly Dictionary<string, string> SavedErrors = new(StringComparer.OrdinalIgnoreCase);
+    private static bool _errorsSaved, _errorSaveLogged;
+    private static long _errorsRetryAt;
+
+    private static string ErrorsPath => Path.Combine(Host.HomeDir, "plugin-errors.json");
+
+    // The launcher shows these on its Plugins line. Render thread, once per frame; writes only on change.
+    public static void SaveErrorsIfChanged()
+    {
+        var changed = !_errorsSaved;
+        var count = 0;
+        foreach (var e in Entries.Values)
+        {
+            if (e.Error == null)
+                continue;
+            count++;
+            if (!SavedErrors.TryGetValue(e.InternalName, out var saved) || saved != e.Error)
+                changed = true;
+        }
+        if ((!changed && count == SavedErrors.Count) || Environment.TickCount64 < _errorsRetryAt)
+            return;
+        var errors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var e in Entries.Values)
+            if (e.Error != null)
+                errors[e.InternalName] = e.Error;
+        try
+        {
+            File.WriteAllText(ErrorsPath + ".tmp", JsonSerializer.Serialize(errors, Json.Options));
+            File.Move(ErrorsPath + ".tmp", ErrorsPath, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            // SavedErrors keeps the last written state, so this is tried again after a pause; logged once per failure streak.
+            if (!_errorSaveLogged)
+                Host.Log("plugin-errors.json could not be saved: " + ex.Message);
+            _errorSaveLogged = true;
+            _errorsRetryAt = Environment.TickCount64 + 5000;
+            return;
+        }
+        _errorsSaved = true;
+        _errorSaveLogged = false;
+        SavedErrors.Clear();
+        foreach (var (k, v) in errors)
+            SavedErrors[k] = v;
     }
 
     public static void ApplyProfile(List<string> plugins)
@@ -378,7 +585,7 @@ internal static class PluginManager
             sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
             return Convert.ToHexString(sha.Hash!);
         }
-        catch (IOException)
+        catch (Exception)
         {
             return "";
         }
@@ -397,9 +604,16 @@ internal static class PluginManager
     {
         try
         {
-            if (File.Exists(StatePath))
-                State = JsonSerializer.Deserialize<PluginState>(File.ReadAllText(StatePath), Json.Options) ?? new PluginState();
-                State.Profiles = new Dictionary<string, List<string>>(State.Profiles, StringComparer.OrdinalIgnoreCase);
+            if (!File.Exists(StatePath))
+                return;
+            var s = JsonSerializer.Deserialize<PluginState>(File.ReadAllText(StatePath), Json.Options) ?? new PluginState();
+            s.Enabled = (s.Enabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
+            var profiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, list) in s.Profiles ?? new Dictionary<string, List<string>>())
+                if (list != null)
+                    profiles[name] = list.Where(n => !string.IsNullOrEmpty(n)).ToList();
+            s.Profiles = profiles;
+            State = s;
         }
         catch (Exception ex)
         {

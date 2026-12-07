@@ -368,17 +368,6 @@ bool InAnyImage(uint64_t address)
 
 } // namespace
 
-void Shutdown()
-{
-    for (int slot = 0; slot < (int)kSlotCount; slot++)
-        Disarm(slot);
-    void* h = g_vehHandle.exchange(nullptr);
-    if (h) {
-        RemoveVectoredExceptionHandler(h);
-        g_vehInstalled.store(false, std::memory_order_release);
-    }
-}
-
 uint64_t ImageBase()
 {
     LoadModuleFacts();

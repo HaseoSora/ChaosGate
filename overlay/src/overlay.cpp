@@ -23,7 +23,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace cg::overlay {
 namespace {
 
-constexpr const char* kVersion = "0.8.0";
+constexpr const char* kVersion = "0.8.4";
 
 // g_imgui guards the ImGui context (window thread feeds input, render thread builds frames).
 // g_render serialises the render thread's GPU work, which runs without g_imgui held.

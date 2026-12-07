@@ -97,7 +97,6 @@ internal sealed class FrameworkSettings
     public string Theme { get; set; } = "ALTIMIT";
     public float[]? AccentOverride { get; set; }
     public float Opacity { get; set; } = 0.98f;
-    public float Rounding { get; set; }
     public float UiScale { get; set; } = 1f;
     public float PluginTextSize { get; set; } = 15f;
     public bool Decorations { get; set; } = true;
@@ -177,7 +176,7 @@ internal static unsafe class Style
         Set(16, t.FrameHover);                                // ScrollbarGrabHovered
         Set(17, accentDim);                                   // ScrollbarGrabActive
         Set(18, t.Accent);                                    // CheckMark
-        Set(19, Theme.WithAlpha(t.Accent, 0.25f));            // CheckboxSelectedBg
+        Set(19, Theme.WithAlpha(t.Frame, 0.9f));              // CheckboxSelectedBg, same as FrameBg so the hexagon mark stands out
         Set(20, accentDim);                                   // SliderGrab
         Set(21, t.Accent);                                    // SliderGrabActive
         Set(22, Theme.WithAlpha(t.Frame, 0.95f));             // Button
@@ -220,17 +219,10 @@ internal static unsafe class Style
         Set(59, new Vector4(0, 0, 0, 0.35f));                 // NavWindowingDimBg
         Set(60, new Vector4(0, 0, 0, 0.55f));                 // ModalWindowDimBg
 
-        var r = Math.Clamp(s.Rounding, 0f, 12f);
+        // Square corners everywhere, like the launcher.
         var p = new StyleParams
         {
             Alpha = 1f,
-            WindowRounding = r * 1.5f,
-            ChildRounding = r,
-            FrameRounding = r,
-            PopupRounding = r,
-            ScrollbarRounding = r * 2f,
-            GrabRounding = r,
-            TabRounding = r,
             WindowBorderSize = 1f,
             ChildBorderSize = 1f,
             PopupBorderSize = 1f,

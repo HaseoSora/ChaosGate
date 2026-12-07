@@ -10,7 +10,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$Shared = @('BackgroundController')
+$Shared = @('BackgroundController', 'ChaosGateTweaks', 'PartyHud', 'Ping')
 
 if ($LlvmMingw) { $env:LLVM_MINGW = $LlvmMingw -replace '\\', '/' }
 $gitBash = Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'
@@ -81,6 +81,7 @@ function New-Package {
 
     $framework = [IO.File]::ReadAllBytes((Join-Path $staging 'framework\ChaosGate.Framework.dll'))
     if (Test-Contains $framework 'Ext0') { throw 'The framework was built with the private extension; package not written.' }
+    if (Test-Path (Join-Path $staging 'framework\ChaosGate.Framework.xml')) { throw 'The framework XML documentation is in the package; package not written.' }
     foreach ($file in Get-ChildItem $staging -Recurse -File) {
         $bytes = [IO.File]::ReadAllBytes($file.FullName)
         foreach ($needle in $needles) {

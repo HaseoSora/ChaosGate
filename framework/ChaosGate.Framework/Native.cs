@@ -136,15 +136,16 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<int, ulong*, ulong*, byte> RootLatest;
     public delegate* unmanaged<void> RootMaintain;
     public delegate* unmanaged<byte> TextInputActive;
-    public delegate* unmanaged<void> MemoryShutdown;
     public delegate* unmanaged<byte*, byte> GraphicsCommand;
     public delegate* unmanaged<byte> GraphicsState;
     public delegate* unmanaged<void> UiCheckpoint;
-    public delegate* unmanaged<void> UiRecover;
+    public delegate* unmanaged<byte> UiRecover;
     public delegate* unmanaged<uint, uint, void*, uint, uint> TextureCreate;
     public delegate* unmanaged<uint, void*, uint, byte> TextureUpdate;
     public delegate* unmanaged<uint, void> TextureDestroy;
     public delegate* unmanaged<int, uint, Vec2, Vec2, Vec2, Vec2, Vec4, void> DrawImage;
+    public delegate* unmanaged<int, Vec2*, int, Vec4, void> DrawPolygon;
+    public delegate* unmanaged<int, Vec2*, int, Vec4, float, byte, void> DrawPolyline;
 #if CHAOSGATE_EXT
     public void* Ext0;
 #endif
@@ -165,7 +166,6 @@ internal unsafe struct ManagedApi
     public uint Size;
     public delegate* unmanaged<void> Draw;
     public delegate* unmanaged<nint, uint, ulong, long, long*, byte> WindowMessage;
-    public delegate* unmanaged<void> Shutdown;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -187,9 +187,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 8;
+    public const uint ApiVersion = 12;
 #else
-    public const uint ApiVersion = 7;
+    public const uint ApiVersion = 11;
 #endif
     public static NativeApi* Api;
     public static string ClientVersion() => new((sbyte*)Api->ClientVersion());

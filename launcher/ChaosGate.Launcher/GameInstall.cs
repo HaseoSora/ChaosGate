@@ -53,7 +53,7 @@ public sealed class GameInstall
         Client = IsoDirectory = Endpoint = RecordedVersion = RecordedSha256 = ClientVersion = ClientSha256 = ConnectionEndpoint = Backend = "";
         if (Root.Length == 0)
         {
-            Problem = "Choose your Re-Fragmented folder in Options.";
+            Problem = "Choose your Re-Fragmented folder in Settings.";
             State = ClientState.Missing;
             return;
         }
@@ -87,6 +87,14 @@ public sealed class GameInstall
                 return;
             }
 
+            // The paths above follow the packaged layout: Data\Re-Fragment.exe.
+            if (!IsPackaged(Client))
+            {
+                State = ClientState.Unknown;
+                Problem = "This install uses the old folder layout. Select Data\\Re-Fragment.exe in the official launcher.";
+                return;
+            }
+
             ClientVersion = FileVersionInfo.GetVersionInfo(Client).FileVersion ?? "";
             ClientSha256 = Sha256(Client);
 
@@ -102,6 +110,10 @@ public sealed class GameInstall
             Problem = ex.Message;
         }
     }
+
+    private bool IsPackaged(string client) =>
+        string.Equals(Path.GetDirectoryName(client), DataDir, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(Path.GetFileName(client), "Re-Fragment.exe", StringComparison.OrdinalIgnoreCase);
 
     private string Resolve(string path) =>
         path.Length == 0 ? "" : Path.GetFullPath(Path.Combine(Root, path));

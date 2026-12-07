@@ -16,55 +16,110 @@ internal static unsafe class Host
         fixed (byte* p = bytes) Native.Api->Log(p);
     }
 
+    // Runs on the overlay's host thread; plugins start on the render thread in the first Draw.
     public static void Start()
     {
         HomeDir = new string(Native.Api->HomeDir());
         AppDir = Path.GetDirectoryName(Path.GetDirectoryName(typeof(Host).Assembly.Location)!)!;
         Log($"framework {Version} on .NET {Environment.Version}; plugins in {PluginManager.InstalledRoot}");
+        AppDomain.CurrentDomain.UnhandledException += (_, a) =>
+            LogUnhandled(a.ExceptionObject as Exception, a.IsTerminating ? "unhandled exception, the game will close" : "unhandled exception");
+        TaskScheduler.UnobservedTaskException += (_, a) =>
+        {
+            a.SetObserved();
+            LogUnhandled(a.Exception, "unobserved task exception");
+        };
         Style.Settings = FrameworkSettings.Load();
-        PluginManager.Start();
+    }
+
+    private static void LogUnhandled(Exception? ex, string what)
+    {
+        try
+        {
+            var owner = PluginManager.OwnerOf(ex);
+            Log(owner == null ? $"{what}: {ex}" : $"{owner}: {what} on a plugin thread: {ex}");
+        }
+        catch
+        {
+        }
     }
 
     private static readonly System.Diagnostics.Stopwatch Timer = new();
+    private static bool _pluginsStarted;
+
+    // A plugin that leaves the ImGui stack unbalanced is recovered every frame and logged once per load.
+    private static void StackWarning(PluginEntry e, string where)
+    {
+        if (e.StackWarned)
+            return;
+        e.StackWarned = true;
+        Log($"{e.InternalName}: {where} left the ImGui stack unbalanced; recovered");
+    }
 
     public static void Draw()
     {
         Style.ApplyIfDirty();
+        Ui.ResetDisabled();
+        Ui.ResetWindows(0);
+        PluginManager.FinishRetired();
+        if (!_pluginsStarted)
+        {
+            _pluginsStarted = true;
+            try { PluginManager.Start(); }
+            catch (Exception ex) { Log("plugin manager start failed: " + ex); }
+        }
         foreach (var e in PluginManager.Active)
         {
+            if (e.Session?.Fault is { } messageFault)
+            {
+                PluginManager.Fault(e, messageFault);
+                continue;
+            }
+            Native.Api->UiCheckpoint();
+            Exception? error = null;
             try
             {
                 Timer.Restart();
-                Native.Api->UiCheckpoint();
                 e.PluginContext?.RaiseUpdate();
                 e.Instance?.Draw();
                 e.DrawMs = e.DrawMs * 0.95 + Timer.Elapsed.TotalMilliseconds * 0.05;
             }
             catch (Exception ex)
             {
-                Native.Api->UiRecover();
-                PluginManager.Fault(e, ex);
+                error = ex;
             }
+            var unbalanced = Native.Api->UiRecover() != 0;
+            Ui.ResetDisabled();
+            Ui.ResetWindows(0);
+            if (error != null)
+                PluginManager.Fault(e, error);
+            else if (unbalanced)
+                StackWarning(e, "Draw");
         }
         foreach (var e in PluginManager.Active)
         {
-            if (!e.SettingsOpen || e.Instance == null)
+            if (!e.SettingsOpen || e.Instance is not { HasSettings: true })
                 continue;
-            try
+            Exception? error = null;
+            Ui.SetNextWindowSize(new System.Numerics.Vector2(420, 0), Cond.FirstUseEver);
+            Ui.PushFont(Font.Body, Math.Clamp(Style.Settings.PluginTextSize, 12f, 20f));
+            var shown = Ui.Begin($"{e.Display.Name} settings###settings-{e.InternalName}", ref e.SettingsOpen);
+            Native.Api->UiCheckpoint();
+            Ui.ResetWindows(1, 1);
+            if (shown)
             {
-                Native.Api->UiCheckpoint();
-                Ui.SetNextWindowSize(new System.Numerics.Vector2(420, 0), Cond.FirstUseEver);
-                Ui.PushFont(Font.Body, Math.Clamp(Style.Settings.PluginTextSize, 12f, 20f));
-                if (Ui.Begin($"{e.Display.Name} settings###settings-{e.InternalName}", ref e.SettingsOpen))
-                    e.Instance.DrawSettings();
-                Ui.End();
-                Ui.PopFont();
+                try { e.Instance.DrawSettings(); }
+                catch (Exception ex) { error = ex; }
             }
-            catch (Exception ex)
-            {
-                Native.Api->UiRecover();
-                PluginManager.Fault(e, ex);
-            }
+            var unbalanced = Native.Api->UiRecover() != 0;
+            Ui.ResetDisabled();
+            Ui.ResetWindows(1);
+            Ui.End();
+            Ui.PopFont();
+            if (error != null)
+                PluginManager.Fault(e, error);
+            else if (unbalanced)
+                StackWarning(e, "DrawSettings");
         }
         try
         {
@@ -88,8 +143,11 @@ internal static unsafe class Host
         }
         Installer.SaveIfDue();
         PluginManager.Tick();
+        PluginManager.SaveErrorsIfChanged();
         GameMemory.Maintain();
     }
+
+    private const int MaxMessageFaults = 3;
 
     public static bool WindowMessage(nint hwnd, uint msg, ulong wparam, long lparam, out long result)
     {
@@ -116,13 +174,25 @@ internal static unsafe class Host
         m.Result = 0;
         foreach (var e in active)
         {
+            // Counted, never locked: a handler may re-enter the window procedure, which takes the ImGui lock.
+            var s = e.Session;
+            if (s == null || s.Fault != null || !s.TryEnter())
+                continue;
             try
             {
-                e.PluginContext?.RaiseWindowMessage(m);
+                s.Context.RaiseWindowMessage(m);
             }
             catch (Exception ex)
             {
-                Log($"{e.InternalName}: WindowMessage threw: {ex.Message}");
+                var n = Interlocked.Increment(ref s.Faults);
+                if (n == 1)
+                    Log($"{e.InternalName}: WindowMessage threw: {ex}");
+                if (n >= MaxMessageFaults)
+                    s.Fault = ex;
+            }
+            finally
+            {
+                s.Exit();
             }
             if (m.Handled)
             {
@@ -149,7 +219,6 @@ public static unsafe class Entry
             var m = (ManagedApi*)managed;
             m->Draw = &Draw;
             m->WindowMessage = &WindowMessage;
-            m->Shutdown = &Shutdown;
             return 0;
         }
         catch (Exception ex)
@@ -182,12 +251,5 @@ public static unsafe class Entry
             Host.Log("window message failed: " + ex.Message);
         }
         return 0;
-    }
-
-    [UnmanagedCallersOnly]
-    private static void Shutdown()
-    {
-        try { GameMemory.ShutdownAll(); }
-        catch (Exception ex) { Host.Log("memory shutdown failed: " + ex.Message); }
     }
 }

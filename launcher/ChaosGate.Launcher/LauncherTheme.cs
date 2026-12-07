@@ -54,12 +54,6 @@ public sealed record LauncherTheme(string Name, Color Back, Color Panel, Color F
     public static Color Mix(Color a, Color b, float t) => Color.FromArgb(
         (int)(a.R * t + b.R * (1 - t)), (int)(a.G * t + b.G * (1 - t)), (int)(a.B * t + b.B * (1 - t)));
 
-    public static void Diamond(Graphics g, PointF c, float r, Color color)
-    {
-        using var brush = new SolidBrush(color);
-        g.FillPolygon(brush, new[] { new PointF(c.X, c.Y - r), new PointF(c.X + r, c.Y), new PointF(c.X, c.Y + r), new PointF(c.X - r, c.Y) });
-    }
-
     public static void Hexagon(Graphics g, PointF c, float r, Color color)
     {
         var h = r * 0.866f;

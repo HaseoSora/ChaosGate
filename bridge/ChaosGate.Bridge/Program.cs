@@ -151,7 +151,23 @@ public sealed class Worker : MarshalByRefObject
         SetField(config, "public_split_settings", true);
         Instance(config, "Save");
 
-        Static(updates, "PreparePlay", client, false, (string)Field(feed, "endpoint"));
+        // The official launcher holds .grunty around PreparePlay.
+        string gate = Path.Combine(Path.GetDirectoryName(client), ".grunty");
+        FileStream held;
+        try
+        {
+            held = new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException)
+        {
+            Out("ERROR The official launcher is busy (update or launch in progress).");
+            return Program.Failed;
+        }
+        using (held)
+        {
+            File.SetAttributes(gate, File.GetAttributes(gate) | FileAttributes.Hidden);
+            Static(updates, "PreparePlay", client, false, (string)Field(feed, "endpoint"));
+        }
         Out("RESULT version=" + Field(latest, "version"));
         return Program.Ok;
     }

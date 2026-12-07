@@ -101,7 +101,7 @@ public sealed unsafe partial class GameInfo
     /// "presentation_filter linear|nearest", "deflicker on|off". False when refused.</summary>
     public bool SetDisplay(string command)
     {
-        if (Native.Api == null || Native.Api->Version < 4 || string.IsNullOrWhiteSpace(command))
+        if (Native.Api == null || string.IsNullOrWhiteSpace(command))
             return false;
         var bytes = System.Text.Encoding.UTF8.GetBytes(command + "\0");
         fixed (byte* p = bytes) return Native.Api->GraphicsCommand(p) != 0;
@@ -109,7 +109,7 @@ public sealed unsafe partial class GameInfo
 
     /// <summary>Progress of <see cref="SetDisplay"/>: the first command finds the client's settings, which takes a moment.</summary>
     public DisplayState DisplayState =>
-        Native.Api == null || Native.Api->Version < 4 ? DisplayState.Unavailable : (DisplayState)Native.Api->GraphicsState();
+        Native.Api == null ? DisplayState.Unavailable : (DisplayState)Native.Api->GraphicsState();
 }
 
 public enum DisplayState { Idle = 0, Locating = 1, Ready = 2, Unavailable = 3 }

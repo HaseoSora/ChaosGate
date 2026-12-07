@@ -25,7 +25,7 @@ public sealed class MainForm : Form
     private readonly GateButton _minButton = new() { Look = GateButtonStyle.Caption, MinimizeGlyph = true, TabStop = false };
     private readonly GateButton _closeButton = new() { Look = GateButtonStyle.Caption, CloseGlyph = true, TabStop = false };
 
-    private readonly GateTab[] _tabs = { new("Status"), new("Options"), new("About") };
+    private readonly GateTab[] _tabs = { new("Status"), new("Settings"), new("About") };
     private readonly Panel[] _pages = { new(), new(), new() };
 
     private readonly StatusRow _clientRow = new("Client");
@@ -193,7 +193,7 @@ public sealed class MainForm : Form
         }
 
         BuildStatusPage(_pages[0]);
-        BuildOptionsPage(_pages[1]);
+        BuildSettingsPage(_pages[1]);
         BuildAboutPage(_pages[2]);
         SelectPage(0);
 
@@ -219,7 +219,7 @@ public sealed class MainForm : Form
             rows[i].Bounds = R(0, i * 34, (int)width, 30);
             rows[i].NameWidth = S(86);
             rows[i].Font = Fonts.Body;
-            rows[i].MouseEnter += (s, _) => _tips.SetToolTip((Control)s!, ((StatusRow)s!).Value);
+            rows[i].MouseEnter += (s, _) => _tips.SetToolTip((Control)s!, ((StatusRow)s!).Detail);
             page.Controls.Add(rows[i]);
         }
         var bw = ((int)width - 16) / 3;
@@ -232,7 +232,7 @@ public sealed class MainForm : Form
         page.Controls.AddRange(new Control[] { _settingsButton, _notesButton, _refreshButton });
     }
 
-    private void BuildOptionsPage(Panel page)
+    private void BuildSettingsPage(Panel page)
     {
         var width = (int)(page.Width / _k);
         page.Controls.Add(new SectionLabel("Install folder") { Bounds = R(0, 0, width, 18) });
@@ -332,7 +332,7 @@ public sealed class MainForm : Form
                    LauncherTheme.Mix(t.Accent, t.Back, 0.34f), LauncherTheme.Mix(t.Accent, t.Back, 0.04f), 0f))
             g.FillRectangle(band, 0, 0, w, cap);
         GateEmblem.Draw(g, new RectangleF(S(7), S(5), S(20), S(20)), 0, 0, 1f, true, halo: false);
-        LauncherTheme.TextSpaced(g, "CHAOSGATE  //  ALTIMIT", Fonts.Strip, t.Accent2, S(34), S(9), 1.5f);
+        LauncherTheme.TextSpaced(g, "CHAOSGATE  //  " + t.Name.ToUpperInvariant(), Fonts.Strip, t.Accent2, S(34), S(9), 1.5f);
 
         using (var panel = new SolidBrush(t.Panel))
             g.FillRectangle(panel, 0, cap, side, h - cap - foot);
@@ -679,13 +679,23 @@ public sealed class MainForm : Form
 
     private void UpdatePluginsLine()
     {
-        var enabled = Plugins.Enabled();
+        var enabled = Plugins.EnabledStatus();
         if (!_overlayCheck.Checked)
+        {
             _pluginsRow.Set(enabled.Count == 0 ? "None enabled" : $"{enabled.Count} enabled, off with the overlay", Level.Off);
-        else if (enabled.Count == 0)
+            return;
+        }
+        if (enabled.Count == 0)
+        {
             _pluginsRow.Set($"None enabled. Press {ToggleKeyName()} in game to add some.", Level.Info);
-        else
-            _pluginsRow.Set(string.Join(", ", enabled), Level.Good);
+            return;
+        }
+        // Errors are the ones the framework recorded in the last game session.
+        var failed = enabled.Where(p => p.Error != null).ToList();
+        var text = string.Join(", ", enabled.Select(p => p.Error == null ? p.Name : p.Name + " (error)"));
+        var level = failed.Count == 0 ? Level.Good : failed.Count == enabled.Count ? Level.Bad : Level.Warn;
+        var detail = failed.Count == 0 ? text : string.Join("\n", failed.Select(p => $"{p.Name}: {p.Error}"));
+        _pluginsRow.Set(text, level, detail);
     }
 
     private void UpdateLoginLine()

@@ -38,6 +38,8 @@ internal static unsafe partial class Installer
     private static int _tag;
     private static string _newProfile = "";
     private static string? _confirmUninstall;
+    private static string? _captionTheme;
+    private static string _caption = "";
 
     public static volatile bool CapturingKey;
     private static long _saveAt;
@@ -106,11 +108,16 @@ internal static unsafe partial class Installer
         const float strip = 20f, h = 84f;
         var right = pos.X + size.X;
 
-        // Title strip, like the ALTIMIT desktop's app windows.
+        // Title strip, like the ALTIMIT desktop's app windows. Same captions as the launcher.
         ChaosGate.Draw.Gradient(pos, new Vector2(right, pos.Y + strip),
             Theme.Mix(T.Accent, T.Bg, 0.42f), Theme.Mix(T.Accent, T.Bg, 0.08f), Theme.Mix(T.Accent, T.Bg, 0.08f), Theme.Mix(T.Accent, T.Bg, 0.42f));
         ChaosGate.Draw.Line(new Vector2(pos.X, pos.Y + strip), new Vector2(right, pos.Y + strip), T.Border, 1f);
-        ChaosGate.Draw.Text(pos + new Vector2(10, 3), T.Accent2, "CHAOSGATE  //  PLUGIN TERMINAL", Font.Mono, 12f);
+        if (_captionTheme != T.Name)
+        {
+            _captionTheme = T.Name;
+            _caption = "CHAOSGATE  //  " + T.Name.ToUpperInvariant();
+        }
+        ChaosGate.Draw.TextSpaced(pos + new Vector2(10, 3), T.Accent2, _caption, 1.5f, Font.Mono, 12f);
 
         if (S.Decorations)
         {
@@ -126,13 +133,10 @@ internal static unsafe partial class Installer
             ChaosGate.Draw.Line(new Vector2(right - 250, b - 12), new Vector2(right - 20, b - 12), wire, 1f);
         }
 
-        var c = pos + new Vector2(30, strip + 32);
-        ChaosGate.Draw.Hexagon(c, 16f, T.Accent);
-        ChaosGate.Draw.Hexagon(c, 11f, T.Bg);
-        ChaosGate.Draw.Hexagon(c, 6f, T.Accent2);
+        Brand.Emblem(pos + new Vector2(28, strip + 31), 46f, Environment.TickCount64 / 1000.0, T);
 
         ChaosGate.Draw.Text(pos + new Vector2(56, strip + 8), T.Text, "ChaosGate", Font.Display, 30f);
-        ChaosGate.Draw.TextSpaced(pos + new Vector2(58, strip + 44), T.TextDim, "PLUGIN // TERMINAL", 3f, Font.Mono, 12f);
+        ChaosGate.Draw.TextSpaced(pos + new Vector2(58, strip + 44), T.TextDim, "RE-FRAGMENTED // PLUGIN GATE", 2f, Font.Mono, 12f);
 
         var loaded = PluginManager.Active.Length;
         var installed = PluginManager.Entries.Values.Count(e => e.Installed != null);
@@ -145,13 +149,24 @@ internal static unsafe partial class Installer
         ChaosGate.Draw.Line(new Vector2(pos.X, pos.Y + h), new Vector2(right, pos.Y + h), T.Border, 1f);
         ChaosGate.Draw.Line(new Vector2(pos.X, pos.Y + h + 1), new Vector2(pos.X + 140, pos.Y + h + 1), T.Accent, 2f);
 
-        Ui.CursorScreenPos = new Vector2(right - 26, pos.Y + 1);
-        Ui.PushStyleColor(StyleColor.Button, new Vector4(0, 0, 0, 0));
-        Ui.PushStyleVar(StyleVar.FramePadding, new Vector2(0, 0));
-        if (Ui.Button("x##close", new Vector2(22, 18)))
+        // Caption close button drawn like the launcher's: red fill on hover, thin X glyph.
+        var closeMin = new Vector2(right - 32, pos.Y);
+        var closeMax = new Vector2(right, pos.Y + strip);
+        Ui.CursorScreenPos = closeMin;
+        var clear = new Vector4(0, 0, 0, 0);
+        Ui.PushStyleColor(StyleColor.Button, clear);
+        Ui.PushStyleColor(StyleColor.ButtonHovered, clear);
+        Ui.PushStyleColor(StyleColor.ButtonActive, clear);
+        if (Ui.PlainButton("##close", closeMax - closeMin))
             open = false;
-        Ui.PopStyleVar();
-        Ui.PopStyleColor();
+        var hovered = Ui.IsItemHovered();
+        Ui.PopStyleColor(3);
+        if (hovered)
+            ChaosGate.Draw.RectFilled(closeMin, closeMax, Theme.Mix(T.Bad, T.Bg, 0.45f));
+        var c = (closeMin + closeMax) * 0.5f;
+        const float g = 4.5f;
+        ChaosGate.Draw.Line(c + new Vector2(-g, -g), c + new Vector2(g, g), T.Text, 1.2f);
+        ChaosGate.Draw.Line(c + new Vector2(-g, g), c + new Vector2(g, -g), T.Text, 1.2f);
         Ui.CursorScreenPos = new Vector2(pos.X + 12, pos.Y + h + 10);
     }
 
@@ -355,27 +370,49 @@ internal static unsafe partial class Installer
         }
         if (e.Error != null)
             Ui.TextColored(T.Bad, e.Error);
+        if (e.InstallError != null)
+            Ui.TextColored(T.Bad, e.InstallError);
         if (e.UpdateAvailable)
             Ui.TextColored(T.Warn, $"Version {e.Available!.Version} is ready to install.");
+        else if (e.UpdateBlocked)
+            Ui.TextColored(T.Warn, $"Version {e.Available!.Version} {PluginManager.Refusal(e.Available.ApiLevel)}.");
 
         Ui.Spacing();
         if (e.Installed == null)
         {
+            var accepted = PluginManager.Accepts(m.ApiLevel);
+            if (!accepted && e.Error == null)
+                Ui.TextColored(T.Warn, $"This plugin {PluginManager.Refusal(m.ApiLevel)}.");
+            Ui.BeginDisabled(!accepted);
             if (Ui.Button("Install"))
             {
-                PluginManager.Install(e);
-                if (e.Installed != null)
+                if (PluginManager.Install(e))
                 {
                     PluginManager.SetEnabled(e, true);
                     Notifications.Add("Installed", $"{m.Name} {m.Version}", NotifyKind.Success);
                 }
             }
+            Ui.EndDisabled();
         }
         else
         {
-            var enabled = PluginManager.IsEnabled(e) && e.Loaded;
-            if (Ui.ToggleButton("enabled", ref enabled))
+            var enabled = PluginManager.IsEnabled(e);
+            if (enabled && !e.Loaded && e.Error != null)
+            {
+                // Stopped or failed to load while still switched on.
+                if (PluginManager.Accepts(e.Installed.ApiLevel))
+                {
+                    if (Ui.Button("Retry"))
+                        PluginManager.Load(e);
+                    Ui.SameLine();
+                }
+                if (Ui.Button("Turn off"))
+                    PluginManager.SetEnabled(e, false);
+            }
+            else if (Ui.ToggleButton("enabled", ref enabled))
+            {
                 PluginManager.SetEnabled(e, enabled);
+            }
             if (e.Loaded && e.Instance!.HasSettings)
             {
                 Ui.SameLine();
@@ -423,6 +460,8 @@ internal static unsafe partial class Installer
                 Ui.TextColored(T.Accent, "Changelog");
                 Ui.TextWrapped(m.Changelog);
             }
+            if (PluginManager.Accepts(m.ApiLevel) && PluginManager.Since(m.ApiLevel) is { } since)
+                Ui.TextDisabled($"Works with ChaosGate {since} or newer.");
             Ui.TextDisabled("Folder: " + (e.Installed?.Directory ?? m.Directory));
             if (e.Installed != null && Ui.SmallButton("Open folder"))
                 OpenFolder(e.Installed.Directory);
@@ -543,9 +582,6 @@ internal static unsafe partial class Installer
         var opacity = (int)MathF.Round(S.Opacity * 100);
         Ui.SetNextItemWidth(260);
         if (Ui.SliderInt("Window opacity", ref opacity, 40, 100, "%d%%")) { S.Opacity = opacity / 100f; changed = true; }
-        var rounding = S.Rounding;
-        Ui.SetNextItemWidth(260);
-        if (Ui.SliderFloat("Corner rounding", ref rounding, 0f, 12f, "%.0f")) { S.Rounding = rounding; changed = true; }
         var scale = (int)MathF.Round(S.UiScale * 100);
         Ui.SetNextItemWidth(260);
         if (Ui.SliderInt("Text and UI size", ref scale, 75, 200, "%d%%")) { S.UiScale = scale / 100f; changed = true; }
@@ -693,7 +729,7 @@ internal static unsafe partial class Installer
         Ui.PopFont();
         Ui.Spacing();
         Ui.SeparatorText("Ground rules");
-        Ui.TextWrapped("ChaosGate plugins never change game files, and only change display settings in the running game. Following the server's wishes, they add no automation, " +
+        Ui.TextWrapped("ChaosGate plugins never change game files. Following the server's wishes, they add no automation, " +
                        "reveal nothing the game keeps hidden, and replace nothing players earn or buy.");
         Ui.Spacing();
         Ui.TextDisabled("A fan-made tool for the Re-Fragmented community. Not affiliated with the game's rights holders.");
@@ -720,8 +756,8 @@ internal static class Widgets
         Ui.PushFont(Font.Mono, 12f);
         var size = Ui.CalcTextSize(text) + new Vector2(12, 4);
         var p = Ui.CursorScreenPos + new Vector2(0, 3);
-        Draw.RectFilled(p, p + size, Theme.WithAlpha(color, 0.16f), 2f);
-        Draw.Rect(p, p + size, Theme.WithAlpha(color, 0.85f), 2f, 1f);
+        Draw.RectFilled(p, p + size, Theme.WithAlpha(color, 0.16f));
+        Draw.Rect(p, p + size, Theme.WithAlpha(color, 0.85f));
         Draw.Text(p + new Vector2(6, 2), color, text, Font.Mono, 12f);
         Ui.Dummy(size + new Vector2(0, 3));
         Ui.PopFont();
@@ -733,7 +769,7 @@ internal static class Widgets
         var size = Ui.CalcTextSize(text) + new Vector2(10, 4);
         var p = Ui.CursorScreenPos;
         var t = Theme.Current;
-        Draw.RectFilled(p, p + size, Theme.WithAlpha(t.Accent2, 0.10f), 8f);
+        Draw.RectFilled(p, p + size, Theme.WithAlpha(t.Accent2, 0.10f));
         Draw.Text(p + new Vector2(5, 2), Theme.Mix(t.Accent2, t.Text, 0.7f), text, Font.Mono, 12f);
         Ui.Dummy(size);
         Ui.PopFont();

@@ -11,7 +11,7 @@ Plugins run on a shared server. They must follow the Re-Fragmented server rules:
 - Nothing that replaces a game mechanic or an item players earn or buy, such as a map reveal.
 - Never read, store or send the player's login or the server address.
 
-ChaosGate never changes game files. The only change it makes in the running client is through the client's own display settings (`SetDisplay`), and plugins should not write game memory either.
+ChaosGate never changes game files, and plugins should not either.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ A plugin outside this repo can reference `framework\ChaosGate.Framework.dll` fro
 | `Author`, `Description`, `Tags` | Shown in the plugin manager. |
 | `Version` | `major.minor.patch`. A higher version in `plugins-available` updates installed copies. |
 | `Assembly` | The plugin's DLL file name. |
-| `ApiLevel` | `1` for the standard API, `3` when the plugin uses `context.Memory`, `5` when it uses `Game.SetDisplay`, `7` when it uses `GameTexture` (both ChaosGate 0.8.0 or later). |
+| `ApiLevel` | `1` for the standard API (ChaosGate 0.4.0 or later), `3` when the plugin uses `context.Memory` (0.6.0 or later), `5` when it uses `Game.SetDisplay`, `7` when it uses `GameTexture` (both 0.8.0 or later), `9` when it uses `Draw.Polygon` or `Draw.Polyline` (0.8.4 or later). A ChaosGate that does not offer the level keeps the installed version and says the plugin needs a newer ChaosGate. |
 | `Changelog` | Shown in the plugin manager. `\n` starts a new line. |
 
 ## Lifecycle and threads
@@ -60,7 +60,10 @@ The plugin class implements `IChaosPlugin`:
 - `Dispose` is not called when the game closes. Save settings soon after they change.
 - Do little in `WindowMessage`. Set a flag there and act on it in `Update`.
 - Long work such as file or network access belongs on a background task. Stop that task in `Dispose`.
-- An exception in `Draw`, `DrawSettings` or `Update` disables the plugin and is written to the log.
+- An exception in `Draw`, `DrawSettings` or `Update` stops the plugin and is written to the log. Three exceptions from `WindowMessage` in one session stop the whole plugin too. A stopped plugin stays switched on, and its card offers Retry and Turn off.
+- If a `WindowMessage` handler is still running when the plugin is unloaded, `Dispose` runs on a later frame. No handler starts after the unload.
+- Catch exceptions on your own threads and tasks. They are logged, but an uncaught exception on a thread closes the game.
+- ImGui calls left open (a `Begin` without `End`, a `Push` without `Pop`) are closed after each call and logged once.
 
 ## API
 
@@ -70,15 +73,23 @@ The plugin class implements `IChaosPlugin`:
 - `Log.Info(...)`, `Log.Error(...)`: written to `data\logs\overlay-<pid>.log`.
 - `LoadConfig<T>()`, `SaveConfig<T>(config)`: `data\pluginConfigs\<InternalName>\config.json`. Only public properties are saved. `Vector2` and `Vector4` have none, so store numbers or `float[]`. Saving writes a file, so wait until a value stops changing instead of saving every frame.
 - `ConfigDirectory`: the plugin's own folder for other files.
+- `Update` event: every frame on the render thread, before `Draw`.
+- `WindowMessage` event: every window message on the window thread, before the game sees it. Set `Handled = true` (and `Result`) to keep it from the game.
 - `Notify(title, text, kind)`: a corner notification. Safe from any thread.
 - `Game.WindowHandle`, `Game.IsFocused`, `Game.Time` (seconds), `Game.ClientVersion`.
 - `Game.TextInputOpen`: chat or the login box has the keyboard. Ignore hotkeys while it is true.
 - `Game.OverlayMenuOpen`: the plugin manager is open.
-- `Memory` (API level 3): read-only memory access with signature scanning. Signatures can break on any client update.
+- `Memory` (API level 3): memory access with signature scanning. Signatures can break on any client update.
 - `Game.SetDisplay(command)` (API level 5): changes a display setting live through the game's own console handler. Only these are accepted: `hdr on|off`, `exposure 0.5-2`, `ssao 0-1`, `shadow_distance 0-24000`, `distant_lod on|off`, `presentation_filter linear|nearest`, `deflicker on|off`. `Game.DisplayState` shows whether it is ready.
 - `GameTexture` (API level 7): `GameTexture.Create(width, height, rgba)` uploads 8-bit RGBA pixels (sRGB, straight alpha, up to 2048x2048) and `Draw.Image(texture, min, max, uv0, uv1, tint)` draws them. Create, `Update` and `Dispose` work from any thread; the image shows from the next frame. Textures a plugin does not dispose are freed when it unloads.
 
-`Ui` wraps Dear ImGui: windows, text, buttons, checkboxes, sliders, combos, colour pickers, tables, tabs, popups and tooltips. `Draw` draws lines, rectangles, triangles and text. Pass `foreground: true` to draw over every window. `Colors` gives the current ChaosGate theme colours, so a plugin matches the user's theme.
+`IChaosPlugin.HasSettings`: return `true` to get a Settings button on the plugin's card. The button opens a window whose body is `DrawSettings()`.
+
+`Ui` wraps Dear ImGui: windows, text, buttons, checkboxes, sliders, combos, colour pickers, tables, tabs, popups and tooltips. Buttons and checkboxes get the ChaosGate look. `Draw` draws `Line`, `Rect`, `RectFilled`, `Gradient`, `Triangle`, `Hexagon`, `Text`, `TextSpaced` (letter-spaced captions) and `Image` (a `GameTexture`). Pass `foreground: true` to draw over every window.
+
+- `Draw.Polygon(points, color)` (API level 9) fills a convex shape in one piece, in either winding. Use it for translucent shapes: two `Triangle` calls that share an edge show a faint line along it, because each edge is anti-aliased.
+- `Draw.Polyline(points, color, thickness, closed)` (API level 9) draws a connected line through the points. `closed: true` joins the last point to the first.
+- Both take a `ReadOnlySpan<Vector2>` of up to `Draw.MaxPolyPoints` (1024) points and allocate nothing; a `stackalloc` span works. Longer spans draw nothing. `Colors` gives the current ChaosGate theme colours, so a plugin matches the user's theme.
 
 ## Sharing a plugin
 

@@ -51,7 +51,7 @@ public sealed unsafe class RootWatch : IDisposable
     }
 }
 
-/// <summary>Read-only access to the client's memory: guarded reads, signature resolve and
+/// <summary>Access to the client's memory: guarded reads, signature resolve, small code patches and
 /// hardware-breakpoint root capture.</summary>
 public sealed unsafe partial class GameMemory
 {
@@ -68,8 +68,8 @@ public sealed unsafe partial class GameMemory
     /// <summary>Runtime base of the client exe.</summary>
     public nint ImageBase => ImageBaseValue;
 
-    /// <summary>True when the memory services are usable (overlay api level 3 or newer).</summary>
-    public bool Available => Native.Api != null && Native.Api->Version >= 3 && ImageBaseValue != 0;
+    /// <summary>True when the memory services are usable.</summary>
+    public bool Available => Native.Api != null && ImageBaseValue != 0;
 
     private readonly nint ImageBaseValue;
 
@@ -145,26 +145,15 @@ public sealed unsafe partial class GameMemory
 
     partial void ReleasePatches();
 
-    static partial void RestoreAllPatches();
-
     /// <summary>Arms breakpoints on threads created after the last call; ~1/s from the host.</summary>
     internal static void Maintain()
     {
-        if (_live == null || Native.Api == null || Native.Api->Version < 3)
+        if (_live == null || Native.Api == null)
             return;
         var now = Environment.TickCount64;
         if (now - _lastMaintain < 1000)
             return;
         _lastMaintain = now;
         Native.Api->RootMaintain();
-    }
-
-    internal static void ShutdownAll()
-    {
-        RestoreAllPatches();
-        if (Native.Api == null || Native.Api->Version < 3)
-            return;
-        _live = null;
-        Native.Api->MemoryShutdown();
     }
 }

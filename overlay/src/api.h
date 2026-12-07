@@ -6,10 +6,12 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 8;
+constexpr uint32_t kApiVersion = 12;
 #else
-constexpr uint32_t kApiVersion = 7;
+constexpr uint32_t kApiVersion = 11;
 #endif
+
+constexpr int32_t kMaxPolyPoints = 1024;
 
 struct Vec2 { float x, y; };
 struct Vec4 { float x, y, z, w; };
@@ -149,7 +151,7 @@ struct NativeApi {
     void (*endTooltip)();
     Vec2 (*mousePos)();
 
-    // v3: read-only memory services (memory.h) and text-input state.
+    // v3: memory services (memory.h) and text-input state.
     uint64_t (*imageBase)();
     uint64_t (*absAddress)(uint64_t idaAddress);
     uint64_t (*resolveSig)(const char* id, const char* pattern);
@@ -160,20 +162,23 @@ struct NativeApi {
     uint8_t (*rootLatest)(int32_t slot, uint64_t* outArgs, uint64_t* outHits);
     void (*rootMaintain)();
     uint8_t (*textInputActive)();
-    void (*memoryShutdown)();
 
     // v4: live display settings (graphics.h).
     uint8_t (*graphicsCommand)(const char* cmd);
     uint8_t (*graphicsState)();
-    // Snapshot of the ImGui stacks before a plugin call; recover closes what a throwing plugin left open.
+    // Snapshot of the ImGui stacks before a plugin call; recover closes what the plugin left open and returns 1 if it had to.
     void (*uiCheckpoint)();
-    void (*uiRecover)();
+    uint8_t (*uiRecover)();
 
     // v7: plugin images (textures.h). RGBA8 in sRGB with straight alpha, stride 0 = tightly packed, handle 0 = none.
     uint32_t (*textureCreate)(uint32_t w, uint32_t h, const void* rgba, uint32_t stride);
     uint8_t (*textureUpdate)(uint32_t handle, const void* rgba, uint32_t stride);
     void (*textureDestroy)(uint32_t handle);
     void (*drawImage)(int32_t layer, uint32_t handle, Vec2 min, Vec2 max, Vec2 uv0, Vec2 uv1, Vec4 tint);
+
+    // Polygon is a convex fill in either winding, anti-aliased on its outline only. Both take 2..kMaxPolyPoints points.
+    void (*drawPolygon)(int32_t layer, const Vec2* points, int32_t count, Vec4 col);
+    void (*drawPolyline)(int32_t layer, const Vec2* points, int32_t count, Vec4 col, float thickness, uint8_t closed);
 #ifdef CG_EXT
     void* ext0;
 #endif
@@ -185,7 +190,6 @@ struct ManagedApi {
     void (*draw)();
     // Window thread. Returns 1 when the message is consumed; *result is then returned to Windows.
     uint8_t (*windowMessage)(void* hwnd, uint32_t msg, uint64_t wparam, int64_t lparam, int64_t* result);
-    void (*shutdown)();
 };
 
 const NativeApi* Table();

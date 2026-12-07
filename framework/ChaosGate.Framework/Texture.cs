@@ -29,7 +29,8 @@ public sealed unsafe class GameTexture : IDisposable
     }
 
     /// <summary>Uploads width x height pixels. stride is the bytes per row in rgba, 0 for width * 4.
-    /// Returns null when the overlay refuses it (size over <see cref="MaxSize"/>, too many textures or too much memory).
+    /// Returns null when the overlay refuses it (size over <see cref="MaxSize"/>, too many textures or too much memory)
+    /// or the plugin has already been unloaded.
     /// The image appears from the next frame on.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static GameTexture? Create(int width, int height, ReadOnlySpan<byte> rgba, int stride = 0)
@@ -42,7 +43,11 @@ public sealed unsafe class GameTexture : IDisposable
         if (handle == 0)
             return null;
         var t = new GameTexture(handle, width, height, owner);
-        owner?.Track(t);
+        if (owner != null && !owner.Track(t))
+        {
+            t.Dispose();
+            return null;
+        }
         return t;
     }
 

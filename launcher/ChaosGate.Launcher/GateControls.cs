@@ -117,7 +117,7 @@ public sealed class GateCheck : CheckBox
         using (var pen = new Pen(Enabled && (_hover || Focused) ? t.Accent : t.Border))
             g.DrawRectangle(pen, r);
         if (Checked)
-            LauncherTheme.Diamond(g, new PointF(r.X + box / 2f + 0.5f, r.Y + box / 2f + 0.5f), box * 0.36f, Enabled ? t.Accent : t.Dim);
+            LauncherTheme.Hexagon(g, new PointF(r.X + box / 2f + 0.5f, r.Y + box / 2f + 0.5f), box * 0.36f, Enabled ? t.Accent : t.Dim);
 
         var text = new Rectangle(box + 10, 0, Width - box - 10, Height);
         TextRenderer.DrawText(g, Text, Font, text, Enabled ? t.Fore : t.Dim,
@@ -142,8 +142,14 @@ public sealed class StatusRow : Control
 
     public string Value => _value;
 
-    public void Set(string value, Level level)
+    // Tooltip text; the value unless a longer explanation was given.
+    public string Detail => _detail ?? _value;
+
+    private string? _detail;
+
+    public void Set(string value, Level level, string? detail = null)
     {
+        _detail = detail;
         if (_value == value && _level == level)
             return;
         _value = value;
@@ -163,8 +169,8 @@ public sealed class StatusRow : Control
         var cy = Height / 2f;
         var lr = Height * 0.17f;
         if (_level is Level.Good or Level.Warn or Level.Bad)
-            LauncherTheme.Diamond(g, new PointF(lr + 2, cy), lr * 1.9f, Color.FromArgb(50, lamp));
-        LauncherTheme.Diamond(g, new PointF(lr + 2, cy), lr, lamp);
+            LauncherTheme.Hexagon(g, new PointF(lr + 2, cy), lr * 1.9f, Color.FromArgb(50, lamp));
+        LauncherTheme.Hexagon(g, new PointF(lr + 2, cy), lr, lamp);
 
         var nameX = (int)(lr * 2 + 12);
         TextRenderer.DrawText(g, Text, Fonts.Mono, new Rectangle(nameX, 0, NameWidth, Height), t.Dim,

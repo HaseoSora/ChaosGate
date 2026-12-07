@@ -77,7 +77,7 @@ public static unsafe class Ui
     // Labels repeat every frame; cache their UTF-8 bytes instead of allocating.
     private static readonly Dictionary<string, byte[]> Cache = new();
 
-    private static byte[] U(string? s)
+    internal static byte[] U(string? s)
     {
         s ??= "";
         if (Cache.TryGetValue(s, out var b))
@@ -93,13 +93,27 @@ public static unsafe class Ui
         return b;
     }
 
+    // Begin/End depth, so a plugin's extra End cannot close a window the framework opened around it.
+    private static int _windows, _windowFloor;
+
+    internal static int Windows => _windows;
+
+    // After ImGui recovery, which may close windows a plugin left open.
+    internal static void ResetWindows(int depth, int floor = 0)
+    {
+        _windows = depth;
+        _windowFloor = floor;
+    }
+
     public static bool Begin(string name, WindowFlags flags = WindowFlags.None)
     {
+        _windows++;
         fixed (byte* n = U(name)) return A->Begin(n, null, (int)flags) != 0;
     }
 
     public static bool Begin(string name, ref bool open, WindowFlags flags = WindowFlags.None)
     {
+        _windows++;
         byte o = open ? (byte)1 : (byte)0;
         bool r;
         fixed (byte* n = U(name)) r = A->Begin(n, &o, (int)flags) != 0;
@@ -107,7 +121,13 @@ public static unsafe class Ui
         return r;
     }
 
-    public static void End() => A->End();
+    public static void End()
+    {
+        if (_windows <= _windowFloor)
+            return;
+        _windows--;
+        A->End();
+    }
 
     public static bool BeginChild(string id, Vector2 size = default, ChildFlags childFlags = ChildFlags.None, WindowFlags flags = WindowFlags.None)
     {
@@ -128,16 +148,48 @@ public static unsafe class Ui
     public static void BulletText(string text) { fixed (byte* p = U(text)) A->BulletText(p); }
     public static void SetTooltip(string text) { fixed (byte* p = U(text)) A->SetTooltip(p); }
 
-    public static bool Button(string label, Vector2 size = default) { fixed (byte* p = U(label)) return A->Button(p, size) != 0; }
-    public static bool SmallButton(string label) { fixed (byte* p = U(label)) return A->SmallButton(p) != 0; }
+    // Buttons and checkboxes follow the launcher: square 1 px border, accent while hovered, hexagon check mark.
+    public static bool Button(string label, Vector2 size = default)
+    {
+        bool r;
+        fixed (byte* p = U(label)) r = A->Button(p, size) != 0;
+        ItemBorder(ItemRectMin, ItemRectMax);
+        return r;
+    }
+
+    public static bool SmallButton(string label)
+    {
+        bool r;
+        fixed (byte* p = U(label)) r = A->SmallButton(p) != 0;
+        ItemBorder(ItemRectMin, ItemRectMax);
+        return r;
+    }
+
+    internal static bool PlainButton(string label, Vector2 size) { fixed (byte* p = U(label)) return A->Button(p, size) != 0; }
+
+    private static readonly Vector4 Clear = new(0, 0, 0, 0);
 
     public static bool Checkbox(string label, ref bool value)
     {
         byte v = value ? (byte)1 : (byte)0;
         bool r;
+        PushStyleColor(StyleColor.CheckMark, Clear);
         fixed (byte* p = U(label)) r = A->Checkbox(p, &v) != 0;
+        PopStyleColor();
         value = v != 0;
+        var min = ItemRectMin;
+        var s = FrameHeight;
+        var max = min + new Vector2(s, s);
+        ItemBorder(min, max);
+        if (value)
+            Draw.Hexagon((min + max) * 0.5f, s * 0.3f, _disabled > 0 ? Theme.Current.TextDim : Theme.Current.Accent);
         return r;
+    }
+
+    private static void ItemBorder(Vector2 min, Vector2 max)
+    {
+        var t = Theme.Current;
+        Draw.Rect(min, max, _disabled == 0 && IsItemHovered() ? t.Accent : Theme.WithAlpha(t.Border, 0.85f));
     }
 
     public static bool RadioButton(string label, bool active) { fixed (byte* p = U(label)) return A->RadioButton(p, active ? (byte)1 : (byte)0) != 0; }
@@ -251,8 +303,30 @@ public static unsafe class Ui
     public static void PushStyleVar(StyleVar idx, float value) => A->PushStyleVar((int)idx, value);
     public static void PushStyleVar(StyleVar idx, Vector2 value) => A->PushStyleVar2((int)idx, value);
     public static void PopStyleVar(int count = 1) => A->PopStyleVar(count);
-    public static void BeginDisabled(bool disabled = true) => A->BeginDisabled(disabled ? (byte)1 : (byte)0);
-    public static void EndDisabled() => A->EndDisabled();
+    // Disabled scopes are counted so drawn marks can dim. Reset after each plugin call, where ImGui recovery may close scopes.
+    private static readonly Stack<bool> DisabledScopes = new();
+    private static int _disabled;
+
+    internal static void ResetDisabled()
+    {
+        DisabledScopes.Clear();
+        _disabled = 0;
+    }
+
+    public static void BeginDisabled(bool disabled = true)
+    {
+        A->BeginDisabled(disabled ? (byte)1 : (byte)0);
+        DisabledScopes.Push(disabled);
+        if (disabled)
+            _disabled++;
+    }
+
+    public static void EndDisabled()
+    {
+        A->EndDisabled();
+        if (DisabledScopes.TryPop(out var d) && d)
+            _disabled--;
+    }
     public static void OpenPopup(string id) { fixed (byte* p = U(id)) A->OpenPopup(p); }
     public static bool BeginPopup(string id) { fixed (byte* p = U(id)) return A->BeginPopup(p) != 0; }
     public static bool BeginPopupContextItem(string id) { fixed (byte* p = U(id)) return A->BeginPopupContextItem(p) != 0; }
@@ -336,6 +410,26 @@ public static unsafe class Draw
     public static void Triangle(Vector2 a, Vector2 b, Vector2 c, Vector4 color, bool foreground = false) =>
         A->DrawTriangleFilled(Layer(foreground), a, b, c, color);
 
+    /// <summary>Most points <see cref="Polygon"/> and <see cref="Polyline"/> take; longer spans draw nothing.</summary>
+    public const int MaxPolyPoints = 1024;
+
+    /// <summary>Filled convex polygon in either winding, anti-aliased on its outline only, so a translucent fill shows
+    /// no inner seams. Needs 3 to <see cref="MaxPolyPoints"/> points. API level 9.</summary>
+    public static void Polygon(ReadOnlySpan<Vector2> points, Vector4 color, bool foreground = false)
+    {
+        if (points.Length is < 3 or > MaxPolyPoints)
+            return;
+        fixed (Vector2* p = points) A->DrawPolygon(Layer(foreground), (Vec2*)p, points.Length, color);
+    }
+
+    /// <summary>Connected line through 2 to <see cref="MaxPolyPoints"/> points; closed joins the last point to the first. API level 9.</summary>
+    public static void Polyline(ReadOnlySpan<Vector2> points, Vector4 color, float thickness = 1f, bool closed = false, bool foreground = false)
+    {
+        if (points.Length is < 2 or > MaxPolyPoints)
+            return;
+        fixed (Vector2* p = points) A->DrawPolyline(Layer(foreground), (Vec2*)p, points.Length, color, thickness, closed ? (byte)1 : (byte)0);
+    }
+
     public static void Diamond(Vector2 center, float radius, Vector4 color, bool foreground = false)
     {
         Triangle(center + new Vector2(0, -radius), center + new Vector2(radius, 0), center + new Vector2(0, radius), color, foreground);
@@ -346,16 +440,14 @@ public static unsafe class Draw
     public static void Hexagon(Vector2 center, float radius, Vector4 color, bool foreground = false)
     {
         var h = radius * 0.866f;
-        var l = center + new Vector2(-radius, 0);
-        var r = center + new Vector2(radius, 0);
-        var tl = center + new Vector2(-radius * 0.5f, -h);
-        var tr = center + new Vector2(radius * 0.5f, -h);
-        var bl = center + new Vector2(-radius * 0.5f, h);
-        var br = center + new Vector2(radius * 0.5f, h);
-        Triangle(l, tl, bl, color, foreground);
-        Triangle(tl, tr, br, color, foreground);
-        Triangle(tl, br, bl, color, foreground);
-        Triangle(tr, r, br, color, foreground);
+        Span<Vector2> p = stackalloc Vector2[6];
+        p[0] = center + new Vector2(-radius, 0);
+        p[1] = center + new Vector2(-radius * 0.5f, -h);
+        p[2] = center + new Vector2(radius * 0.5f, -h);
+        p[3] = center + new Vector2(radius, 0);
+        p[4] = center + new Vector2(radius * 0.5f, h);
+        p[5] = center + new Vector2(-radius * 0.5f, h);
+        Polygon(p, color, foreground);
     }
 
     /// <summary>Text with extra space between letters, like the game's title captions.</summary>
@@ -365,7 +457,7 @@ public static unsafe class Draw
         var x = pos.X;
         foreach (var ch in text)
         {
-            var s = ch.ToString();
+            var s = ch < Ascii.Length ? Ascii[ch] : ch.ToString();
             if (ch != ' ')
                 Text(new Vector2(x, pos.Y), color, s, font, size, foreground);
             x += Ui.CalcTextSize(s).X + spacing;
@@ -374,10 +466,11 @@ public static unsafe class Draw
         return x - pos.X - spacing;
     }
 
+    private static readonly string[] Ascii = Enumerable.Range(0, 128).Select(i => ((char)i).ToString()).ToArray();
+
     public static void Text(Vector2 pos, Vector4 color, string text, Font font = Font.Body, float size = 0f, bool foreground = false)
     {
-        var bytes = System.Text.Encoding.UTF8.GetBytes(text + "\0");
-        fixed (byte* p = bytes) A->DrawText(Layer(foreground), pos, color, p, (int)font, size);
+        fixed (byte* p = Ui.U(text)) A->DrawText(Layer(foreground), pos, color, p, (int)font, size);
     }
 
     /// <summary>Draws a texture into min..max. uv0/uv1 select the part of it (0..1); tint multiplies it (sRGB, white = unchanged).

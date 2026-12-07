@@ -59,6 +59,65 @@ public static class Plugins
         return new List<string>();
     }
 
+    public sealed record Status(string Name, string? Error);
+
+    /// <summary>Enabled plugins by display name, with the error the framework last recorded for each.</summary>
+    public static List<Status> EnabledStatus()
+    {
+        var errors = ReadErrors();
+        var list = new List<Status>();
+        foreach (var id in Enabled())
+        {
+            if (id.Length == 0 || id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                continue;
+            var name = DisplayName(Path.Combine(LauncherSettings.HomeDir, "plugins", id));
+            var error = errors.GetValueOrDefault(id);
+            list.Add(name == null ? new Status(id, error ?? "not installed") : new Status(name.Length > 0 ? name : id, error));
+        }
+        return list;
+    }
+
+    // Null when the plugin folder has no readable plugin.json.
+    private static string? DisplayName(string dir)
+    {
+        try
+        {
+            var path = Path.Combine(dir, "plugin.json");
+            if (!File.Exists(path))
+                return null;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+            foreach (var p in doc.RootElement.EnumerateObject())
+                if (p.Name.Equals("Name", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String)
+                    return p.Value.GetString()!.Trim();
+            return "";
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static Dictionary<string, string> ReadErrors()
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var path = Path.Combine(LauncherSettings.HomeDir, "plugin-errors.json");
+            if (!File.Exists(path))
+                return result;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return result;
+            foreach (var p in doc.RootElement.EnumerateObject())
+                if (p.Value.ValueKind == JsonValueKind.String)
+                    result[p.Name] = p.Value.GetString()!;
+        }
+        catch (Exception)
+        {
+        }
+        return result;
+    }
+
     /// <summary>Allowed client flags requested by enabled plugins in pluginConfigs/NAME/launch.json ({"args": [...]}).</summary>
     public static string LaunchArguments() => string.Join(" ", LaunchArgumentList());
 

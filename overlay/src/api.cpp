@@ -1,6 +1,7 @@
 #include "api.h"
 
 #include <cmath>
+#include <cstring>
 
 #include "graphics.h"
 #include "imgui.h"
@@ -26,11 +27,26 @@ void UiCheckpoint()
     g_haveCheckpoint = true;
 }
 
-void UiRecover()
+uint8_t UiRecover()
 {
-    if (g_haveCheckpoint)
-        ImGui::ErrorRecoveryTryToRecoverState(&g_checkpoint);
+    if (!g_haveCheckpoint)
+        return 0;
     g_haveCheckpoint = false;
+    ImGuiErrorRecoveryState now;
+    ImGui::ErrorRecoveryStoreState(&now);
+    // All fields are shorts, so the struct has no padding.
+    if (memcmp(&now, &g_checkpoint, sizeof(now)) == 0)
+        return 0;
+    // The framework reports the plugin by name; ImGui's own report would assert and draw an error tooltip in game.
+    ImGuiIO& io = ImGui::GetIO();
+    const bool assert_ = io.ConfigErrorRecoveryEnableAssert, log = io.ConfigErrorRecoveryEnableDebugLog,
+               tooltip = io.ConfigErrorRecoveryEnableTooltip;
+    io.ConfigErrorRecoveryEnableAssert = io.ConfigErrorRecoveryEnableDebugLog = io.ConfigErrorRecoveryEnableTooltip = false;
+    ImGui::ErrorRecoveryTryToRecoverState(&g_checkpoint);
+    io.ConfigErrorRecoveryEnableAssert = assert_;
+    io.ConfigErrorRecoveryEnableDebugLog = log;
+    io.ConfigErrorRecoveryEnableTooltip = tooltip;
+    return 1;
 }
 
 ImVec2 V(Vec2 v) { return ImVec2(v.x, v.y); }
@@ -273,7 +289,35 @@ void RootDisarm(int32_t slot) { memory::Disarm(slot); }
 uint8_t RootLatest(int32_t slot, uint64_t* outArgs, uint64_t* outHits) { return memory::Latest(slot, outArgs, outHits); }
 void RootMaintain() { memory::Maintain(); }
 uint8_t TextInputActive() { return overlay::TextInput() == 1 ? 1u : 0u; }
-void MemoryShutdown() { memory::Shutdown(); }
+
+// ImGui's fringe points outward only for clockwise screen order (positive shoelace area with y down).
+void DrawPolygon(int32_t l, const Vec2* p, int32_t n, Vec4 col)
+{
+    if (!p || n < 3 || n > kMaxPolyPoints)
+        return;
+    float area = 0.0f;
+    for (int32_t i = 0, j = n - 1; i < n; j = i++)
+        area += p[j].x * p[i].y - p[i].x * p[j].y;
+    ImDrawList* d = L(l);
+    d->PathClear();
+    if (area >= 0.0f)
+        for (int32_t i = 0; i < n; i++)
+            d->PathLineTo(V(p[i]));
+    else
+        for (int32_t i = n - 1; i >= 0; i--)
+            d->PathLineTo(V(p[i]));
+    d->PathFillConvex(U(col));
+}
+void DrawPolyline(int32_t l, const Vec2* p, int32_t n, Vec4 col, float thickness, uint8_t closed)
+{
+    if (!p || n < 2 || n > kMaxPolyPoints)
+        return;
+    ImDrawList* d = L(l);
+    d->PathClear();
+    for (int32_t i = 0; i < n; i++)
+        d->PathLineTo(V(p[i]));
+    d->PathStroke(U(col), thickness, closed ? ImDrawFlags_Closed : ImDrawFlags_None);
+}
 
 void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4 tint)
 {
@@ -299,9 +343,9 @@ const NativeApi kTable = {
     WindowPos, WindowSize, CursorScreenPos, SetCursorScreenPos, ItemRectMin, ItemRectMax, DisplaySize, PushFont, PopFont,
     ColorEdit4, ToggleKey, SetToggleKey, IsItemClicked, SetNextWindowFocus, BeginTooltip, EndTooltip, MousePos,
     ImageBase, AbsAddress, ResolveSig, ReadMem, ProbeMem, RootArm, RootDisarm, RootLatest, RootMaintain, TextInputActive,
-    MemoryShutdown,
     graphics::Command, graphics::State, UiCheckpoint, UiRecover,
     textures::Create, textures::Update, textures::Destroy, DrawImage,
+    DrawPolygon, DrawPolyline,
 #ifdef CG_EXT
     reinterpret_cast<void*>(&ext::CallBuffered),
 #endif

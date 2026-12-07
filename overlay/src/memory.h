@@ -3,10 +3,8 @@
 
 namespace cg::memory {
 
-// Read-only memory services for plugins (api level 3). Never writes game memory;
+// Memory services for plugins (api level 3): guarded reads and signature scans;
 // root capture uses hardware breakpoints (DR0..DR3).
-
-void Shutdown();
 
 // Runtime base of the main exe (0 when unavailable), and a preferred-base address translated to runtime.
 uint64_t ImageBase();
