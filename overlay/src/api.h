@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 4;
+constexpr uint32_t kApiVersion = 8;
 #else
-constexpr uint32_t kApiVersion = 3;
+constexpr uint32_t kApiVersion = 7;
 #endif
 
 struct Vec2 { float x, y; };
@@ -161,6 +161,19 @@ struct NativeApi {
     void (*rootMaintain)();
     uint8_t (*textInputActive)();
     void (*memoryShutdown)();
+
+    // v4: live display settings (graphics.h).
+    uint8_t (*graphicsCommand)(const char* cmd);
+    uint8_t (*graphicsState)();
+    // Snapshot of the ImGui stacks before a plugin call; recover closes what a throwing plugin left open.
+    void (*uiCheckpoint)();
+    void (*uiRecover)();
+
+    // v7: plugin images (textures.h). RGBA8 in sRGB with straight alpha, stride 0 = tightly packed, handle 0 = none.
+    uint32_t (*textureCreate)(uint32_t w, uint32_t h, const void* rgba, uint32_t stride);
+    uint8_t (*textureUpdate)(uint32_t handle, const void* rgba, uint32_t stride);
+    void (*textureDestroy)(uint32_t handle);
+    void (*drawImage)(int32_t layer, uint32_t handle, Vec2 min, Vec2 max, Vec2 uv0, Vec2 uv1, Vec4 tint);
 #ifdef CG_EXT
     void* ext0;
 #endif

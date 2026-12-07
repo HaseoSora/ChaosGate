@@ -2,10 +2,13 @@
 
 #include <cmath>
 
+#include "graphics.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "log.h"
 #include "memory.h"
 #include "overlay.h"
+#include "textures.h"
 #include "vkcommon.h"
 #ifdef CG_EXT
 #include "ext/ext.h"
@@ -13,6 +16,22 @@
 
 namespace cg::api {
 namespace {
+
+ImGuiErrorRecoveryState g_checkpoint;
+bool g_haveCheckpoint = false;
+
+void UiCheckpoint()
+{
+    ImGui::ErrorRecoveryStoreState(&g_checkpoint);
+    g_haveCheckpoint = true;
+}
+
+void UiRecover()
+{
+    if (g_haveCheckpoint)
+        ImGui::ErrorRecoveryTryToRecoverState(&g_checkpoint);
+    g_haveCheckpoint = false;
+}
 
 ImVec2 V(Vec2 v) { return ImVec2(v.x, v.y); }
 
@@ -256,6 +275,12 @@ void RootMaintain() { memory::Maintain(); }
 uint8_t TextInputActive() { return overlay::TextInput() == 1 ? 1u : 0u; }
 void MemoryShutdown() { memory::Shutdown(); }
 
+void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4 tint)
+{
+    if (const uint64_t id = textures::TexId(tex))
+        L(l)->AddImage(ImTextureRef((ImTextureID)id), V(a), V(b), V(uv0), V(uv1), U(tint));
+}
+
 const NativeApi kTable = {
     sizeof(NativeApi), kApiVersion,
     Log_, WindowHandle, ClientVersion, HomeDir_, MenuOpen, SetMenuOpen, DiagnosticsOpen, SetDiagnosticsOpen, GameFocused,
@@ -275,6 +300,8 @@ const NativeApi kTable = {
     ColorEdit4, ToggleKey, SetToggleKey, IsItemClicked, SetNextWindowFocus, BeginTooltip, EndTooltip, MousePos,
     ImageBase, AbsAddress, ResolveSig, ReadMem, ProbeMem, RootArm, RootDisarm, RootLatest, RootMaintain, TextInputActive,
     MemoryShutdown,
+    graphics::Command, graphics::State, UiCheckpoint, UiRecover,
+    textures::Create, textures::Update, textures::Destroy, DrawImage,
 #ifdef CG_EXT
     reinterpret_cast<void*>(&ext::CallBuffered),
 #endif

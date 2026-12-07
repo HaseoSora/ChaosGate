@@ -21,6 +21,24 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
 
     public PluginLoadContext(string name, string dir) : base(name, isCollectible: true) => _dir = dir;
 
+    private readonly List<GameTexture> _textures = new();
+    internal void Track(GameTexture t) { lock (_textures) _textures.Add(t); }
+    internal void Forget(GameTexture t) { lock (_textures) _textures.Remove(t); }
+
+    // Frees what the plugin did not dispose; returns how many were left.
+    internal int ReleaseTextures()
+    {
+        GameTexture[] left;
+        lock (_textures)
+        {
+            left = _textures.ToArray();
+            _textures.Clear();
+        }
+        foreach (var t in left)
+            t.Dispose();
+        return left.Length;
+    }
+
     protected override Assembly? Load(AssemblyName name)
     {
         if (name.Name == typeof(Host).Assembly.GetName().Name)
@@ -73,10 +91,11 @@ internal static class PluginManager
     public static volatile PluginEntry[] Active = Array.Empty<PluginEntry>();
     public static PluginState State = new();
 
+// Never reuse a level number: an older ChaosGate that accepted it would load a plugin it cannot run.
 #if CHAOSGATE_EXT
-    private static readonly int[] ApiLevels = { 1, 3, 4 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8 };
 #else
-    private static readonly int[] ApiLevels = { 1, 3 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 7 };
 #endif
 
     public static string InstalledRoot => Path.Combine(Host.HomeDir, "plugins");
@@ -88,7 +107,14 @@ internal static class PluginManager
         LoadState();
         Directory.CreateDirectory(InstalledRoot);
         Rescan();
-        foreach (var e in Entries.Values.Where(e => e.Installed != null && State.Enabled.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase)))
+        // Versions published while the game was closed never raise a watcher event.
+        if (State.AutoUpdate)
+            foreach (var e in Entries.Values.Where(e => e.UpdateAvailable).ToList())
+            {
+                Host.Log($"auto-updating {e.InternalName} {e.Installed!.Version} -> {e.Available!.Version}");
+                Install(e);
+            }
+        foreach (var e in Entries.Values.Where(e => !e.Loaded && e.Installed != null && State.Enabled.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase)).ToList())
             Load(e);
         Watch(InstalledRoot);
         Watch(AvailableRoot);
@@ -291,6 +317,7 @@ internal static class PluginManager
         catch (Exception ex)
         {
             ctx?.Memory.Release();
+            alc?.ReleaseTextures();
             e.Error = (ex is TargetInvocationException { InnerException: { } inner } ? inner : ex).Message;
             Host.Log($"{m.InternalName}: load failed: {ex}");
             alc?.Unload();
@@ -306,6 +333,13 @@ internal static class PluginManager
         catch (Exception ex) { Host.Log($"{e.InternalName}: memory release threw: {ex.Message}"); }
         try { e.Instance.Dispose(); }
         catch (Exception ex) { Host.Log($"{e.InternalName}: Dispose threw: {ex.Message}"); }
+        try
+        {
+            var left = e.Context?.ReleaseTextures() ?? 0;
+            if (left > 0)
+                Host.Log($"{e.InternalName}: freed {left} texture(s) it did not dispose");
+        }
+        catch (Exception ex) { Host.Log($"{e.InternalName}: texture release threw: {ex.Message}"); }
         e.Instance = null;
         e.PluginContext = null;
         e.SettingsOpen = false;

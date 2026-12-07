@@ -35,12 +35,14 @@ internal static unsafe class Host
             try
             {
                 Timer.Restart();
+                Native.Api->UiCheckpoint();
                 e.PluginContext?.RaiseUpdate();
                 e.Instance?.Draw();
                 e.DrawMs = e.DrawMs * 0.95 + Timer.Elapsed.TotalMilliseconds * 0.05;
             }
             catch (Exception ex)
             {
+                Native.Api->UiRecover();
                 PluginManager.Fault(e, ex);
             }
         }
@@ -50,13 +52,17 @@ internal static unsafe class Host
                 continue;
             try
             {
+                Native.Api->UiCheckpoint();
                 Ui.SetNextWindowSize(new System.Numerics.Vector2(420, 0), Cond.FirstUseEver);
+                Ui.PushFont(Font.Body, Math.Clamp(Style.Settings.PluginTextSize, 12f, 20f));
                 if (Ui.Begin($"{e.Display.Name} settings###settings-{e.InternalName}", ref e.SettingsOpen))
                     e.Instance.DrawSettings();
                 Ui.End();
+                Ui.PopFont();
             }
             catch (Exception ex)
             {
+                Native.Api->UiRecover();
                 PluginManager.Fault(e, ex);
             }
         }

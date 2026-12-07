@@ -11,7 +11,7 @@ Plugins run on a shared server. They must follow the Re-Fragmented server rules:
 - Nothing that replaces a game mechanic or an item players earn or buy, such as a map reveal.
 - Never read, store or send the player's login or the server address.
 
-ChaosGate never writes game memory or game files, and plugins should not either.
+ChaosGate never changes game files. The only change it makes in the running client is through the client's own display settings (`SetDisplay`), and plugins should not write game memory either.
 
 ## Quick start
 
@@ -40,7 +40,7 @@ A plugin outside this repo can reference `framework\ChaosGate.Framework.dll` fro
 | `Author`, `Description`, `Tags` | Shown in the plugin manager. |
 | `Version` | `major.minor.patch`. A higher version in `plugins-available` updates installed copies. |
 | `Assembly` | The plugin's DLL file name. |
-| `ApiLevel` | `1` for the standard API, `3` when the plugin uses `context.Memory`. |
+| `ApiLevel` | `1` for the standard API, `3` when the plugin uses `context.Memory`, `5` when it uses `Game.SetDisplay`, `7` when it uses `GameTexture` (both ChaosGate 0.8.0 or later). |
 | `Changelog` | Shown in the plugin manager. `\n` starts a new line. |
 
 ## Lifecycle and threads
@@ -75,6 +75,8 @@ The plugin class implements `IChaosPlugin`:
 - `Game.TextInputOpen`: chat or the login box has the keyboard. Ignore hotkeys while it is true.
 - `Game.OverlayMenuOpen`: the plugin manager is open.
 - `Memory` (API level 3): read-only memory access with signature scanning. Signatures can break on any client update.
+- `Game.SetDisplay(command)` (API level 5): changes a display setting live through the game's own console handler. Only these are accepted: `hdr on|off`, `exposure 0.5-2`, `ssao 0-1`, `shadow_distance 0-24000`, `distant_lod on|off`, `presentation_filter linear|nearest`, `deflicker on|off`. `Game.DisplayState` shows whether it is ready.
+- `GameTexture` (API level 7): `GameTexture.Create(width, height, rgba)` uploads 8-bit RGBA pixels (sRGB, straight alpha, up to 2048x2048) and `Draw.Image(texture, min, max, uv0, uv1, tint)` draws them. Create, `Update` and `Dispose` work from any thread; the image shows from the next frame. Textures a plugin does not dispose are freed when it unloads.
 
 `Ui` wraps Dear ImGui: windows, text, buttons, checkboxes, sliders, combos, colour pickers, tables, tabs, popups and tooltips. `Draw` draws lines, rectangles, triangles and text. Pass `foreground: true` to draw over every window. `Colors` gives the current ChaosGate theme colours, so a plugin matches the user's theme.
 

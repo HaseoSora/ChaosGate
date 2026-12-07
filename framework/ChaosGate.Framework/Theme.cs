@@ -99,6 +99,7 @@ internal sealed class FrameworkSettings
     public float Opacity { get; set; } = 0.98f;
     public float Rounding { get; set; }
     public float UiScale { get; set; } = 1f;
+    public float PluginTextSize { get; set; } = 15f;
     public bool Decorations { get; set; } = true;
     public bool Notifications { get; set; } = true;
     public bool CompactCards { get; set; }

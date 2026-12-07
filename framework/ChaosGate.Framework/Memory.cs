@@ -52,8 +52,8 @@ public sealed unsafe class RootWatch : IDisposable
 }
 
 /// <summary>Read-only access to the client's memory: guarded reads, signature resolve and
-/// hardware-breakpoint root capture. Never writes game memory.</summary>
-public sealed unsafe class GameMemory
+/// hardware-breakpoint root capture.</summary>
+public sealed unsafe partial class GameMemory
 {
     private readonly List<RootWatch> _watches = new();
     private static GameMemory? _live;
@@ -66,7 +66,7 @@ public sealed unsafe class GameMemory
     }
 
     /// <summary>Runtime base of the client exe.</summary>
-    public nint ImageBase { get; }
+    public nint ImageBase => ImageBaseValue;
 
     /// <summary>True when the memory services are usable (overlay api level 3 or newer).</summary>
     public bool Available => Native.Api != null && Native.Api->Version >= 3 && ImageBaseValue != 0;
@@ -140,7 +140,12 @@ public sealed unsafe class GameMemory
                 w.Dispose();
             _watches.Clear();
         }
+        ReleasePatches();
     }
+
+    partial void ReleasePatches();
+
+    static partial void RestoreAllPatches();
 
     /// <summary>Arms breakpoints on threads created after the last call; ~1/s from the host.</summary>
     internal static void Maintain()
@@ -156,6 +161,7 @@ public sealed unsafe class GameMemory
 
     internal static void ShutdownAll()
     {
+        RestoreAllPatches();
         if (Native.Api == null || Native.Api->Version < 3)
             return;
         _live = null;

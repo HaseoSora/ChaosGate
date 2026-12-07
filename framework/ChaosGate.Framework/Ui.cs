@@ -379,4 +379,16 @@ public static unsafe class Draw
         var bytes = System.Text.Encoding.UTF8.GetBytes(text + "\0");
         fixed (byte* p = bytes) A->DrawText(Layer(foreground), pos, color, p, (int)font, size);
     }
+
+    /// <summary>Draws a texture into min..max. uv0/uv1 select the part of it (0..1); tint multiplies it (sRGB, white = unchanged).
+    /// Nothing is drawn before the first upload or after Dispose. API level 7.</summary>
+    public static void Image(GameTexture texture, Vector2 min, Vector2 max, Vector2 uv0, Vector2 uv1, Vector4 tint, bool foreground = false)
+    {
+        var h = texture.Handle;
+        if (h != 0)
+            A->DrawImage(Layer(foreground), h, min, max, uv0, uv1, tint);
+    }
+
+    public static void Image(GameTexture texture, Vector2 min, Vector2 max, bool foreground = false) =>
+        Image(texture, min, max, Vector2.Zero, Vector2.One, Vector4.One, foreground);
 }

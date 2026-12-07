@@ -31,6 +31,8 @@ bool Disabled();
 
 // Host state for the plugin API (api.cpp).
 HWND Hwnd();
+// Thread that owns the game window; 0 until bound.
+uint32_t WindowThread();
 const char* ClientVersion();
 bool MenuOpen();
 void SetMenuOpen(bool open);

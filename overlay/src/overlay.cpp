@@ -12,16 +12,18 @@
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_impl_win32.h"
+#include "graphics.h"
 #include "log.h"
 #include "login.h"
 #include "host.h"
+#include "textures.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 namespace cg::overlay {
 namespace {
 
-constexpr const char* kVersion = "0.7.0";
+constexpr const char* kVersion = "0.8.0";
 
 // g_imgui guards the ImGui context (window thread feeds input, render thread builds frames).
 // g_render serialises the render thread's GPU work, which runs without g_imgui held.
@@ -222,6 +224,8 @@ bool BlockRawInput(LPARAM l, bool mouse, bool keyboard)
 LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     WNDPROC orig = g_origProc;
+    if (graphics::OnMessage(m, t_inFrame || g_disabled))
+        return 0;
     if (t_inFrame || g_disabled)
         return CallWindowProcW(orig, h, m, w, l);
 
@@ -322,6 +326,7 @@ bool BindBackend(const FrameTarget& t)
 {
     if (g_backend && (g_backendDevice != t.deviceKey || g_backendFormat != t.format || g_backendQueue != t.queue)) {
         WaitDeviceIdle(g_backendDevice);
+        textures::ReleaseGpu();
         ImGui_ImplVulkan_Shutdown();
         g_backend = false;
         Log("ImGui Vulkan backend released for rebind");
@@ -339,7 +344,7 @@ bool BindBackend(const FrameTarget& t)
     ii.Device = t.device;
     ii.QueueFamily = t.family;
     ii.Queue = t.queue;
-    ii.DescriptorPoolSize = 64;
+    ii.DescriptorPoolSize = 64 + textures::kMaxTextures;
     ii.MinImageCount = 2;
     ii.ImageCount = t.imageCount > 8 ? t.imageCount : 8;
     ii.PipelineInfoMain.RenderPass = t.renderPass;
@@ -380,6 +385,7 @@ void DrawUi(const FrameTarget& t)
         }
     }
 
+    graphics::Tick();
     const api::ManagedApi* managed = host::Managed();
     if (managed) {
         ImGuiErrorRecoveryState state;
@@ -446,6 +452,7 @@ void DrawUi(const FrameTarget& t)
 
 bool Disabled() { return g_disabled; }
 HWND Hwnd() { return g_hwnd; }
+uint32_t WindowThread() { return g_windowThread; }
 const char* ClientVersion() { return g_clientVersion.c_str(); }
 bool MenuOpen() { return g_visible; }
 void SetMenuOpen(bool open) { g_visible = open; }
@@ -487,6 +494,7 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
         }
 
         MatchStyleToFormat(t.format);
+        textures::Process(t);
         ProbeTextInput();
         MaybeAutoLogin();
         ImGui_ImplVulkan_NewFrame();
@@ -516,6 +524,7 @@ void OnDeviceDestroyed(void* deviceKey)
     std::lock_guard<std::mutex> renderLock(g_render);
     std::lock_guard<std::recursive_mutex> lk(g_imgui);
     if (g_backend && g_backendDevice == deviceKey) {
+        textures::ReleaseGpu();
         ImGui_ImplVulkan_Shutdown();
         g_backend = false;
         g_backendDevice = nullptr;

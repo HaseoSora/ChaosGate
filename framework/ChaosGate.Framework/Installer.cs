@@ -6,19 +6,32 @@ namespace ChaosGate;
 
 internal static unsafe partial class Installer
 {
-    private enum Page { Installed, All, Updates, Profiles, Appearance, Settings, About }
+    private enum Page { Installed, All, Updates, Settings, About }
+    private enum SettingsTab { General, Appearance, Profiles }
 
     private static readonly (Page Page, string Label)[] Nav =
     {
-        (Page.Installed, "INSTALLED"), (Page.All, "ALL PLUGINS"), (Page.Updates, "UPDATES"), (Page.Profiles, "PROFILES"),
-        (Page.Appearance, "APPEARANCE"), (Page.Settings, "SETTINGS"), (Page.About, "ABOUT"),
+        (Page.Installed, "INSTALLED"), (Page.All, "ALL PLUGINS"), (Page.Updates, "UPDATES"),
+        (Page.Settings, "SETTINGS"), (Page.About, "ABOUT"),
     };
+
+    private static readonly (SettingsTab Tab, string Label)[] Tabs =
+    {
+        (SettingsTab.General, "GENERAL"), (SettingsTab.Appearance, "APPEARANCE"), (SettingsTab.Profiles, "PROFILES"),
+    };
+
+    private const float CardTitleSize = 16f, CardTextSize = 14f, CardMetaSize = 12f;
 
     private static readonly string[] SortModes = { "Name", "Status", "Author" };
 
     private static Page _page = Page.Installed;
+    private static SettingsTab _tab = SettingsTab.General;
 #if CHAOSGATE_TEST
-    private static readonly Page[] TestPages = { Page.Installed, Page.Appearance, Page.Settings, Page.Profiles, Page.About, Page.All };
+    private static readonly (Page, SettingsTab)[] TestPages =
+    {
+        (Page.Installed, SettingsTab.General), (Page.Settings, SettingsTab.Appearance), (Page.Settings, SettingsTab.General),
+        (Page.Settings, SettingsTab.Profiles), (Page.About, SettingsTab.General), (Page.All, SettingsTab.General),
+    };
 #endif
     private static string _search = "";
     private static string? _expanded;
@@ -51,7 +64,7 @@ internal static unsafe partial class Installer
 #if CHAOSGATE_TEST
             var tp = Environment.GetEnvironmentVariable("CHAOSGATE_TEST_PAGE");
             if (tp != null && int.TryParse(tp, out var ti))
-                _page = TestPages[ti % TestPages.Length];
+                (_page, _tab) = TestPages[ti % TestPages.Length];
             foreach (var te in PluginManager.Active)
                 te.SettingsOpen = Environment.GetEnvironmentVariable("CHAOSGATE_TEST_SETTINGS") == "1";
 #endif
@@ -70,12 +83,6 @@ internal static unsafe partial class Installer
                 case Page.All:
                 case Page.Updates:
                     DrawList();
-                    break;
-                case Page.Profiles:
-                    DrawProfiles();
-                    break;
-                case Page.Appearance:
-                    DrawAppearance();
                     break;
                 case Page.Settings:
                     DrawSettings();
@@ -165,7 +172,7 @@ internal static unsafe partial class Installer
         Ui.Spacing();
         foreach (var (page, label) in Nav)
         {
-            if (page == Page.Profiles)
+            if (page == Page.Settings)
             {
                 Ui.Spacing();
                 Ui.Separator();
@@ -176,7 +183,6 @@ internal static unsafe partial class Installer
                 Page.Installed => PluginManager.Entries.Values.Count(e => e.Installed != null),
                 Page.All => PluginManager.Entries.Count,
                 Page.Updates => PluginManager.Entries.Values.Count(e => e.UpdateAvailable),
-                Page.Profiles => PluginManager.State.Profiles.Count,
                 _ => -1,
             };
             var selected = _page == page;
@@ -324,13 +330,14 @@ internal static unsafe partial class Installer
         Ui.BeginChild("##card", new Vector2(0, 0), ChildFlags.Borders | ChildFlags.AutoResizeY | ChildFlags.AlwaysUseWindowPadding);
         var cardPos = Ui.WindowPos;
 
-        Ui.PushFont(Font.Display, 19f);
+        Ui.PushFont(Font.Body, CardTextSize);
+        Ui.PushFont(Font.Display, CardTitleSize);
         Ui.Text(m.Name);
         Ui.PopFont();
         Ui.SameLine(0, 10);
         Widgets.Badge(status, statusColor);
         var meta = $"v{m.Version}  //  {m.Author}";
-        Ui.PushFont(Font.Mono, 13f);
+        Ui.PushFont(Font.Mono, CardMetaSize);
         Ui.SameLine(Math.Max(Ui.WindowSize.X - Ui.CalcTextSize(meta).X - 14, 0));
         Ui.TextDisabled(meta);
         Ui.PopFont();
@@ -422,6 +429,7 @@ internal static unsafe partial class Installer
             Ui.Unindent(8);
         }
 
+        Ui.PopFont();
         var cardSize = Ui.WindowSize;
         ChaosGate.Draw.RectFilled(cardPos, cardPos + new Vector2(3, cardSize.Y), statusColor);
         Ui.EndChild();
@@ -430,7 +438,8 @@ internal static unsafe partial class Installer
 
     private static void DrawProfiles()
     {
-        PageHeader("Profiles", "Named sets of enabled plugins. Applying one switches plugins on and off at once.");
+        Ui.TextDisabled("Named sets of enabled plugins. Applying one switches plugins on and off at once.");
+        Ui.Spacing();
         var profiles = PluginManager.State.Profiles;
         Ui.SetNextItemWidth(260);
         Ui.InputTextWithHint("##newprofile", "Profile name", ref _newProfile, 40);
@@ -451,7 +460,7 @@ internal static unsafe partial class Installer
         {
             Ui.PushId("profile" + name);
             Ui.BeginChild("##profile", Vector2.Zero, ChildFlags.Borders | ChildFlags.AutoResizeY | ChildFlags.AlwaysUseWindowPadding);
-            Ui.PushFont(Font.Display, 18f);
+            Ui.PushFont(Font.Display, CardTitleSize);
             Ui.Text(name);
             Ui.PopFont();
             Ui.TextDisabled(plugins.Count == 0 ? "No plugins" : string.Join(", ", plugins));
@@ -480,9 +489,9 @@ internal static unsafe partial class Installer
 
     private static void DrawAppearance()
     {
-        PageHeader("Appearance", "Themes apply to ChaosGate and every plugin window.");
+        Ui.TextDisabled("Themes apply to ChaosGate and every plugin window.");
+        Ui.Spacing();
         var changed = false;
-        var x0 = Ui.CursorScreenPos.X;
         var avail = Ui.ContentRegionAvail.X;
         var w = 196f;
         var perRow = Math.Max(1, (int)((avail + 8) / (w + 8)));
@@ -510,7 +519,6 @@ internal static unsafe partial class Installer
             if (selected)
                 ChaosGate.Draw.Rect(min, max, p.Accent, 0, 2f);
         }
-        _ = x0;
 
         Ui.Spacing();
         Ui.SeparatorText("Customise");
@@ -541,6 +549,11 @@ internal static unsafe partial class Installer
         var scale = (int)MathF.Round(S.UiScale * 100);
         Ui.SetNextItemWidth(260);
         if (Ui.SliderInt("Text and UI size", ref scale, 75, 200, "%d%%")) { S.UiScale = scale / 100f; changed = true; }
+        var pluginText = (int)MathF.Round(S.PluginTextSize);
+        Ui.SetNextItemWidth(260);
+        if (Ui.SliderInt("Plugin settings text", ref pluginText, 12, 20, "%d px")) { S.PluginTextSize = pluginText; changed = true; }
+        if (Ui.IsItemHovered())
+            Ui.SetTooltip("Text size in plugin settings windows, before the UI size above.");
         var deco = S.Decorations;
         if (Ui.Checkbox("Header line art and frame corners", ref deco)) { S.Decorations = deco; changed = true; }
         var compact = S.CompactCards;
@@ -561,7 +574,53 @@ internal static unsafe partial class Installer
 
     private static void DrawSettings()
     {
-        PageHeader("Settings", "How ChaosGate behaves in game.");
+        PageHeader("Settings", "");
+        DrawTabs();
+        Ui.BeginChild("##settings-body", Vector2.Zero);
+        switch (_tab)
+        {
+            case SettingsTab.General:
+                DrawGeneral();
+                break;
+            case SettingsTab.Appearance:
+                DrawAppearance();
+                break;
+            case SettingsTab.Profiles:
+                DrawProfiles();
+                break;
+        }
+        Ui.EndChild();
+    }
+
+    private static void DrawTabs()
+    {
+        var start = Ui.CursorScreenPos;
+        var right = start.X + Ui.ContentRegionAvail.X;
+        for (var i = 0; i < Tabs.Length; i++)
+        {
+            var (tab, label) = Tabs[i];
+            if (i > 0)
+                Ui.SameLine(0, 4);
+            Ui.PushFont(Font.Display, 15f);
+            var w = Ui.CalcTextSize(label).X + 28;
+            var selected = _tab == tab;
+            if (Ui.Selectable($"{label}##tab{tab}", selected, SelectableFlags.None, new Vector2(w, 24)))
+                _tab = tab;
+            Ui.PopFont();
+            var min = Ui.ItemRectMin;
+            var max = Ui.ItemRectMax;
+            if (selected)
+                ChaosGate.Draw.RectFilled(new Vector2(min.X, max.Y - 2), max, T.Accent);
+            if (tab == SettingsTab.Profiles && PluginManager.State.Profiles.Count > 0)
+                ChaosGate.Draw.Text(new Vector2(max.X - 12, min.Y + 2), T.TextDim, PluginManager.State.Profiles.Count.ToString(), Font.Mono, 11f);
+        }
+        var y = Ui.ItemRectMax.Y;
+        ChaosGate.Draw.Line(new Vector2(start.X, y), new Vector2(right, y), T.Border, 1f);
+        Ui.Dummy(new Vector2(0, 6));
+    }
+
+    private static void DrawGeneral()
+    {
         var state = PluginManager.State;
 
         Ui.SeparatorText("Controls");
@@ -634,7 +693,7 @@ internal static unsafe partial class Installer
         Ui.PopFont();
         Ui.Spacing();
         Ui.SeparatorText("Ground rules");
-        Ui.TextWrapped("ChaosGate plugins never change game files or game memory. Following the server's wishes, they add no automation, " +
+        Ui.TextWrapped("ChaosGate plugins never change game files, and only change display settings in the running game. Following the server's wishes, they add no automation, " +
                        "reveal nothing the game keeps hidden, and replace nothing players earn or buy.");
         Ui.Spacing();
         Ui.TextDisabled("A fan-made tool for the Re-Fragmented community. Not affiliated with the game's rights holders.");

@@ -95,7 +95,24 @@ public sealed unsafe partial class GameInfo
     /// <summary>The ChaosGate plugin manager is open. Keys typed into it still reach the game
     /// window as messages, so input trackers should ignore them.</summary>
     public bool OverlayMenuOpen => Native.Api->MenuOpen() != 0;
+
+    /// <summary>Changes a display setting live through the client's own console command handler (API level 5).
+    /// Accepted: "hdr on|off", "exposure 0.5-2", "ssao 0-1", "shadow_distance 0-24000", "distant_lod on|off",
+    /// "presentation_filter linear|nearest", "deflicker on|off". False when refused.</summary>
+    public bool SetDisplay(string command)
+    {
+        if (Native.Api == null || Native.Api->Version < 4 || string.IsNullOrWhiteSpace(command))
+            return false;
+        var bytes = System.Text.Encoding.UTF8.GetBytes(command + "\0");
+        fixed (byte* p = bytes) return Native.Api->GraphicsCommand(p) != 0;
+    }
+
+    /// <summary>Progress of <see cref="SetDisplay"/>: the first command finds the client's settings, which takes a moment.</summary>
+    public DisplayState DisplayState =>
+        Native.Api == null || Native.Api->Version < 4 ? DisplayState.Unavailable : (DisplayState)Native.Api->GraphicsState();
 }
+
+public enum DisplayState { Idle = 0, Locating = 1, Ready = 2, Unavailable = 3 }
 
 /// <summary>Everything a plugin gets from ChaosGate.</summary>
 public sealed class PluginContext

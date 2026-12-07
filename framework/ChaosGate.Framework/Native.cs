@@ -137,6 +137,14 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<void> RootMaintain;
     public delegate* unmanaged<byte> TextInputActive;
     public delegate* unmanaged<void> MemoryShutdown;
+    public delegate* unmanaged<byte*, byte> GraphicsCommand;
+    public delegate* unmanaged<byte> GraphicsState;
+    public delegate* unmanaged<void> UiCheckpoint;
+    public delegate* unmanaged<void> UiRecover;
+    public delegate* unmanaged<uint, uint, void*, uint, uint> TextureCreate;
+    public delegate* unmanaged<uint, void*, uint, byte> TextureUpdate;
+    public delegate* unmanaged<uint, void> TextureDestroy;
+    public delegate* unmanaged<int, uint, Vec2, Vec2, Vec2, Vec2, Vec4, void> DrawImage;
 #if CHAOSGATE_EXT
     public void* Ext0;
 #endif
@@ -179,9 +187,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 4;
+    public const uint ApiVersion = 8;
 #else
-    public const uint ApiVersion = 3;
+    public const uint ApiVersion = 7;
 #endif
     public static NativeApi* Api;
     public static string ClientVersion() => new((sbyte*)Api->ClientVersion());
