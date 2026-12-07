@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>ChaosGate</AssemblyName>
+    <RootNamespace>ChaosGate.Launcher</RootNamespace>
+    <Version>0.7.0</Version>
+    <Product>ChaosGate</Product>
+    <Description>Plugin launcher for the Re-Fragmented client</Description>
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+    <ApplicationIcon>assets\chaosgate.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="overlay\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <BridgeProject>..\..\bridge\ChaosGate.Bridge\ChaosGate.Bridge.csproj</BridgeProject>
+    <BridgeOut>..\..\bridge\ChaosGate.Bridge\bin\Release\net48\</BridgeOut>
+  </PropertyGroup>
+
+  <Target Name="BuildBridge" BeforeTargets="BeforeBuild">
+    <MSBuild Projects="$(BridgeProject)" Targets="Restore;Build" Properties="Configuration=Release" />
+  </Target>
+
+  <Target Name="CopyBridge" AfterTargets="Build;Publish">
+    <ItemGroup>
+      <BridgeFiles Include="$(BridgeOut)ChaosGate.Bridge.exe;$(BridgeOut)ChaosGate.Bridge.exe.config" />
+    </ItemGroup>
+    <Copy SourceFiles="@(BridgeFiles)" DestinationFolder="$(OutDir)bridge" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(PublishDir)' != ''" SourceFiles="@(BridgeFiles)" DestinationFolder="$(PublishDir)bridge" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

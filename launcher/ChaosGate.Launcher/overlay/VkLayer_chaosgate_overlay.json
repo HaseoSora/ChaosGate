@@ -1,0 +1,14 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_CHAOSGATE_overlay",
+        "type": "GLOBAL",
+        "library_path": ".\\chaosgate_overlay.dll",
+        "api_version": "1.4.370",
+        "implementation_version": "1",
+        "description": "ChaosGate in-game overlay",
+        "functions": {
+            "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+        }
+    }
+}

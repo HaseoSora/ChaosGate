@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <PathMap>$(MSBuildThisFileDirectory)=/chaosgate/</PathMap>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+</Project>

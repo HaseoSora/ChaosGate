@@ -1,0 +1,287 @@
+#include "api.h"
+
+#include <cmath>
+
+#include "imgui.h"
+#include "log.h"
+#include "memory.h"
+#include "overlay.h"
+#include "vkcommon.h"
+#ifdef CG_EXT
+#include "ext/ext.h"
+#endif
+
+namespace cg::api {
+namespace {
+
+ImVec2 V(Vec2 v) { return ImVec2(v.x, v.y); }
+
+// Style colours are linearised on sRGB swapchains (overlay.cpp); plugin colours get the same treatment.
+ImVec4 C(Vec4 c)
+{
+    if (!overlay::StyleLinear())
+        return ImVec4(c.x, c.y, c.z, c.w);
+    return ImVec4(powf(c.x, 2.2f), powf(c.y, 2.2f), powf(c.z, 2.2f), c.w);
+}
+
+bool B(uint8_t v) { return v != 0; }
+
+struct BoolRef {
+    uint8_t* p;
+    bool v;
+    explicit BoolRef(uint8_t* ptr) : p(ptr), v(ptr && *ptr) {}
+    bool* get() { return p ? &v : nullptr; }
+    ~BoolRef()
+    {
+        if (p)
+            *p = v ? 1 : 0;
+    }
+};
+
+void Log_(const char* t) { Log("%s", t ? t : ""); }
+void* WindowHandle() { return overlay::Hwnd(); }
+const char* ClientVersion() { return overlay::ClientVersion(); }
+std::wstring g_home;
+const wchar_t* HomeDir_()
+{
+    if (g_home.empty())
+        g_home = HomeDir();
+    return g_home.c_str();
+}
+uint8_t MenuOpen() { return overlay::MenuOpen(); }
+void SetMenuOpen(uint8_t v) { overlay::SetMenuOpen(B(v)); }
+uint8_t DiagnosticsOpen() { return overlay::DiagnosticsOpen(); }
+void SetDiagnosticsOpen(uint8_t v) { overlay::SetDiagnosticsOpen(B(v)); }
+uint8_t GameFocused() { return GetForegroundWindow() == overlay::Hwnd(); }
+
+// Posted, so it reaches the game whether or not it has focus.
+void PostKey(uint32_t vk, uint8_t down)
+{
+    HWND h = overlay::Hwnd();
+    if (!h || vk == 0 || vk > 255)
+        return;
+    const UINT scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    LPARAM l = 1 | ((LPARAM)scan << 16);
+    if (!down)
+        l |= (1LL << 30) | (1LL << 31);
+    PostMessageW(h, down ? WM_KEYDOWN : WM_KEYUP, vk, l);
+}
+double Time() { return ImGui::GetTime(); }
+
+uint8_t Begin(const char* n, uint8_t* open, int32_t f)
+{
+    BoolRef o(open);
+    return ImGui::Begin(n, o.get(), f);
+}
+void End() { ImGui::End(); }
+uint8_t BeginChild(const char* id, Vec2 s, int32_t cf, int32_t wf) { return ImGui::BeginChild(id, V(s), cf, wf); }
+void EndChild() { ImGui::EndChild(); }
+void SetNextWindowPos(Vec2 p, int32_t c) { ImGui::SetNextWindowPos(V(p), c); }
+void SetNextWindowSize(Vec2 s, int32_t c) { ImGui::SetNextWindowSize(V(s), c); }
+void SetNextWindowSizeConstraints(Vec2 a, Vec2 b) { ImGui::SetNextWindowSizeConstraints(V(a), V(b)); }
+void SetNextWindowBgAlpha(float a) { ImGui::SetNextWindowBgAlpha(a); }
+
+void Text(const char* t) { ImGui::TextUnformatted(t); }
+void TextColored(Vec4 c, const char* t)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, C(c));
+    ImGui::TextUnformatted(t);
+    ImGui::PopStyleColor();
+}
+void TextDisabled(const char* t) { ImGui::TextDisabled("%s", t); }
+void TextWrapped(const char* t) { ImGui::TextWrapped("%s", t); }
+void LabelText(const char* l, const char* t) { ImGui::LabelText(l, "%s", t); }
+void BulletText(const char* t) { ImGui::BulletText("%s", t); }
+void SetTooltip(const char* t) { ImGui::SetTooltip("%s", t); }
+
+uint8_t Button(const char* l, Vec2 s) { return ImGui::Button(l, V(s)); }
+uint8_t SmallButton(const char* l) { return ImGui::SmallButton(l); }
+uint8_t Checkbox(const char* l, uint8_t* v)
+{
+    BoolRef r(v);
+    return ImGui::Checkbox(l, r.get());
+}
+uint8_t RadioButton(const char* l, uint8_t a) { return ImGui::RadioButton(l, B(a)); }
+uint8_t Selectable(const char* l, uint8_t sel, int32_t f, Vec2 s) { return ImGui::Selectable(l, B(sel), f, V(s)); }
+uint8_t SliderFloat(const char* l, float* v, float a, float b, const char* f) { return ImGui::SliderFloat(l, v, a, b, f ? f : "%.3f"); }
+uint8_t SliderInt(const char* l, int32_t* v, int32_t a, int32_t b, const char* f) { return ImGui::SliderInt(l, v, a, b, f ? f : "%d"); }
+uint8_t InputInt(const char* l, int32_t* v, int32_t step) { return ImGui::InputInt(l, v, step); }
+uint8_t InputFloat(const char* l, float* v, float step, const char* f) { return ImGui::InputFloat(l, v, step, 0.0f, f ? f : "%.3f"); }
+uint8_t InputText(const char* l, char* b, int32_t n, int32_t f) { return ImGui::InputText(l, b, (size_t)n, f); }
+uint8_t InputTextWithHint(const char* l, const char* h, char* b, int32_t n, int32_t f) { return ImGui::InputTextWithHint(l, h, b, (size_t)n, f); }
+uint8_t Combo(const char* l, int32_t* c, const char* items) { return ImGui::Combo(l, c, items); }
+void ProgressBar(float f, Vec2 s, const char* o) { ImGui::ProgressBar(f, V(s), o); }
+uint8_t CollapsingHeader(const char* l, int32_t f) { return ImGui::CollapsingHeader(l, f); }
+uint8_t TreeNode(const char* l) { return ImGui::TreeNode(l); }
+void TreePop() { ImGui::TreePop(); }
+
+void Separator() { ImGui::Separator(); }
+void SeparatorText(const char* t) { ImGui::SeparatorText(t); }
+void SameLine(float o, float s) { ImGui::SameLine(o, s); }
+void Spacing() { ImGui::Spacing(); }
+void Dummy(Vec2 s) { ImGui::Dummy(V(s)); }
+void Indent(float w) { ImGui::Indent(w); }
+void Unindent(float w) { ImGui::Unindent(w); }
+void BeginGroup() { ImGui::BeginGroup(); }
+void EndGroup() { ImGui::EndGroup(); }
+Vec2 ContentRegionAvail()
+{
+    ImVec2 v = ImGui::GetContentRegionAvail();
+    return {v.x, v.y};
+}
+void SetNextItemWidth(float w) { ImGui::SetNextItemWidth(w); }
+float FrameHeight() { return ImGui::GetFrameHeight(); }
+Vec2 CalcTextSize(const char* t)
+{
+    ImVec2 v = ImGui::CalcTextSize(t);
+    return {v.x, v.y};
+}
+void AlignTextToFramePadding() { ImGui::AlignTextToFramePadding(); }
+
+uint8_t BeginTabBar(const char* id, int32_t f) { return ImGui::BeginTabBar(id, f); }
+void EndTabBar() { ImGui::EndTabBar(); }
+uint8_t BeginTabItem(const char* l, uint8_t* open, int32_t f)
+{
+    BoolRef o(open);
+    return ImGui::BeginTabItem(l, o.get(), f);
+}
+void EndTabItem() { ImGui::EndTabItem(); }
+uint8_t BeginTable(const char* id, int32_t c, int32_t f, Vec2 s) { return ImGui::BeginTable(id, c, f, V(s)); }
+void EndTable() { ImGui::EndTable(); }
+void TableSetupColumn(const char* l, int32_t f, float w) { ImGui::TableSetupColumn(l, f, w); }
+void TableHeadersRow() { ImGui::TableHeadersRow(); }
+void TableNextRow() { ImGui::TableNextRow(); }
+uint8_t TableNextColumn() { return ImGui::TableNextColumn(); }
+
+void PushId(const char* id) { ImGui::PushID(id); }
+void PopId() { ImGui::PopID(); }
+uint8_t IsItemHovered() { return ImGui::IsItemHovered(); }
+uint8_t IsWindowHovered() { return ImGui::IsWindowHovered(); }
+void PushStyleColor(int32_t i, Vec4 c) { ImGui::PushStyleColor(i, C(c)); }
+void PopStyleColor(int32_t n) { ImGui::PopStyleColor(n); }
+void PushStyleVar(int32_t i, float v) { ImGui::PushStyleVar(i, v); }
+void PushStyleVar2(int32_t i, Vec2 v) { ImGui::PushStyleVar(i, V(v)); }
+void PopStyleVar(int32_t n) { ImGui::PopStyleVar(n); }
+void BeginDisabled(uint8_t d) { ImGui::BeginDisabled(B(d)); }
+void EndDisabled() { ImGui::EndDisabled(); }
+uint8_t BeginPopupContextItem(const char* id) { return ImGui::BeginPopupContextItem(id); }
+void OpenPopup(const char* id) { ImGui::OpenPopup(id); }
+uint8_t BeginPopup(const char* id) { return ImGui::BeginPopup(id); }
+uint8_t BeginPopupModal(const char* n, uint8_t* open, int32_t f)
+{
+    BoolRef o(open);
+    return ImGui::BeginPopupModal(n, o.get(), f);
+}
+void EndPopup() { ImGui::EndPopup(); }
+void CloseCurrentPopup() { ImGui::CloseCurrentPopup(); }
+
+void StyleSetColor(int32_t i, Vec4 c)
+{
+    if (i >= 0 && i < ImGuiCol_COUNT)
+        ImGui::GetStyle().Colors[i] = C(c);
+}
+void StyleSetParams(const StyleParams* p)
+{
+    if (!p)
+        return;
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.Alpha = p->alpha < 0.2f ? 0.2f : p->alpha > 1.0f ? 1.0f : p->alpha;
+    s.WindowRounding = p->windowRounding;
+    s.ChildRounding = p->childRounding;
+    s.FrameRounding = p->frameRounding;
+    s.PopupRounding = p->popupRounding;
+    s.ScrollbarRounding = p->scrollbarRounding;
+    s.GrabRounding = p->grabRounding;
+    s.TabRounding = p->tabRounding;
+    s.WindowBorderSize = p->windowBorderSize;
+    s.ChildBorderSize = p->childBorderSize;
+    s.PopupBorderSize = p->popupBorderSize;
+    s.FrameBorderSize = p->frameBorderSize;
+    s.WindowPadding = V(p->windowPadding);
+    s.FramePadding = V(p->framePadding);
+    s.ItemSpacing = V(p->itemSpacing);
+    s.ItemInnerSpacing = V(p->itemInnerSpacing);
+    s.WindowTitleAlign = V(p->windowTitleAlign);
+    s.FontScaleMain = p->fontScale < 0.6f ? 0.6f : p->fontScale > 2.5f ? 2.5f : p->fontScale;
+}
+ImDrawList* L(int32_t layer) { return layer == 1 ? ImGui::GetForegroundDrawList() : ImGui::GetWindowDrawList(); }
+ImU32 U(Vec4 c) { return ImGui::ColorConvertFloat4ToU32(C(c)); }
+void DrawLine(int32_t l, Vec2 a, Vec2 b, Vec4 c, float t) { L(l)->AddLine(V(a), V(b), U(c), t); }
+void DrawRect(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r, float t) { L(l)->AddRect(V(a), V(b), U(c), r, t); }
+void DrawRectFilled(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r) { L(l)->AddRectFilled(V(a), V(b), U(c), r); }
+void DrawRectGradient(int32_t l, Vec2 a, Vec2 b, Vec4 tl, Vec4 tr, Vec4 br, Vec4 bl)
+{
+    L(l)->AddRectFilledMultiColor(V(a), V(b), U(tl), U(tr), U(br), U(bl));
+}
+void DrawTriangleFilled(int32_t l, Vec2 a, Vec2 b, Vec2 c, Vec4 col) { L(l)->AddTriangleFilled(V(a), V(b), V(c), U(col)); }
+void DrawText(int32_t l, Vec2 p, Vec4 c, const char* t, int32_t font, float size)
+{
+    ImFont* f = overlay::Font(font);
+    L(l)->AddText(f, size > 0 ? size : ImGui::GetFontSize(), V(p), U(c), t ? t : "");
+}
+Vec2 R(ImVec2 v) { return {v.x, v.y}; }
+Vec2 WindowPos() { return R(ImGui::GetWindowPos()); }
+Vec2 WindowSize() { return R(ImGui::GetWindowSize()); }
+Vec2 CursorScreenPos() { return R(ImGui::GetCursorScreenPos()); }
+void SetCursorScreenPos(Vec2 p) { ImGui::SetCursorScreenPos(V(p)); }
+Vec2 ItemRectMin() { return R(ImGui::GetItemRectMin()); }
+Vec2 ItemRectMax() { return R(ImGui::GetItemRectMax()); }
+Vec2 DisplaySize() { return R(ImGui::GetIO().DisplaySize); }
+void PushFont(int32_t font, float size) { ImGui::PushFont(overlay::Font(font), size > 0 ? size : 0.0f); }
+void PopFont() { ImGui::PopFont(); }
+// Colours cross the ABI in sRGB; the style may be linear.
+uint8_t ColorEdit4(const char* l, float* rgba, int32_t f)
+{
+    if (!rgba)
+        return 0;
+    return ImGui::ColorEdit4(l, rgba, f);
+}
+uint32_t ToggleKey() { return overlay::ToggleKey(); }
+void SetToggleKey(uint32_t vk) { overlay::SetToggleKey(vk); }
+uint8_t IsItemClicked() { return ImGui::IsItemClicked(); }
+void SetNextWindowFocus() { ImGui::SetNextWindowFocus(); }
+uint8_t BeginTooltip() { return ImGui::BeginTooltip(); }
+void EndTooltip() { ImGui::EndTooltip(); }
+Vec2 MousePos() { return R(ImGui::GetMousePos()); }
+
+uint64_t ImageBase() { return memory::ImageBase(); }
+uint64_t AbsAddress(uint64_t ida) { return memory::AbsAddress(ida); }
+uint64_t ResolveSig(const char* id, const char* pattern) { return memory::Resolve(id, pattern); }
+uint32_t ReadMem(uint64_t addr, void* out, uint32_t len) { return memory::Read(addr, out, len); }
+uint8_t ProbeMem(uint64_t addr, uint32_t len) { return memory::Probe(addr, len); }
+uint8_t RootArm(int32_t slot, uint64_t address) { return memory::Arm(slot, address); }
+void RootDisarm(int32_t slot) { memory::Disarm(slot); }
+uint8_t RootLatest(int32_t slot, uint64_t* outArgs, uint64_t* outHits) { return memory::Latest(slot, outArgs, outHits); }
+void RootMaintain() { memory::Maintain(); }
+uint8_t TextInputActive() { return overlay::TextInput() == 1 ? 1u : 0u; }
+void MemoryShutdown() { memory::Shutdown(); }
+
+const NativeApi kTable = {
+    sizeof(NativeApi), kApiVersion,
+    Log_, WindowHandle, ClientVersion, HomeDir_, MenuOpen, SetMenuOpen, DiagnosticsOpen, SetDiagnosticsOpen, GameFocused,
+    PostKey, Time,
+    Begin, End, BeginChild, EndChild, SetNextWindowPos, SetNextWindowSize, SetNextWindowSizeConstraints, SetNextWindowBgAlpha,
+    Text, TextColored, TextDisabled, TextWrapped, LabelText, BulletText, SetTooltip,
+    Button, SmallButton, Checkbox, RadioButton, Selectable, SliderFloat, SliderInt, InputInt, InputFloat, InputText,
+    InputTextWithHint, Combo, ProgressBar, CollapsingHeader, TreeNode, TreePop,
+    Separator, SeparatorText, SameLine, Spacing, Dummy, Indent, Unindent, BeginGroup, EndGroup, ContentRegionAvail,
+    SetNextItemWidth, FrameHeight, CalcTextSize, AlignTextToFramePadding,
+    BeginTabBar, EndTabBar, BeginTabItem, EndTabItem, BeginTable, EndTable, TableSetupColumn, TableHeadersRow, TableNextRow,
+    TableNextColumn,
+    PushId, PopId, IsItemHovered, IsWindowHovered, PushStyleColor, PopStyleColor, PushStyleVar, PushStyleVar2, PopStyleVar,
+    BeginDisabled, EndDisabled, BeginPopupContextItem, OpenPopup, BeginPopup, BeginPopupModal, EndPopup, CloseCurrentPopup,
+    StyleSetColor, StyleSetParams, DrawLine, DrawRect, DrawRectFilled, DrawRectGradient, DrawTriangleFilled, DrawText,
+    WindowPos, WindowSize, CursorScreenPos, SetCursorScreenPos, ItemRectMin, ItemRectMax, DisplaySize, PushFont, PopFont,
+    ColorEdit4, ToggleKey, SetToggleKey, IsItemClicked, SetNextWindowFocus, BeginTooltip, EndTooltip, MousePos,
+    ImageBase, AbsAddress, ResolveSig, ReadMem, ProbeMem, RootArm, RootDisarm, RootLatest, RootMaintain, TextInputActive,
+    MemoryShutdown,
+#ifdef CG_EXT
+    reinterpret_cast<void*>(&ext::CallBuffered),
+#endif
+};
+
+} // namespace
+
+const NativeApi* Table() { return &kTable; }
+
+} // namespace cg::api

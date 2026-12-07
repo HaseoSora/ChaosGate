@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <RollForward>LatestMajor</RollForward>
+    <AssemblyName>ChaosGate.Framework</AssemblyName>
+    <RootNamespace>ChaosGate</RootNamespace>
+    <Version>0.7.0</Version>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>CS1591</NoWarn>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="Exists('Ext') And '$(CHAOSGATE_PUBLIC)' == ''">
+    <DefineConstants>$(DefineConstants);CHAOSGATE_EXT</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(CHAOSGATE_PUBLIC)' != ''">
+    <Compile Remove="Ext\**" />
+  </ItemGroup>
+
+</Project>

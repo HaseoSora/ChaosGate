@@ -1,0 +1,168 @@
+namespace ChaosGate.Launcher;
+
+public static class InstallLocator
+{
+    public const string OfficialLauncherName = "Re-Fragment Launcher.exe";
+
+    public static bool LooksValid(string? root) =>
+        !string.IsNullOrWhiteSpace(root)
+        && File.Exists(Path.Combine(root, OfficialLauncherName))
+        && Directory.Exists(Path.Combine(root, "Data"));
+
+    // Accepts the install folder itself, its Data folder, or a folder that holds the install.
+    public static string? Normalize(string picked)
+    {
+        try
+        {
+            var full = Path.GetFullPath(picked);
+            if (LooksValid(full))
+                return full;
+            var parent = Path.GetDirectoryName(full);
+            if (parent != null && LooksValid(parent))
+                return parent;
+            foreach (var sub in Directory.EnumerateDirectories(full))
+                if (LooksValid(sub))
+                    return sub;
+        }
+        catch (Exception)
+        {
+        }
+        return null;
+    }
+
+    public static string? Detect()
+    {
+        foreach (var dir in Candidates())
+        {
+            try
+            {
+                var found = Normalize(dir);
+                if (found != null)
+                    return found;
+            }
+            catch (Exception)
+            {
+            }
+        }
+        return null;
+    }
+
+    private static IEnumerable<string> Candidates()
+    {
+        foreach (var hit in FromRunningLauncher())
+            yield return hit;
+        foreach (var hit in FromShortcuts())
+            yield return hit;
+
+        var dir = new DirectoryInfo(LauncherSettings.AppDir);
+        for (var i = 0; i < 3 && dir != null; i++, dir = dir.Parent)
+            yield return dir.FullName;
+
+        string[] names = { "Re-Fragmented", "Re-Fragment", "ReFragmented" };
+        var bases = new List<string>
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games"),
+        };
+        foreach (var drive in DriveInfo.GetDrives().Where(d => d.DriveType == DriveType.Fixed && d.IsReady))
+        {
+            bases.Add(drive.RootDirectory.FullName);
+            bases.Add(Path.Combine(drive.RootDirectory.FullName, "Games"));
+        }
+        foreach (var b in bases.ToList())
+            if (Directory.Exists(b))
+                foreach (var sub in SafeDirs(b))
+                    bases.Add(sub);
+        foreach (var b in bases.Where(b => b.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (var n in names)
+                yield return Path.Combine(b, n);
+    }
+
+    private static IEnumerable<string> SafeDirs(string dir)
+    {
+        try { return Directory.GetDirectories(dir); }
+        catch (Exception) { return Array.Empty<string>(); }
+    }
+
+    private static IEnumerable<string> FromRunningLauncher()
+    {
+        var found = new List<string>();
+        foreach (var p in System.Diagnostics.Process.GetProcessesByName(Path.GetFileNameWithoutExtension(OfficialLauncherName)))
+        {
+            using (p)
+            {
+                try
+                {
+                    var dir = Path.GetDirectoryName(p.MainModule?.FileName);
+                    if (dir != null)
+                        found.Add(dir);
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+        return found;
+    }
+
+    // Desktop and Start menu shortcuts made by the official installer point at the install folder.
+    private static IEnumerable<string> FromShortcuts()
+    {
+        var found = new List<string>();
+        Type? shellType = Type.GetTypeFromProgID("WScript.Shell");
+        if (shellType == null)
+            return found;
+        dynamic? shell = null;
+        try
+        {
+            shell = Activator.CreateInstance(shellType);
+            var folders = new[]
+            {
+                Environment.SpecialFolder.Desktop, Environment.SpecialFolder.CommonDesktopDirectory,
+                Environment.SpecialFolder.StartMenu, Environment.SpecialFolder.CommonStartMenu,
+            };
+            foreach (var f in folders)
+            {
+                var root = Environment.GetFolderPath(f);
+                if (root.Length == 0 || !Directory.Exists(root))
+                    continue;
+                IEnumerable<string> links;
+                try { links = Directory.EnumerateFiles(root, "*.lnk", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 3 }).ToList(); }
+                catch (Exception) { continue; }
+                foreach (var link in links.Where(l => Path.GetFileName(l).Contains("fragment", StringComparison.OrdinalIgnoreCase)))
+                {
+                    dynamic? shortcut = null;
+                    try
+                    {
+                        shortcut = shell!.CreateShortcut(link);
+                        string target = shortcut.TargetPath;
+                        var dir = Path.GetDirectoryName(target);
+                        if (!string.IsNullOrEmpty(dir))
+                            found.Add(dir);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    finally
+                    {
+                        if (shortcut != null)
+                            System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shortcut);
+                    }
+                }
+            }
+        }
+        catch (Exception)
+        {
+        }
+        finally
+        {
+            if (shell != null)
+                System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
+        }
+        return found;
+    }
+}

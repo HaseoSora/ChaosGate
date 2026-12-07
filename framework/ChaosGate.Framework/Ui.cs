@@ -1,0 +1,382 @@
+using System.Numerics;
+using System.Text;
+
+namespace ChaosGate;
+
+[Flags]
+public enum WindowFlags
+{
+    None = 0,
+    NoTitleBar = 1 << 0,
+    NoResize = 1 << 1,
+    NoMove = 1 << 2,
+    NoScrollbar = 1 << 3,
+    NoScrollWithMouse = 1 << 4,
+    NoCollapse = 1 << 5,
+    AlwaysAutoResize = 1 << 6,
+    NoBackground = 1 << 7,
+    NoSavedSettings = 1 << 8,
+    NoMouseInputs = 1 << 9,
+    MenuBar = 1 << 10,
+    HorizontalScrollbar = 1 << 11,
+    NoFocusOnAppearing = 1 << 12,
+    NoBringToFrontOnFocus = 1 << 13,
+    NoNavInputs = 1 << 16,
+    NoNavFocus = 1 << 17,
+    NoNav = NoNavInputs | NoNavFocus,
+    NoDecoration = NoTitleBar | NoResize | NoScrollbar | NoCollapse,
+    NoInputs = NoMouseInputs | NoNavInputs | NoNavFocus,
+}
+
+[Flags]
+public enum ChildFlags { None = 0, Borders = 1 << 0, AlwaysUseWindowPadding = 1 << 1, AutoResizeY = 1 << 5 }
+
+public enum Cond { None = 0, Always = 1, Once = 2, FirstUseEver = 4, Appearing = 8 }
+
+[Flags]
+public enum TableFlags
+{
+    None = 0,
+    Resizable = 1 << 0,
+    RowBg = 1 << 6,
+    BordersInnerH = 1 << 7,
+    BordersOuterH = 1 << 8,
+    BordersInnerV = 1 << 9,
+    BordersOuterV = 1 << 10,
+    Borders = BordersInnerH | BordersOuterH | BordersInnerV | BordersOuterV,
+    SizingFixedFit = 1 << 13,
+    SizingStretchProp = 3 << 13,
+    SizingStretchSame = 4 << 13,
+}
+
+[Flags]
+public enum TableColumnFlags { None = 0, WidthStretch = 1 << 3, WidthFixed = 1 << 4 }
+
+[Flags]
+public enum TreeNodeFlags { None = 0, Framed = 1 << 1, DefaultOpen = 1 << 5, SpanAvailWidth = 1 << 11 }
+
+[Flags]
+public enum InputTextFlags { None = 0, CharsDecimal = 1 << 0, EnterReturnsTrue = 1 << 6, ReadOnly = 1 << 9, Password = 1 << 10, AutoSelectAll = 1 << 12 }
+
+[Flags]
+public enum SelectableFlags { None = 0, SpanAllColumns = 1 << 1, AllowDoubleClick = 1 << 2, Disabled = 1 << 3 }
+
+public enum StyleColor
+{
+    Text = 0, TextDisabled = 1, WindowBg = 2, ChildBg = 3, FrameBg = 7, CheckMark = 18,
+    Button = 22, ButtonHovered = 23, ButtonActive = 24, Header = 25, HeaderHovered = 26, HeaderActive = 27,
+}
+
+public enum StyleVar { Alpha = 0, WindowPadding = 2, FramePadding = 11, FrameRounding = 12, ItemSpacing = 14 }
+
+/// <summary>ImGui-style immediate UI. Call only from Draw or DrawSettings (the render thread).</summary>
+public static unsafe class Ui
+{
+    private static NativeApi* A => Native.Api;
+
+    // Labels repeat every frame; cache their UTF-8 bytes instead of allocating.
+    private static readonly Dictionary<string, byte[]> Cache = new();
+
+    private static byte[] U(string? s)
+    {
+        s ??= "";
+        if (Cache.TryGetValue(s, out var b))
+            return b;
+        b = new byte[Encoding.UTF8.GetByteCount(s) + 1];
+        Encoding.UTF8.GetBytes(s, 0, s.Length, b, 0);
+        if (s.Length <= 128)
+        {
+            if (Cache.Count > 4096)
+                Cache.Clear();
+            Cache[s] = b;
+        }
+        return b;
+    }
+
+    public static bool Begin(string name, WindowFlags flags = WindowFlags.None)
+    {
+        fixed (byte* n = U(name)) return A->Begin(n, null, (int)flags) != 0;
+    }
+
+    public static bool Begin(string name, ref bool open, WindowFlags flags = WindowFlags.None)
+    {
+        byte o = open ? (byte)1 : (byte)0;
+        bool r;
+        fixed (byte* n = U(name)) r = A->Begin(n, &o, (int)flags) != 0;
+        open = o != 0;
+        return r;
+    }
+
+    public static void End() => A->End();
+
+    public static bool BeginChild(string id, Vector2 size = default, ChildFlags childFlags = ChildFlags.None, WindowFlags flags = WindowFlags.None)
+    {
+        fixed (byte* p = U(id)) return A->BeginChild(p, size, (int)childFlags, (int)flags) != 0;
+    }
+
+    public static void EndChild() => A->EndChild();
+    public static void SetNextWindowPos(Vector2 pos, Cond cond = Cond.None) => A->SetNextWindowPos(pos, (int)cond);
+    public static void SetNextWindowSize(Vector2 size, Cond cond = Cond.None) => A->SetNextWindowSize(size, (int)cond);
+    public static void SetNextWindowSizeConstraints(Vector2 min, Vector2 max) => A->SetNextWindowSizeConstraints(min, max);
+    public static void SetNextWindowBgAlpha(float alpha) => A->SetNextWindowBgAlpha(alpha);
+
+    public static void Text(string text) { fixed (byte* p = U(text)) A->Text(p); }
+    public static void TextColored(Vector4 color, string text) { fixed (byte* p = U(text)) A->TextColored(color, p); }
+    public static void TextDisabled(string text) { fixed (byte* p = U(text)) A->TextDisabled(p); }
+    public static void TextWrapped(string text) { fixed (byte* p = U(text)) A->TextWrapped(p); }
+    public static void LabelText(string label, string text) { fixed (byte* l = U(label)) fixed (byte* t = U(text)) A->LabelText(l, t); }
+    public static void BulletText(string text) { fixed (byte* p = U(text)) A->BulletText(p); }
+    public static void SetTooltip(string text) { fixed (byte* p = U(text)) A->SetTooltip(p); }
+
+    public static bool Button(string label, Vector2 size = default) { fixed (byte* p = U(label)) return A->Button(p, size) != 0; }
+    public static bool SmallButton(string label) { fixed (byte* p = U(label)) return A->SmallButton(p) != 0; }
+
+    public static bool Checkbox(string label, ref bool value)
+    {
+        byte v = value ? (byte)1 : (byte)0;
+        bool r;
+        fixed (byte* p = U(label)) r = A->Checkbox(p, &v) != 0;
+        value = v != 0;
+        return r;
+    }
+
+    public static bool RadioButton(string label, bool active) { fixed (byte* p = U(label)) return A->RadioButton(p, active ? (byte)1 : (byte)0) != 0; }
+
+    public static bool Selectable(string label, bool selected = false, SelectableFlags flags = SelectableFlags.None, Vector2 size = default)
+    {
+        fixed (byte* p = U(label)) return A->Selectable(p, selected ? (byte)1 : (byte)0, (int)flags, size) != 0;
+    }
+
+    public static bool SliderFloat(string label, ref float value, float min, float max, string format = "%.2f")
+    {
+        fixed (byte* p = U(label)) fixed (byte* f = U(format)) fixed (float* v = &value) return A->SliderFloat(p, v, min, max, f) != 0;
+    }
+
+    public static bool SliderInt(string label, ref int value, int min, int max, string format = "%d")
+    {
+        fixed (byte* p = U(label)) fixed (byte* f = U(format)) fixed (int* v = &value) return A->SliderInt(p, v, min, max, f) != 0;
+    }
+
+    public static bool InputInt(string label, ref int value, int step = 1)
+    {
+        fixed (byte* p = U(label)) fixed (int* v = &value) return A->InputInt(p, v, step) != 0;
+    }
+
+    public static bool InputFloat(string label, ref float value, float step = 0f, string format = "%.2f")
+    {
+        fixed (byte* p = U(label)) fixed (byte* f = U(format)) fixed (float* v = &value) return A->InputFloat(p, v, step, f) != 0;
+    }
+
+    public static bool InputText(string label, ref string value, int maxBytes = 256, InputTextFlags flags = InputTextFlags.None) =>
+        InputTextCore(label, null, ref value, maxBytes, flags);
+
+    public static bool InputTextWithHint(string label, string hint, ref string value, int maxBytes = 256, InputTextFlags flags = InputTextFlags.None) =>
+        InputTextCore(label, hint, ref value, maxBytes, flags);
+
+    private static bool InputTextCore(string label, string? hint, ref string value, int maxBytes, InputTextFlags flags)
+    {
+        var buf = new byte[Math.Max(maxBytes, 1) + 1];
+        var n = Encoding.UTF8.GetBytes(value ?? "", 0, Math.Min((value ?? "").Length, maxBytes), buf, 0);
+        buf[Math.Min(n, maxBytes)] = 0;
+        bool r;
+        fixed (byte* l = U(label)) fixed (byte* b = buf)
+        {
+            if (hint == null)
+                r = A->InputText(l, b, buf.Length, (int)flags) != 0;
+            else
+                fixed (byte* h = U(hint)) r = A->InputTextWithHint(l, h, b, buf.Length, (int)flags) != 0;
+        }
+        var len = Array.IndexOf(buf, (byte)0);
+        var text = Encoding.UTF8.GetString(buf, 0, len < 0 ? buf.Length : len);
+        if (text != value)
+            value = text;
+        return r;
+    }
+
+    public static bool Combo(string label, ref int current, IReadOnlyList<string> items)
+    {
+        var joined = string.Join('\0', items) + "\0";
+        fixed (byte* l = U(label)) fixed (byte* i = U(joined)) fixed (int* c = &current) return A->Combo(l, c, i) != 0;
+    }
+
+    public static void ProgressBar(float fraction, Vector2 size = default, string? overlay = null)
+    {
+        if (overlay == null)
+            A->ProgressBar(fraction, size, null);
+        else
+            fixed (byte* o = U(overlay)) A->ProgressBar(fraction, size, o);
+    }
+
+    public static bool CollapsingHeader(string label, TreeNodeFlags flags = TreeNodeFlags.None) { fixed (byte* p = U(label)) return A->CollapsingHeader(p, (int)flags) != 0; }
+    public static bool TreeNode(string label) { fixed (byte* p = U(label)) return A->TreeNode(p) != 0; }
+    public static void TreePop() => A->TreePop();
+
+    public static void Separator() => A->Separator();
+    public static void SeparatorText(string text) { fixed (byte* p = U(text)) A->SeparatorText(p); }
+    public static void SameLine(float offset = 0f, float spacing = -1f) => A->SameLine(offset, spacing);
+    public static void Spacing() => A->Spacing();
+    public static void Dummy(Vector2 size) => A->Dummy(size);
+    public static void Indent(float width = 0f) => A->Indent(width);
+    public static void Unindent(float width = 0f) => A->Unindent(width);
+    public static void BeginGroup() => A->BeginGroup();
+    public static void EndGroup() => A->EndGroup();
+    public static Vector2 ContentRegionAvail => A->ContentRegionAvail();
+    public static void SetNextItemWidth(float width) => A->SetNextItemWidth(width);
+    public static float FrameHeight => A->FrameHeight();
+    public static Vector2 CalcTextSize(string text) { fixed (byte* p = U(text)) return A->CalcTextSize(p); }
+    public static void AlignTextToFramePadding() => A->AlignTextToFramePadding();
+
+    public static bool BeginTabBar(string id) { fixed (byte* p = U(id)) return A->BeginTabBar(p, 0) != 0; }
+    public static void EndTabBar() => A->EndTabBar();
+    public static bool BeginTabItem(string label) { fixed (byte* p = U(label)) return A->BeginTabItem(p, null, 0) != 0; }
+    public static void EndTabItem() => A->EndTabItem();
+
+    public static bool BeginTable(string id, int columns, TableFlags flags = TableFlags.None, Vector2 outerSize = default)
+    {
+        fixed (byte* p = U(id)) return A->BeginTable(p, columns, (int)flags, outerSize) != 0;
+    }
+
+    public static void EndTable() => A->EndTable();
+    public static void TableSetupColumn(string label, TableColumnFlags flags = TableColumnFlags.None, float width = 0f) { fixed (byte* p = U(label)) A->TableSetupColumn(p, (int)flags, width); }
+    public static void TableHeadersRow() => A->TableHeadersRow();
+    public static void TableNextRow() => A->TableNextRow();
+    public static bool TableNextColumn() => A->TableNextColumn() != 0;
+
+    public static void PushId(string id) { fixed (byte* p = U(id)) A->PushId(p); }
+    public static void PopId() => A->PopId();
+    public static bool IsItemHovered() => A->IsItemHovered() != 0;
+    public static bool IsWindowHovered() => A->IsWindowHovered() != 0;
+    public static void PushStyleColor(StyleColor idx, Vector4 color) => A->PushStyleColor((int)idx, color);
+    public static void PopStyleColor(int count = 1) => A->PopStyleColor(count);
+    public static void PushStyleVar(StyleVar idx, float value) => A->PushStyleVar((int)idx, value);
+    public static void PushStyleVar(StyleVar idx, Vector2 value) => A->PushStyleVar2((int)idx, value);
+    public static void PopStyleVar(int count = 1) => A->PopStyleVar(count);
+    public static void BeginDisabled(bool disabled = true) => A->BeginDisabled(disabled ? (byte)1 : (byte)0);
+    public static void EndDisabled() => A->EndDisabled();
+    public static void OpenPopup(string id) { fixed (byte* p = U(id)) A->OpenPopup(p); }
+    public static bool BeginPopup(string id) { fixed (byte* p = U(id)) return A->BeginPopup(p) != 0; }
+    public static bool BeginPopupContextItem(string id) { fixed (byte* p = U(id)) return A->BeginPopupContextItem(p) != 0; }
+    public static bool BeginPopupModal(string name, WindowFlags flags = WindowFlags.AlwaysAutoResize) { fixed (byte* p = U(name)) return A->BeginPopupModal(p, null, (int)flags) != 0; }
+    public static void EndPopup() => A->EndPopup();
+    public static void CloseCurrentPopup() => A->CloseCurrentPopup();
+
+    public static Vector2 WindowPos => A->WindowPos();
+    public static Vector2 WindowSize => A->WindowSize();
+    public static Vector2 CursorScreenPos { get => A->CursorScreenPos(); set => A->SetCursorScreenPos(value); }
+    public static Vector2 ItemRectMin => A->ItemRectMin();
+    public static Vector2 ItemRectMax => A->ItemRectMax();
+    public static Vector2 DisplaySize => A->DisplaySize();
+    public static Vector2 MousePos => A->MousePos();
+    public static bool IsItemClicked() => A->IsItemClicked() != 0;
+    public static void SetNextWindowFocus() => A->SetNextWindowFocus();
+    public static bool BeginTooltip() => A->BeginTooltip() != 0;
+    public static void EndTooltip() => A->EndTooltip();
+
+    /// <summary>Size 0 keeps the current size.</summary>
+    public static void PushFont(Font font, float size = 0f) => A->PushFont((int)font, size);
+    public static void PopFont() => A->PopFont();
+
+    public static bool ColorEdit(string label, ref Vector4 color, bool alpha = false)
+    {
+        var c = stackalloc float[4] { color.X, color.Y, color.Z, color.W };
+        bool r;
+        fixed (byte* l = U(label)) r = A->ColorEdit4(l, c, alpha ? 0 : 1 << 1) != 0;
+        color = new Vector4(c[0], c[1], c[2], alpha ? c[3] : 1f);
+        return r;
+    }
+
+    public static bool ToggleButton(string label, ref bool value)
+    {
+        PushStyleColor(StyleColor.Button, value ? Colors.ToggleOn : Colors.ToggleOff);
+        PushStyleColor(StyleColor.ButtonHovered, value ? Colors.ToggleOnHover : Colors.ToggleOffHover);
+        var clicked = Button((value ? "On" : "Off") + "##" + label, new Vector2(48f, 0f));
+        PopStyleColor(2);
+        if (clicked)
+            value = !value;
+        return clicked;
+    }
+}
+
+/// <summary>Colours of the active ChaosGate theme, so plugins match it.</summary>
+public static class Colors
+{
+    public static Vector4 Good => Theme.Current.Good;
+    public static Vector4 Warn => Theme.Current.Warn;
+    public static Vector4 Bad => Theme.Current.Bad;
+    public static Vector4 Dim => Theme.Current.TextDim;
+    public static Vector4 Text => Theme.Current.Text;
+    public static Vector4 Accent => Theme.Current.Accent;
+    public static Vector4 Accent2 => Theme.Current.Accent2;
+    internal static Vector4 ToggleOn => Theme.Mix(Theme.Current.Accent, Theme.Current.Panel, 0.35f);
+    internal static Vector4 ToggleOnHover => Theme.Current.Accent;
+    internal static Vector4 ToggleOff => Theme.Current.Frame;
+    internal static Vector4 ToggleOffHover => Theme.Current.FrameHover;
+}
+
+public enum Font { Body = 0, Display = 1, Mono = 2 }
+
+/// <summary>Custom drawing on the current window (or on top of everything with foreground: true).</summary>
+public static unsafe class Draw
+{
+    private static NativeApi* A => Native.Api;
+    private static int Layer(bool fg) => fg ? 1 : 0;
+
+    public static void Line(Vector2 a, Vector2 b, Vector4 color, float thickness = 1f, bool foreground = false) =>
+        A->DrawLine(Layer(foreground), a, b, color, thickness);
+
+    public static void Rect(Vector2 min, Vector2 max, Vector4 color, float rounding = 0f, float thickness = 1f, bool foreground = false) =>
+        A->DrawRect(Layer(foreground), min, max, color, rounding, thickness);
+
+    public static void RectFilled(Vector2 min, Vector2 max, Vector4 color, float rounding = 0f, bool foreground = false) =>
+        A->DrawRectFilled(Layer(foreground), min, max, color, rounding);
+
+    public static void Gradient(Vector2 min, Vector2 max, Vector4 topLeft, Vector4 topRight, Vector4 bottomRight, Vector4 bottomLeft, bool foreground = false) =>
+        A->DrawRectGradient(Layer(foreground), min, max, topLeft, topRight, bottomRight, bottomLeft);
+
+    public static void Triangle(Vector2 a, Vector2 b, Vector2 c, Vector4 color, bool foreground = false) =>
+        A->DrawTriangleFilled(Layer(foreground), a, b, c, color);
+
+    public static void Diamond(Vector2 center, float radius, Vector4 color, bool foreground = false)
+    {
+        Triangle(center + new Vector2(0, -radius), center + new Vector2(radius, 0), center + new Vector2(0, radius), color, foreground);
+        Triangle(center + new Vector2(0, -radius), center + new Vector2(0, radius), center + new Vector2(-radius, 0), color, foreground);
+    }
+
+    /// <summary>Flat-topped hexagon, the dot of the .hack logo.</summary>
+    public static void Hexagon(Vector2 center, float radius, Vector4 color, bool foreground = false)
+    {
+        var h = radius * 0.866f;
+        var l = center + new Vector2(-radius, 0);
+        var r = center + new Vector2(radius, 0);
+        var tl = center + new Vector2(-radius * 0.5f, -h);
+        var tr = center + new Vector2(radius * 0.5f, -h);
+        var bl = center + new Vector2(-radius * 0.5f, h);
+        var br = center + new Vector2(radius * 0.5f, h);
+        Triangle(l, tl, bl, color, foreground);
+        Triangle(tl, tr, br, color, foreground);
+        Triangle(tl, br, bl, color, foreground);
+        Triangle(tr, r, br, color, foreground);
+    }
+
+    /// <summary>Text with extra space between letters, like the game's title captions.</summary>
+    public static float TextSpaced(Vector2 pos, Vector4 color, string text, float spacing, Font font = Font.Body, float size = 0f, bool foreground = false)
+    {
+        Ui.PushFont(font, size);
+        var x = pos.X;
+        foreach (var ch in text)
+        {
+            var s = ch.ToString();
+            if (ch != ' ')
+                Text(new Vector2(x, pos.Y), color, s, font, size, foreground);
+            x += Ui.CalcTextSize(s).X + spacing;
+        }
+        Ui.PopFont();
+        return x - pos.X - spacing;
+    }
+
+    public static void Text(Vector2 pos, Vector4 color, string text, Font font = Font.Body, float size = 0f, bool foreground = false)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes(text + "\0");
+        fixed (byte* p = bytes) A->DrawText(Layer(foreground), pos, color, p, (int)font, size);
+    }
+}

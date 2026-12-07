@@ -1,0 +1,180 @@
+#pragma once
+#include <cstdint>
+
+// Stable C ABI between the overlay and ChaosGate.Framework. Append only; bump kApiVersion on any change.
+// Strings are NUL-terminated UTF-8. bool is uint8_t. Colours are RGBA floats in sRGB.
+namespace cg::api {
+
+#ifdef CG_EXT
+constexpr uint32_t kApiVersion = 4;
+#else
+constexpr uint32_t kApiVersion = 3;
+#endif
+
+struct Vec2 { float x, y; };
+struct Vec4 { float x, y, z, w; };
+
+struct StyleParams {
+    float alpha, windowRounding, childRounding, frameRounding, popupRounding, scrollbarRounding, grabRounding, tabRounding;
+    float windowBorderSize, childBorderSize, popupBorderSize, frameBorderSize;
+    Vec2 windowPadding, framePadding, itemSpacing, itemInnerSpacing, windowTitleAlign;
+    float fontScale;
+};
+
+struct NativeApi {
+    uint32_t size;
+    uint32_t version;
+
+    // Host
+    void (*log)(const char* text);
+    void* (*windowHandle)();
+    const char* (*clientVersion)();
+    const wchar_t* (*homeDir)();
+    uint8_t (*menuOpen)();
+    void (*setMenuOpen)(uint8_t open);
+    uint8_t (*diagnosticsOpen)();
+    void (*setDiagnosticsOpen)(uint8_t open);
+    uint8_t (*gameFocused)();
+    void (*postKey)(uint32_t vk, uint8_t down);
+    double (*time)();
+
+    // Windows
+    uint8_t (*begin)(const char* name, uint8_t* open, int32_t flags);
+    void (*end)();
+    uint8_t (*beginChild)(const char* id, Vec2 size, int32_t childFlags, int32_t windowFlags);
+    void (*endChild)();
+    void (*setNextWindowPos)(Vec2 pos, int32_t cond);
+    void (*setNextWindowSize)(Vec2 size, int32_t cond);
+    void (*setNextWindowSizeConstraints)(Vec2 min, Vec2 max);
+    void (*setNextWindowBgAlpha)(float alpha);
+
+    // Text
+    void (*text)(const char* text);
+    void (*textColored)(Vec4 color, const char* text);
+    void (*textDisabled)(const char* text);
+    void (*textWrapped)(const char* text);
+    void (*labelText)(const char* label, const char* text);
+    void (*bulletText)(const char* text);
+    void (*setTooltip)(const char* text);
+
+    // Widgets
+    uint8_t (*button)(const char* label, Vec2 size);
+    uint8_t (*smallButton)(const char* label);
+    uint8_t (*checkbox)(const char* label, uint8_t* value);
+    uint8_t (*radioButton)(const char* label, uint8_t active);
+    uint8_t (*selectable)(const char* label, uint8_t selected, int32_t flags, Vec2 size);
+    uint8_t (*sliderFloat)(const char* label, float* value, float min, float max, const char* format);
+    uint8_t (*sliderInt)(const char* label, int32_t* value, int32_t min, int32_t max, const char* format);
+    uint8_t (*inputInt)(const char* label, int32_t* value, int32_t step);
+    uint8_t (*inputFloat)(const char* label, float* value, float step, const char* format);
+    uint8_t (*inputText)(const char* label, char* buffer, int32_t bufferSize, int32_t flags);
+    uint8_t (*inputTextWithHint)(const char* label, const char* hint, char* buffer, int32_t bufferSize, int32_t flags);
+    uint8_t (*combo)(const char* label, int32_t* current, const char* itemsZeroSeparated);
+    void (*progressBar)(float fraction, Vec2 size, const char* overlay);
+    uint8_t (*collapsingHeader)(const char* label, int32_t flags);
+    uint8_t (*treeNode)(const char* label);
+    void (*treePop)();
+
+    // Layout
+    void (*separator)();
+    void (*separatorText)(const char* text);
+    void (*sameLine)(float offset, float spacing);
+    void (*spacing)();
+    void (*dummy)(Vec2 size);
+    void (*indent)(float width);
+    void (*unindent)(float width);
+    void (*beginGroup)();
+    void (*endGroup)();
+    Vec2 (*contentRegionAvail)();
+    void (*setNextItemWidth)(float width);
+    float (*frameHeight)();
+    Vec2 (*calcTextSize)(const char* text);
+    void (*alignTextToFramePadding)();
+
+    // Tabs and tables
+    uint8_t (*beginTabBar)(const char* id, int32_t flags);
+    void (*endTabBar)();
+    uint8_t (*beginTabItem)(const char* label, uint8_t* open, int32_t flags);
+    void (*endTabItem)();
+    uint8_t (*beginTable)(const char* id, int32_t columns, int32_t flags, Vec2 outerSize);
+    void (*endTable)();
+    void (*tableSetupColumn)(const char* label, int32_t flags, float width);
+    void (*tableHeadersRow)();
+    void (*tableNextRow)();
+    uint8_t (*tableNextColumn)();
+
+    // State and style
+    void (*pushId)(const char* id);
+    void (*popId)();
+    uint8_t (*isItemHovered)();
+    uint8_t (*isWindowHovered)();
+    void (*pushStyleColor)(int32_t idx, Vec4 color);
+    void (*popStyleColor)(int32_t count);
+    void (*pushStyleVar)(int32_t idx, float value);
+    void (*pushStyleVar2)(int32_t idx, Vec2 value);
+    void (*popStyleVar)(int32_t count);
+    void (*beginDisabled)(uint8_t disabled);
+    void (*endDisabled)();
+    uint8_t (*beginPopupContextItem)(const char* id);
+    void (*openPopup)(const char* id);
+    uint8_t (*beginPopup)(const char* id);
+    uint8_t (*beginPopupModal)(const char* name, uint8_t* open, int32_t flags);
+    void (*endPopup)();
+    void (*closeCurrentPopup)();
+
+    // v2: style, drawing, fonts, keys. layer 0 = current window, 1 = foreground. font 0 body, 1 display, 2 mono.
+    void (*styleSetColor)(int32_t idx, Vec4 c);
+    void (*styleSetParams)(const StyleParams* p);
+    void (*drawLine)(int32_t layer, Vec2 a, Vec2 b, Vec4 c, float thickness);
+    void (*drawRect)(int32_t layer, Vec2 a, Vec2 b, Vec4 c, float rounding, float thickness);
+    void (*drawRectFilled)(int32_t layer, Vec2 a, Vec2 b, Vec4 c, float rounding);
+    void (*drawRectGradient)(int32_t layer, Vec2 a, Vec2 b, Vec4 tl, Vec4 tr, Vec4 br, Vec4 bl);
+    void (*drawTriangleFilled)(int32_t layer, Vec2 a, Vec2 b, Vec2 c, Vec4 col);
+    void (*drawText)(int32_t layer, Vec2 p, Vec4 c, const char* t, int32_t font, float size);
+    Vec2 (*windowPos)();
+    Vec2 (*windowSize)();
+    Vec2 (*cursorScreenPos)();
+    void (*setCursorScreenPos)(Vec2 p);
+    Vec2 (*itemRectMin)();
+    Vec2 (*itemRectMax)();
+    Vec2 (*displaySize)();
+    void (*pushFont)(int32_t font, float size);
+    void (*popFont)();
+    uint8_t (*colorEdit4)(const char* label, float* rgba, int32_t flags);
+    uint32_t (*toggleKey)();
+    void (*setToggleKey)(uint32_t vk);
+    uint8_t (*isItemClicked)();
+    void (*setNextWindowFocus)();
+    uint8_t (*beginTooltip)();
+    void (*endTooltip)();
+    Vec2 (*mousePos)();
+
+    // v3: read-only memory services (memory.h) and text-input state.
+    uint64_t (*imageBase)();
+    uint64_t (*absAddress)(uint64_t idaAddress);
+    uint64_t (*resolveSig)(const char* id, const char* pattern);
+    uint32_t (*readMem)(uint64_t addr, void* out, uint32_t len);
+    uint8_t (*probeMem)(uint64_t addr, uint32_t len);
+    uint8_t (*rootArm)(int32_t slot, uint64_t address);
+    void (*rootDisarm)(int32_t slot);
+    uint8_t (*rootLatest)(int32_t slot, uint64_t* outArgs, uint64_t* outHits);
+    void (*rootMaintain)();
+    uint8_t (*textInputActive)();
+    void (*memoryShutdown)();
+#ifdef CG_EXT
+    void* ext0;
+#endif
+};
+
+// Filled in by the framework's Initialize.
+struct ManagedApi {
+    uint32_t size;
+    void (*draw)();
+    // Window thread. Returns 1 when the message is consumed; *result is then returned to Windows.
+    uint8_t (*windowMessage)(void* hwnd, uint32_t msg, uint64_t wparam, int64_t lparam, int64_t* result);
+    void (*shutdown)();
+};
+
+const NativeApi* Table();
+
+} // namespace cg::api

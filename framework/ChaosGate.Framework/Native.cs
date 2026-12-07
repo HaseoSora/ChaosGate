@@ -1,0 +1,188 @@
+using System.Numerics;
+using System.Runtime.InteropServices;
+
+namespace ChaosGate;
+
+// Mirror of overlay/src/api.h. Field order is the ABI.
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeApi
+{
+    public uint Size;
+    public uint Version;
+
+    public delegate* unmanaged<byte*, void> Log;
+    public delegate* unmanaged<nint> WindowHandle;
+    public delegate* unmanaged<byte*> ClientVersion;
+    public delegate* unmanaged<char*> HomeDir;
+    public delegate* unmanaged<byte> MenuOpen;
+    public delegate* unmanaged<byte, void> SetMenuOpen;
+    public delegate* unmanaged<byte> DiagnosticsOpen;
+    public delegate* unmanaged<byte, void> SetDiagnosticsOpen;
+    public delegate* unmanaged<byte> GameFocused;
+    public delegate* unmanaged<uint, byte, void> PostKey;
+    public delegate* unmanaged<double> Time;
+
+    public delegate* unmanaged<byte*, byte*, int, byte> Begin;
+    public delegate* unmanaged<void> End;
+    public delegate* unmanaged<byte*, Vec2, int, int, byte> BeginChild;
+    public delegate* unmanaged<void> EndChild;
+    public delegate* unmanaged<Vec2, int, void> SetNextWindowPos;
+    public delegate* unmanaged<Vec2, int, void> SetNextWindowSize;
+    public delegate* unmanaged<Vec2, Vec2, void> SetNextWindowSizeConstraints;
+    public delegate* unmanaged<float, void> SetNextWindowBgAlpha;
+
+    public delegate* unmanaged<byte*, void> Text;
+    public delegate* unmanaged<Vec4, byte*, void> TextColored;
+    public delegate* unmanaged<byte*, void> TextDisabled;
+    public delegate* unmanaged<byte*, void> TextWrapped;
+    public delegate* unmanaged<byte*, byte*, void> LabelText;
+    public delegate* unmanaged<byte*, void> BulletText;
+    public delegate* unmanaged<byte*, void> SetTooltip;
+
+    public delegate* unmanaged<byte*, Vec2, byte> Button;
+    public delegate* unmanaged<byte*, byte> SmallButton;
+    public delegate* unmanaged<byte*, byte*, byte> Checkbox;
+    public delegate* unmanaged<byte*, byte, byte> RadioButton;
+    public delegate* unmanaged<byte*, byte, int, Vec2, byte> Selectable;
+    public delegate* unmanaged<byte*, float*, float, float, byte*, byte> SliderFloat;
+    public delegate* unmanaged<byte*, int*, int, int, byte*, byte> SliderInt;
+    public delegate* unmanaged<byte*, int*, int, byte> InputInt;
+    public delegate* unmanaged<byte*, float*, float, byte*, byte> InputFloat;
+    public delegate* unmanaged<byte*, byte*, int, int, byte> InputText;
+    public delegate* unmanaged<byte*, byte*, byte*, int, int, byte> InputTextWithHint;
+    public delegate* unmanaged<byte*, int*, byte*, byte> Combo;
+    public delegate* unmanaged<float, Vec2, byte*, void> ProgressBar;
+    public delegate* unmanaged<byte*, int, byte> CollapsingHeader;
+    public delegate* unmanaged<byte*, byte> TreeNode;
+    public delegate* unmanaged<void> TreePop;
+
+    public delegate* unmanaged<void> Separator;
+    public delegate* unmanaged<byte*, void> SeparatorText;
+    public delegate* unmanaged<float, float, void> SameLine;
+    public delegate* unmanaged<void> Spacing;
+    public delegate* unmanaged<Vec2, void> Dummy;
+    public delegate* unmanaged<float, void> Indent;
+    public delegate* unmanaged<float, void> Unindent;
+    public delegate* unmanaged<void> BeginGroup;
+    public delegate* unmanaged<void> EndGroup;
+    public delegate* unmanaged<Vec2> ContentRegionAvail;
+    public delegate* unmanaged<float, void> SetNextItemWidth;
+    public delegate* unmanaged<float> FrameHeight;
+    public delegate* unmanaged<byte*, Vec2> CalcTextSize;
+    public delegate* unmanaged<void> AlignTextToFramePadding;
+
+    public delegate* unmanaged<byte*, int, byte> BeginTabBar;
+    public delegate* unmanaged<void> EndTabBar;
+    public delegate* unmanaged<byte*, byte*, int, byte> BeginTabItem;
+    public delegate* unmanaged<void> EndTabItem;
+    public delegate* unmanaged<byte*, int, int, Vec2, byte> BeginTable;
+    public delegate* unmanaged<void> EndTable;
+    public delegate* unmanaged<byte*, int, float, void> TableSetupColumn;
+    public delegate* unmanaged<void> TableHeadersRow;
+    public delegate* unmanaged<void> TableNextRow;
+    public delegate* unmanaged<byte> TableNextColumn;
+
+    public delegate* unmanaged<byte*, void> PushId;
+    public delegate* unmanaged<void> PopId;
+    public delegate* unmanaged<byte> IsItemHovered;
+    public delegate* unmanaged<byte> IsWindowHovered;
+    public delegate* unmanaged<int, Vec4, void> PushStyleColor;
+    public delegate* unmanaged<int, void> PopStyleColor;
+    public delegate* unmanaged<int, float, void> PushStyleVar;
+    public delegate* unmanaged<int, Vec2, void> PushStyleVar2;
+    public delegate* unmanaged<int, void> PopStyleVar;
+    public delegate* unmanaged<byte, void> BeginDisabled;
+    public delegate* unmanaged<void> EndDisabled;
+    public delegate* unmanaged<byte*, byte> BeginPopupContextItem;
+    public delegate* unmanaged<byte*, void> OpenPopup;
+    public delegate* unmanaged<byte*, byte> BeginPopup;
+    public delegate* unmanaged<byte*, byte*, int, byte> BeginPopupModal;
+    public delegate* unmanaged<void> EndPopup;
+    public delegate* unmanaged<void> CloseCurrentPopup;
+
+    public delegate* unmanaged<int, Vec4, void> StyleSetColor;
+    public delegate* unmanaged<StyleParams*, void> StyleSetParams;
+    public delegate* unmanaged<int, Vec2, Vec2, Vec4, float, void> DrawLine;
+    public delegate* unmanaged<int, Vec2, Vec2, Vec4, float, float, void> DrawRect;
+    public delegate* unmanaged<int, Vec2, Vec2, Vec4, float, void> DrawRectFilled;
+    public delegate* unmanaged<int, Vec2, Vec2, Vec4, Vec4, Vec4, Vec4, void> DrawRectGradient;
+    public delegate* unmanaged<int, Vec2, Vec2, Vec2, Vec4, void> DrawTriangleFilled;
+    public delegate* unmanaged<int, Vec2, Vec4, byte*, int, float, void> DrawText;
+    public delegate* unmanaged<Vec2> WindowPos;
+    public delegate* unmanaged<Vec2> WindowSize;
+    public delegate* unmanaged<Vec2> CursorScreenPos;
+    public delegate* unmanaged<Vec2, void> SetCursorScreenPos;
+    public delegate* unmanaged<Vec2> ItemRectMin;
+    public delegate* unmanaged<Vec2> ItemRectMax;
+    public delegate* unmanaged<Vec2> DisplaySize;
+    public delegate* unmanaged<int, float, void> PushFont;
+    public delegate* unmanaged<void> PopFont;
+    public delegate* unmanaged<byte*, float*, int, byte> ColorEdit4;
+    public delegate* unmanaged<uint> ToggleKey;
+    public delegate* unmanaged<uint, void> SetToggleKey;
+    public delegate* unmanaged<byte> IsItemClicked;
+    public delegate* unmanaged<void> SetNextWindowFocus;
+    public delegate* unmanaged<byte> BeginTooltip;
+    public delegate* unmanaged<void> EndTooltip;
+    public delegate* unmanaged<Vec2> MousePos;
+
+    public delegate* unmanaged<ulong> ImageBase;
+    public delegate* unmanaged<ulong, ulong> AbsAddress;
+    public delegate* unmanaged<byte*, byte*, ulong> ResolveSig;
+    public delegate* unmanaged<ulong, void*, uint, uint> ReadMem;
+    public delegate* unmanaged<ulong, uint, byte> ProbeMem;
+    public delegate* unmanaged<int, ulong, byte> RootArm;
+    public delegate* unmanaged<int, void> RootDisarm;
+    public delegate* unmanaged<int, ulong*, ulong*, byte> RootLatest;
+    public delegate* unmanaged<void> RootMaintain;
+    public delegate* unmanaged<byte> TextInputActive;
+    public delegate* unmanaged<void> MemoryShutdown;
+#if CHAOSGATE_EXT
+    public void* Ext0;
+#endif
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct StyleParams
+{
+    public float Alpha, WindowRounding, ChildRounding, FrameRounding, PopupRounding, ScrollbarRounding, GrabRounding, TabRounding;
+    public float WindowBorderSize, ChildBorderSize, PopupBorderSize, FrameBorderSize;
+    public Vec2 WindowPadding, FramePadding, ItemSpacing, ItemInnerSpacing, WindowTitleAlign;
+    public float FontScale;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ManagedApi
+{
+    public uint Size;
+    public delegate* unmanaged<void> Draw;
+    public delegate* unmanaged<nint, uint, ulong, long, long*, byte> WindowMessage;
+    public delegate* unmanaged<void> Shutdown;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct Vec2
+{
+    public float X, Y;
+    public Vec2(float x, float y) { X = x; Y = y; }
+    public static implicit operator Vec2(Vector2 v) => new(v.X, v.Y);
+    public static implicit operator Vector2(Vec2 v) => new(v.X, v.Y);
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct Vec4
+{
+    public float X, Y, Z, W;
+    public static implicit operator Vec4(Vector4 v) => new() { X = v.X, Y = v.Y, Z = v.Z, W = v.W };
+}
+
+internal static unsafe class Native
+{
+#if CHAOSGATE_EXT
+    public const uint ApiVersion = 4;
+#else
+    public const uint ApiVersion = 3;
+#endif
+    public static NativeApi* Api;
+    public static string ClientVersion() => new((sbyte*)Api->ClientVersion());
+}

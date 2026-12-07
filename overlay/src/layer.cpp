@@ -1,0 +1,738 @@
+#include "vkcommon.h"
+#include <vulkan/vk_layer.h>
+
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "imgui.h"
+#include "imgui_impl_vulkan.h"
+#include "log.h"
+#include "overlay.h"
+
+namespace {
+
+template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(handle); }
+
+#define CG_INSTANCE_FUNCS(X) \
+    X(DestroyInstance) X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) \
+    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties)
+
+#define CG_DEVICE_FUNCS(X) \
+    X(DestroyDevice) X(GetDeviceQueue) X(GetDeviceQueue2) X(DeviceWaitIdle) \
+    X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(QueuePresentKHR) X(QueueSubmit) \
+    X(CreateImageView) X(DestroyImageView) X(CreateFramebuffer) X(DestroyFramebuffer) \
+    X(CreateRenderPass) X(DestroyRenderPass) X(CreateCommandPool) X(DestroyCommandPool) \
+    X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
+    X(CmdBeginRenderPass) X(CmdEndRenderPass) \
+    X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
+
+#define CG_DECLARE(name) PFN_vk##name name = nullptr;
+
+struct InstanceData {
+    VkInstance instance = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+    uint32_t apiVersion = VK_API_VERSION_1_0;
+    CG_INSTANCE_FUNCS(CG_DECLARE)
+};
+
+struct DeviceData {
+    VkDevice device = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    InstanceData* inst = nullptr;
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+    PFN_vkSetDeviceLoaderData setLoaderData = nullptr;
+    VkPhysicalDeviceProperties props{};
+    std::vector<VkQueueFamilyProperties> families;
+    std::unordered_map<VkQueue, uint32_t> queueFamily;
+    CG_DEVICE_FUNCS(CG_DECLARE)
+};
+
+struct SwapchainData {
+    VkSwapchainKHR handle = VK_NULL_HANDLE;
+    DeviceData* dev = nullptr;
+    HWND hwnd = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent{};
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    std::vector<VkImage> images;
+
+    bool ready = false;
+    bool failed = false;
+    uint32_t family = UINT32_MAX;
+    VkRenderPass renderPass = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    std::vector<VkImageView> views;
+    std::vector<VkFramebuffer> framebuffers;
+    std::vector<VkCommandBuffer> cmds;
+    std::vector<VkFence> fences;
+    std::vector<VkSemaphore> semaphores;
+};
+
+std::mutex g_mapLock;
+std::unordered_map<void*, InstanceData*> g_instances;
+std::unordered_map<void*, DeviceData*> g_devices;
+std::unordered_map<VkSurfaceKHR, HWND> g_surfaces;
+std::unordered_map<VkSwapchainKHR, SwapchainData*> g_swapchains;
+
+InstanceData* FindInstance(void* key)
+{
+    std::lock_guard<std::mutex> lk(g_mapLock);
+    auto it = g_instances.find(key);
+    return it == g_instances.end() ? nullptr : it->second;
+}
+
+DeviceData* FindDevice(void* key)
+{
+    std::lock_guard<std::mutex> lk(g_mapLock);
+    auto it = g_devices.find(key);
+    return it == g_devices.end() ? nullptr : it->second;
+}
+
+SwapchainData* FindSwapchain(VkSwapchainKHR sc)
+{
+    std::lock_guard<std::mutex> lk(g_mapLock);
+    auto it = g_swapchains.find(sc);
+    return it == g_swapchains.end() ? nullptr : it->second;
+}
+
+const char* PresentModeName(VkPresentModeKHR m)
+{
+    switch (m) {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return "immediate";
+    case VK_PRESENT_MODE_MAILBOX_KHR: return "mailbox";
+    case VK_PRESENT_MODE_FIFO_KHR: return "fifo";
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return "fifo-relaxed";
+    default: return "other";
+    }
+}
+
+// ---------------------------------------------------------------- instance
+
+VkLayerInstanceCreateInfo* FindInstanceChain(const VkInstanceCreateInfo* ci, VkLayerFunction fn)
+{
+    auto* p = (VkLayerInstanceCreateInfo*)ci->pNext;
+    while (p && !(p->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO && p->function == fn))
+        p = (VkLayerInstanceCreateInfo*)p->pNext;
+    return p;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_CreateInstance(const VkInstanceCreateInfo* ci, const VkAllocationCallbacks* alloc, VkInstance* out)
+{
+    VkLayerInstanceCreateInfo* link = FindInstanceChain(ci, VK_LAYER_LINK_INFO);
+    if (!link || !link->u.pLayerInfo)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+
+    auto create = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    if (!create)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = create(ci, alloc, out);
+    if (r != VK_SUCCESS)
+        return r;
+
+    auto* d = new InstanceData();
+    d->instance = *out;
+    d->gipa = gipa;
+    if (ci->pApplicationInfo && ci->pApplicationInfo->apiVersion)
+        d->apiVersion = ci->pApplicationInfo->apiVersion;
+#define CG_LOAD(name) d->name = (PFN_vk##name)gipa(*out, "vk" #name);
+    CG_INSTANCE_FUNCS(CG_LOAD)
+#undef CG_LOAD
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        g_instances[Key(*out)] = d;
+    }
+    const char* app = ci->pApplicationInfo && ci->pApplicationInfo->pApplicationName ? ci->pApplicationInfo->pApplicationName : "?";
+    const char* engine = ci->pApplicationInfo && ci->pApplicationInfo->pEngineName ? ci->pApplicationInfo->pEngineName : "?";
+    cg::Log("vkCreateInstance app=%s engine=%s api=%u.%u extensions=%u", app, engine,
+            VK_API_VERSION_MAJOR(d->apiVersion), VK_API_VERSION_MINOR(d->apiVersion), ci->enabledExtensionCount);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_DestroyInstance(VkInstance instance, const VkAllocationCallbacks* alloc)
+{
+    InstanceData* d = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        auto it = g_instances.find(Key(instance));
+        if (it != g_instances.end()) {
+            d = it->second;
+            g_instances.erase(it);
+        }
+    }
+    if (!d)
+        return;
+    d->DestroyInstance(instance, alloc);
+    cg::Log("vkDestroyInstance");
+    delete d;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_CreateWin32SurfaceKHR(VkInstance instance, const VkWin32SurfaceCreateInfoKHR* ci,
+                                                        const VkAllocationCallbacks* alloc, VkSurfaceKHR* out)
+{
+    InstanceData* d = FindInstance(Key(instance));
+    if (!d || !d->CreateWin32SurfaceKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = d->CreateWin32SurfaceKHR(instance, ci, alloc, out);
+    if (r == VK_SUCCESS) {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        g_surfaces[*out] = ci->hwnd;
+    }
+    cg::Log("vkCreateWin32SurfaceKHR hwnd=%p result=%d", (void*)ci->hwnd, r);
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_DestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* alloc)
+{
+    InstanceData* d = FindInstance(Key(instance));
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        g_surfaces.erase(surface);
+    }
+    if (d && d->DestroySurfaceKHR)
+        d->DestroySurfaceKHR(instance, surface, alloc);
+}
+
+// ---------------------------------------------------------------- device
+
+VkLayerDeviceCreateInfo* FindDeviceChain(const VkDeviceCreateInfo* ci, VkLayerFunction fn)
+{
+    auto* p = (VkLayerDeviceCreateInfo*)ci->pNext;
+    while (p && !(p->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && p->function == fn))
+        p = (VkLayerDeviceCreateInfo*)p->pNext;
+    return p;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_CreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* ci,
+                                               const VkAllocationCallbacks* alloc, VkDevice* out)
+{
+    InstanceData* inst = FindInstance(Key(physical));
+    VkLayerDeviceCreateInfo* link = FindDeviceChain(ci, VK_LAYER_LINK_INFO);
+    if (!inst || !link || !link->u.pLayerInfo)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr gdpa = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+
+    auto create = (PFN_vkCreateDevice)gipa(inst->instance, "vkCreateDevice");
+    if (!create)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = create(physical, ci, alloc, out);
+    if (r != VK_SUCCESS)
+        return r;
+
+    auto* d = new DeviceData();
+    d->device = *out;
+    d->physical = physical;
+    d->inst = inst;
+    d->gdpa = gdpa;
+    if (VkLayerDeviceCreateInfo* cb = FindDeviceChain(ci, VK_LOADER_DATA_CALLBACK))
+        d->setLoaderData = cb->u.pfnSetDeviceLoaderData;
+#define CG_LOAD(name) d->name = (PFN_vk##name)gdpa(*out, "vk" #name);
+    CG_DEVICE_FUNCS(CG_LOAD)
+#undef CG_LOAD
+    inst->GetPhysicalDeviceProperties(physical, &d->props);
+    uint32_t n = 0;
+    inst->GetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
+    d->families.resize(n);
+    inst->GetPhysicalDeviceQueueFamilyProperties(physical, &n, d->families.data());
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        g_devices[Key(*out)] = d;
+    }
+    snprintf(cg::stats.gpuName, sizeof(cg::stats.gpuName), "%s", d->props.deviceName);
+    cg::stats.driverVersion = d->props.driverVersion;
+    cg::stats.deviceApi = d->props.apiVersion;
+    cg::Log("vkCreateDevice gpu=\"%s\" api=%u.%u.%u families=%u loaderData=%d", d->props.deviceName,
+            VK_API_VERSION_MAJOR(d->props.apiVersion), VK_API_VERSION_MINOR(d->props.apiVersion),
+            VK_API_VERSION_PATCH(d->props.apiVersion), n, d->setLoaderData != nullptr);
+    return VK_SUCCESS;
+}
+
+void DestroySwapchainResources(SwapchainData* s);
+
+VKAPI_ATTR void VKAPI_CALL CG_DestroyDevice(VkDevice device, const VkAllocationCallbacks* alloc)
+{
+    DeviceData* d = nullptr;
+    std::vector<SwapchainData*> orphans;
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        auto it = g_devices.find(Key(device));
+        if (it != g_devices.end()) {
+            d = it->second;
+            g_devices.erase(it);
+        }
+        for (auto it2 = g_swapchains.begin(); it2 != g_swapchains.end();) {
+            if (it2->second->dev == d) {
+                orphans.push_back(it2->second);
+                it2 = g_swapchains.erase(it2);
+            } else {
+                ++it2;
+            }
+        }
+    }
+    if (!d)
+        return;
+    d->DeviceWaitIdle(device);
+    cg::overlay::OnDeviceDestroyed(d);
+    for (SwapchainData* s : orphans) {
+        DestroySwapchainResources(s);
+        delete s;
+    }
+    d->DestroyDevice(device, alloc);
+    cg::Log("vkDestroyDevice presents=%llu overlay_frames=%llu", (unsigned long long)cg::stats.presents.load(),
+            (unsigned long long)cg::stats.overlayFrames.load());
+    delete d;
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_GetDeviceQueue(VkDevice device, uint32_t family, uint32_t index, VkQueue* queue)
+{
+    DeviceData* d = FindDevice(Key(device));
+    if (!d)
+        return;
+    d->GetDeviceQueue(device, family, index, queue);
+    if (*queue) {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        d->queueFamily[*queue] = family;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_GetDeviceQueue2(VkDevice device, const VkDeviceQueueInfo2* info, VkQueue* queue)
+{
+    DeviceData* d = FindDevice(Key(device));
+    if (!d || !d->GetDeviceQueue2)
+        return;
+    d->GetDeviceQueue2(device, info, queue);
+    if (*queue) {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        d->queueFamily[*queue] = info->queueFamilyIndex;
+    }
+}
+
+// ---------------------------------------------------------------- swapchain
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* ci,
+                                                     const VkAllocationCallbacks* alloc, VkSwapchainKHR* out)
+{
+    DeviceData* d = FindDevice(Key(device));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    VkSwapchainCreateInfoKHR patched = *ci;
+    patched.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkResult r = d->CreateSwapchainKHR(device, &patched, alloc, out);
+    if (r != VK_SUCCESS && patched.imageUsage != ci->imageUsage)
+        r = d->CreateSwapchainKHR(device, ci, alloc, out);
+    if (r != VK_SUCCESS) {
+        cg::Log("vkCreateSwapchainKHR failed result=%d", r);
+        return r;
+    }
+
+    auto* s = new SwapchainData();
+    s->handle = *out;
+    s->dev = d;
+    s->format = ci->imageFormat;
+    s->extent = ci->imageExtent;
+    s->presentMode = ci->presentMode;
+    uint32_t n = 0;
+    d->GetSwapchainImagesKHR(device, *out, &n, nullptr);
+    s->images.resize(n);
+    d->GetSwapchainImagesKHR(device, *out, &n, s->images.data());
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        auto it = g_surfaces.find(ci->surface);
+        s->hwnd = it == g_surfaces.end() ? nullptr : it->second;
+        g_swapchains[*out] = s;
+    }
+    cg::stats.swapchainsCreated++;
+    cg::stats.swapWidth = s->extent.width;
+    cg::stats.swapHeight = s->extent.height;
+    cg::stats.swapFormat = s->format;
+    cg::stats.swapImages = n;
+    cg::stats.presentMode = PresentModeName(s->presentMode);
+    cg::Log("vkCreateSwapchainKHR %ux%u format=%d images=%u usage=0x%x mode=%s flags=0x%x hwnd=%p", s->extent.width,
+            s->extent.height, s->format, n, patched.imageUsage, PresentModeName(s->presentMode), ci->flags, (void*)s->hwnd);
+    return VK_SUCCESS;
+}
+
+void DestroySwapchainResources(SwapchainData* s)
+{
+    DeviceData* d = s->dev;
+    VkDevice dev = d->device;
+    std::vector<VkFence> live;
+    for (VkFence f : s->fences)
+        if (f != VK_NULL_HANDLE)
+            live.push_back(f);
+    if (!live.empty())
+        d->WaitForFences(dev, (uint32_t)live.size(), live.data(), VK_TRUE, 2000000000ull);
+    for (VkFence f : s->fences) d->DestroyFence(dev, f, nullptr);
+    for (VkSemaphore x : s->semaphores) d->DestroySemaphore(dev, x, nullptr);
+    for (VkFramebuffer fb : s->framebuffers) d->DestroyFramebuffer(dev, fb, nullptr);
+    for (VkImageView v : s->views) d->DestroyImageView(dev, v, nullptr);
+    if (s->pool) d->DestroyCommandPool(dev, s->pool, nullptr);
+    if (s->renderPass) d->DestroyRenderPass(dev, s->renderPass, nullptr);
+    s->fences.clear();
+    s->semaphores.clear();
+    s->framebuffers.clear();
+    s->views.clear();
+    s->cmds.clear();
+    s->pool = VK_NULL_HANDLE;
+    s->renderPass = VK_NULL_HANDLE;
+    s->ready = false;
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* alloc)
+{
+    DeviceData* d = FindDevice(Key(device));
+    if (!d)
+        return;
+    SwapchainData* s = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        auto it = g_swapchains.find(swapchain);
+        if (it != g_swapchains.end()) {
+            s = it->second;
+            g_swapchains.erase(it);
+        }
+    }
+    if (s) {
+        DestroySwapchainResources(s);
+        delete s;
+    }
+    d->DestroySwapchainKHR(device, swapchain, alloc);
+}
+
+bool CreateSwapchainResources(SwapchainData* s, uint32_t family)
+{
+    DeviceData* d = s->dev;
+    VkDevice dev = d->device;
+    s->family = family;
+
+    VkAttachmentDescription att{};
+    att.format = s->format;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkSubpassDependency deps[2]{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].srcAccessMask = 0;
+    deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask = 0;
+    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    rp.attachmentCount = 1;
+    rp.pAttachments = &att;
+    rp.subpassCount = 1;
+    rp.pSubpasses = &sub;
+    rp.dependencyCount = 2;
+    rp.pDependencies = deps;
+    if (d->CreateRenderPass(dev, &rp, nullptr, &s->renderPass) != VK_SUCCESS)
+        return false;
+
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = family;
+    if (d->CreateCommandPool(dev, &pci, nullptr, &s->pool) != VK_SUCCESS)
+        return false;
+
+    const uint32_t n = (uint32_t)s->images.size();
+    s->views.resize(n, VK_NULL_HANDLE);
+    s->framebuffers.resize(n, VK_NULL_HANDLE);
+    s->cmds.resize(n, VK_NULL_HANDLE);
+    s->fences.resize(n, VK_NULL_HANDLE);
+    s->semaphores.resize(n, VK_NULL_HANDLE);
+
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = s->pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = n;
+    if (d->AllocateCommandBuffers(dev, &cai, s->cmds.data()) != VK_SUCCESS)
+        return false;
+    for (VkCommandBuffer cb : s->cmds) {
+        if (d->setLoaderData && d->setLoaderData(dev, cb) != VK_SUCCESS)
+            return false;
+    }
+
+    for (uint32_t i = 0; i < n; ++i) {
+        VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vci.image = s->images[i];
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = s->format;
+        vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (d->CreateImageView(dev, &vci, nullptr, &s->views[i]) != VK_SUCCESS)
+            return false;
+        VkFramebufferCreateInfo fci{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fci.renderPass = s->renderPass;
+        fci.attachmentCount = 1;
+        fci.pAttachments = &s->views[i];
+        fci.width = s->extent.width;
+        fci.height = s->extent.height;
+        fci.layers = 1;
+        if (d->CreateFramebuffer(dev, &fci, nullptr, &s->framebuffers[i]) != VK_SUCCESS)
+            return false;
+        VkFenceCreateInfo fe{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        fe.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (d->CreateFence(dev, &fe, nullptr, &s->fences[i]) != VK_SUCCESS)
+            return false;
+        VkSemaphoreCreateInfo se{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        if (d->CreateSemaphore(dev, &se, nullptr, &s->semaphores[i]) != VK_SUCCESS)
+            return false;
+    }
+    s->ready = true;
+    return true;
+}
+
+bool EnsureSwapchainResources(SwapchainData* s, uint32_t family)
+{
+    if (s->failed)
+        return false;
+    if (s->ready && s->family == family)
+        return true;
+    if (s->ready)
+        DestroySwapchainResources(s);
+    if (!CreateSwapchainResources(s, family)) {
+        cg::Log("overlay: could not create swapchain resources; overlay disabled for this swapchain");
+        DestroySwapchainResources(s);
+        s->failed = true;
+        return false;
+    }
+    return true;
+}
+
+// Returns the semaphore the present must wait on instead of the app's, or null to present unchanged.
+VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32_t index, const VkPresentInfoKHR* info)
+{
+    uint32_t family = UINT32_MAX;
+    {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        auto it = d->queueFamily.find(queue);
+        if (it != d->queueFamily.end())
+            family = it->second;
+    }
+    if (family == UINT32_MAX || family >= d->families.size() || !(d->families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+        return VK_NULL_HANDLE;
+    if (!s->hwnd || index >= s->images.size())
+        return VK_NULL_HANDLE;
+    if (!EnsureSwapchainResources(s, family))
+        return VK_NULL_HANDLE;
+
+    cg::overlay::FrameTarget target{};
+    target.instance = d->inst->instance;
+    target.apiVersion = d->inst->apiVersion;
+    target.physical = d->physical;
+    target.device = d->device;
+    target.deviceKey = d;
+    target.queue = queue;
+    target.family = family;
+    target.renderPass = s->renderPass;
+    target.format = s->format;
+    target.hwnd = s->hwnd;
+    target.width = s->extent.width;
+    target.height = s->extent.height;
+    target.imageCount = (uint32_t)s->images.size();
+
+    VkDevice dev = d->device;
+    VkCommandBuffer cmd = s->cmds[index];
+    VkFence fence = s->fences[index];
+
+    return cg::overlay::RenderFrame(target, [&](ImDrawData* dd) -> VkSemaphore {
+        if (d->WaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        d->ResetFences(dev, 1, &fence);
+        d->ResetCommandBuffer(cmd, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        d->BeginCommandBuffer(cmd, &bi);
+        VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rbi.renderPass = s->renderPass;
+        rbi.framebuffer = s->framebuffers[index];
+        rbi.renderArea.extent = s->extent;
+        d->CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        ImGui_ImplVulkan_RenderDrawData(dd, cmd);
+        d->CmdEndRenderPass(cmd);
+        d->EndCommandBuffer(cmd);
+
+        std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = info->waitSemaphoreCount;
+        si.pWaitSemaphores = info->pWaitSemaphores;
+        si.pWaitDstStageMask = stages.data();
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &s->semaphores[index];
+        VkResult r = d->QueueSubmit(queue, 1, &si, fence);
+        if (r != VK_SUCCESS) {
+            cg::Log("overlay: vkQueueSubmit failed result=%d", r);
+            VkFenceCreateInfo fe{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            fe.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            d->DestroyFence(dev, fence, nullptr);
+            d->CreateFence(dev, &fe, nullptr, &s->fences[index]);
+            return VK_NULL_HANDLE;
+        }
+        return s->semaphores[index];
+    });
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info)
+{
+    DeviceData* d = FindDevice(Key(queue));
+    if (!d)
+        return VK_ERROR_DEVICE_LOST;
+    cg::stats.presents++;
+    if (info->swapchainCount == 1 && !cg::overlay::Disabled()) {
+        SwapchainData* s = FindSwapchain(info->pSwapchains[0]);
+        if (s && s->dev == d) {
+            VkSemaphore wait = RenderOverlay(d, queue, s, info->pImageIndices[0], info);
+            if (wait != VK_NULL_HANDLE) {
+                VkPresentInfoKHR patched = *info;
+                patched.waitSemaphoreCount = 1;
+                patched.pWaitSemaphores = &wait;
+                return d->QueuePresentKHR(queue, &patched);
+            }
+        }
+    }
+    return d->QueuePresentKHR(queue, info);
+}
+
+// ---------------------------------------------------------------- dispatch
+
+PFN_vkVoidFunction DeviceHook(const char* name);
+
+#define CG_HOOK(fn) if (!strcmp(name, "vk" #fn)) return (PFN_vkVoidFunction)&CG_##fn;
+
+PFN_vkVoidFunction InstanceHook(const char* name)
+{
+    CG_HOOK(CreateInstance)
+    CG_HOOK(DestroyInstance)
+    CG_HOOK(CreateDevice)
+    CG_HOOK(CreateWin32SurfaceKHR)
+    CG_HOOK(DestroySurfaceKHR)
+    return nullptr;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetDeviceProcAddr(VkDevice device, const char* name);
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetInstanceProcAddr(VkInstance instance, const char* name)
+{
+    if (!strcmp(name, "vkGetInstanceProcAddr"))
+        return (PFN_vkVoidFunction)&CG_GetInstanceProcAddr;
+    if (!strcmp(name, "vkGetDeviceProcAddr"))
+        return (PFN_vkVoidFunction)&CG_GetDeviceProcAddr;
+    if (PFN_vkVoidFunction f = InstanceHook(name))
+        return f;
+    if (PFN_vkVoidFunction f = DeviceHook(name))
+        return f;
+    if (!instance)
+        return nullptr;
+    InstanceData* d = FindInstance(Key(instance));
+    return d ? d->gipa(instance, name) : nullptr;
+}
+
+PFN_vkVoidFunction DeviceHook(const char* name)
+{
+    CG_HOOK(DestroyDevice)
+    CG_HOOK(GetDeviceQueue)
+    CG_HOOK(GetDeviceQueue2)
+    CG_HOOK(CreateSwapchainKHR)
+    CG_HOOK(DestroySwapchainKHR)
+    CG_HOOK(QueuePresentKHR)
+    return nullptr;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetDeviceProcAddr(VkDevice device, const char* name)
+{
+    if (!strcmp(name, "vkGetDeviceProcAddr"))
+        return (PFN_vkVoidFunction)&CG_GetDeviceProcAddr;
+    if (PFN_vkVoidFunction f = DeviceHook(name))
+        return f;
+    DeviceData* d = FindDevice(Key(device));
+    return d ? d->gdpa(device, name) : nullptr;
+}
+
+#undef CG_HOOK
+
+// ImGui's Vulkan backend allocates its own command buffers; they need the loader's dispatch pointer.
+VKAPI_ATTR VkResult VKAPI_CALL Wrapped_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* out)
+{
+    DeviceData* d = FindDevice(Key(device));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = d->AllocateCommandBuffers(device, info, out);
+    if (r == VK_SUCCESS && d->setLoaderData) {
+        for (uint32_t i = 0; i < info->commandBufferCount; ++i)
+            d->setLoaderData(device, out[i]);
+    }
+    return r;
+}
+
+} // namespace
+
+namespace cg::overlay {
+
+PFN_vkVoidFunction BackendLoader(const char* name, void* user)
+{
+    auto* d = static_cast<DeviceData*>(user);
+    if (!strcmp(name, "vkAllocateCommandBuffers"))
+        return (PFN_vkVoidFunction)&Wrapped_AllocateCommandBuffers;
+    static const char* const instancePrefixes[] = {"vkGetPhysicalDevice", "vkEnumeratePhysicalDevice", "vkEnumerateDevice",
+                                                   "vkDestroySurface", "vkDestroyInstance", "vkCreateDevice"};
+    for (const char* prefix : instancePrefixes)
+        if (!strncmp(name, prefix, strlen(prefix)))
+            return d->inst->gipa(d->inst->instance, name);
+    if (PFN_vkVoidFunction f = d->gdpa(d->device, name))
+        return f;
+    return d->inst->gipa(d->inst->instance, name);
+}
+
+void WaitDeviceIdle(void* deviceKey)
+{
+    auto* d = static_cast<DeviceData*>(deviceKey);
+    d->DeviceWaitIdle(d->device);
+}
+
+} // namespace cg::overlay
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* p)
+{
+    if (!p || p->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT || p->loaderLayerInterfaceVersion < 2)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    p->loaderLayerInterfaceVersion = 2;
+    p->pfnGetInstanceProcAddr = &CG_GetInstanceProcAddr;
+    p->pfnGetDeviceProcAddr = &CG_GetDeviceProcAddr;
+    p->pfnGetPhysicalDeviceProcAddr = nullptr;
+    cg::Log("layer negotiated (interface 2)");
+    return VK_SUCCESS;
+}
+
+BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        // The loader unloads layers on vkDestroyInstance; the window subclass must outlive that.
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&DllMain), &pinned);
+        DisableThreadLibraryCalls(module);
+    }
+    return TRUE;
+}

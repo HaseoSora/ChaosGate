@@ -1,0 +1,13 @@
+bin/
+obj/
+.vs/
+*.user
+dist/
+overlay/build/
+overlay/build-public/
+launcher/ChaosGate.Launcher/overlay/*.dll
+plugins/
+tests/
+overlay/src/ext/
+framework/ChaosGate.Framework/Ext/
+__pycache__/

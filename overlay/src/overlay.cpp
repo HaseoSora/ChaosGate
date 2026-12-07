@@ -1,0 +1,526 @@
+#include "overlay.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <mutex>
+#include <string>
+
+#include <imm.h>
+
+#include "imgui.h"
+#include "imgui_internal.h"
+#include "imgui_impl_vulkan.h"
+#include "imgui_impl_win32.h"
+#include "log.h"
+#include "login.h"
+#include "host.h"
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+namespace cg::overlay {
+namespace {
+
+constexpr const char* kVersion = "0.7.0";
+
+// g_imgui guards the ImGui context (window thread feeds input, render thread builds frames).
+// g_render serialises the render thread's GPU work, which runs without g_imgui held.
+std::recursive_mutex g_imgui;
+std::mutex g_render;
+thread_local bool t_inFrame = false;
+std::atomic<bool> g_wantMouse{false};
+std::atomic<bool> g_wantKeyboard{false};
+std::atomic<bool> g_visible{false};
+std::atomic<bool> g_disabled{false};
+
+bool g_context = false;
+HWND g_hwnd = nullptr;
+WNDPROC g_origProc = nullptr;
+bool g_backend = false;
+void* g_backendDevice = nullptr;
+VkFormat g_backendFormat = VK_FORMAT_UNDEFINED;
+VkQueue g_backendQueue = VK_NULL_HANDLE;
+UINT g_toggleKey = VK_INSERT;
+ImFont* g_fonts[3] = {};
+unsigned g_loginDelayMs = 1500;
+std::string g_iniPath;
+std::string g_clientPath;
+std::string g_clientVersion;
+double g_shownAt = -1.0;
+bool g_showDemo = false;
+std::atomic<bool> g_diagnostics{false};
+
+bool g_styleLinear = false;
+DWORD g_windowThread = 0;
+int g_textInput = -1;
+bool g_autoLogin = false;
+bool g_autoDone = false;
+std::atomic<bool> g_userTyped{false};
+ULONGLONG g_textInputSince = 0;
+constexpr ULONGLONG kAutoLoginSettleMs = 1000;
+
+// winit leaves IME detached from the window until the game asks for text input.
+void ProbeTextInput()
+{
+    if (!g_hwnd || GetCurrentThreadId() != g_windowThread)
+        return;
+    HIMC imc = ImmGetContext(g_hwnd);
+    const int on = imc != nullptr;
+    if (imc)
+        ImmReleaseContext(g_hwnd, imc);
+    if (on != g_textInput) {
+        g_textInput = on;
+        g_textInputSince = GetTickCount64();
+        Log("text input %s", on ? "on" : "off");
+    }
+}
+
+// The client opens on the login box with text input on; it turns off once logged in.
+void MaybeAutoLogin()
+{
+    if (!g_autoLogin || g_autoDone || g_textInput != 1)
+        return;
+    if (g_userTyped) {
+        g_autoDone = true;
+        Log("auto login: skipped, keys were pressed at the login box");
+        return;
+    }
+    if (!login::Available()) {
+        g_autoDone = true;
+        return;
+    }
+    if (GetTickCount64() - g_textInputSince < kAutoLoginSettleMs || GetForegroundWindow() != g_hwnd)
+        return;
+    g_autoDone = true;
+    Log("auto login: login box ready");
+    login::Start(g_hwnd, g_loginDelayMs, g_toggleKey);
+}
+
+ImFont* AddFont(ImGuiIO& io, const char* file, float size)
+{
+    std::string path = std::string("C:\\Windows\\Fonts\\") + file;
+    if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return nullptr;
+    return io.Fonts->AddFontFromFileTTF(path.c_str(), size);
+}
+
+bool IsSrgb(VkFormat f)
+{
+    return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+// ImGui colours are authored in sRGB; an sRGB swapchain expects linear values and re-encodes them.
+void MatchStyleToFormat(VkFormat f)
+{
+    const bool want = IsSrgb(f);
+    if (want == g_styleLinear)
+        return;
+    const float e = want ? 2.2f : 1.0f / 2.2f;
+    for (ImVec4& c : ImGui::GetStyle().Colors) {
+        c.x = powf(c.x, e);
+        c.y = powf(c.y, e);
+        c.z = powf(c.z, e);
+    }
+    g_styleLinear = want;
+}
+
+struct FrameScope {
+    FrameScope() { t_inFrame = true; }
+    ~FrameScope() { t_inFrame = false; }
+};
+
+void Disable(const char* why)
+{
+    if (!g_disabled.exchange(true))
+        Log("overlay disabled: %s", why);
+}
+
+void CheckVk(VkResult r)
+{
+    if (r != VK_SUCCESS)
+        Log("ImGui Vulkan backend: VkResult %d", r);
+}
+
+void ReadClientInfo()
+{
+    wchar_t path[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(nullptr, path, (DWORD)(sizeof(path) / sizeof(path[0])));
+    g_clientPath = ToUtf8(std::wstring(path, n));
+    DWORD handle = 0;
+    DWORD size = GetFileVersionInfoSizeW(path, &handle);
+    if (!size)
+        return;
+    std::string buf(size, '\0');
+    if (!GetFileVersionInfoW(path, 0, size, buf.data()))
+        return;
+    VS_FIXEDFILEINFO* ffi = nullptr;
+    UINT len = 0;
+    if (VerQueryValueW(buf.data(), L"\\", (void**)&ffi, &len) && ffi) {
+        char v[64];
+        snprintf(v, sizeof(v), "%u.%u.%u.%u", HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
+                 HIWORD(ffi->dwFileVersionLS), LOWORD(ffi->dwFileVersionLS));
+        g_clientVersion = v;
+    }
+}
+
+void ReadConfig()
+{
+    std::wstring ini = HomeDir() + L"\\overlay.ini";
+    wchar_t buf[32];
+    GetPrivateProfileStringW(L"overlay", L"toggle_key", L"0x2D", buf, 32, ini.c_str());
+    unsigned long key = wcstoul(buf, nullptr, 0);
+    if (key > 0 && key < 256)
+        g_toggleKey = (UINT)key;
+    GetPrivateProfileStringW(L"overlay", L"login_delay_ms", L"1500", buf, 32, ini.c_str());
+    unsigned long delay = wcstoul(buf, nullptr, 0);
+    if (delay >= 200 && delay <= 10000)
+        g_loginDelayMs = (unsigned)delay;
+    wchar_t autoLogin[8] = L"";
+    GetEnvironmentVariableW(L"CHAOSGATE_AUTO_LOGIN", autoLogin, 8);
+    g_autoLogin = autoLogin[0] == L'1';
+}
+
+// Releases always reach the game, so nothing pressed before the overlay took focus stays held.
+bool IsBlockableMouse(UINT m)
+{
+    switch (m) {
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK:
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK:
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK:
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsBlockableKey(UINT m, WPARAM w)
+{
+    if (m == WM_SYSKEYDOWN && w == VK_F4)
+        return false;
+    return m == WM_KEYDOWN || m == WM_SYSKEYDOWN || m == WM_CHAR || m == WM_SYSCHAR || m == WM_UNICHAR;
+}
+
+bool BlockRawInput(LPARAM l, bool mouse, bool keyboard)
+{
+    RAWINPUT ri{};
+    UINT size = sizeof(ri);
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) == (UINT)-1)
+        return false;
+    if (ri.header.dwType == RIM_TYPEMOUSE) {
+        const USHORT ups = RI_MOUSE_BUTTON_1_UP | RI_MOUSE_BUTTON_2_UP | RI_MOUSE_BUTTON_3_UP | RI_MOUSE_BUTTON_4_UP
+                         | RI_MOUSE_BUTTON_5_UP;
+        return mouse && (ri.data.mouse.usButtonFlags & ups) == 0;
+    }
+    if (ri.header.dwType == RIM_TYPEKEYBOARD)
+        return keyboard && (ri.data.keyboard.Flags & RI_KEY_BREAK) == 0;
+    return false;
+}
+
+LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    WNDPROC orig = g_origProc;
+    if (t_inFrame || g_disabled)
+        return CallWindowProcW(orig, h, m, w, l);
+
+    if (m == WM_KEYDOWN && w != g_toggleKey)
+        g_userTyped = true;
+    if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && w == g_toggleKey) {
+        if (!(l & (1LL << 30))) {
+            g_visible = !g_visible;
+            Log("overlay %s", g_visible ? "shown" : "hidden");
+        }
+        return 0;
+    }
+    if ((m == WM_KEYUP || m == WM_SYSKEYUP) && w == g_toggleKey)
+        return 0;
+    // The game may hide the system cursor; show it while the overlay is open.
+    if (m == WM_SETCURSOR && (g_visible || g_wantMouse) && LOWORD(l) == HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        return TRUE;
+    }
+
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_imgui);
+        if (g_context)
+            ImGui_ImplWin32_WndProcHandler(h, m, w, l);
+    }
+    if (const api::ManagedApi* managed = host::Managed()) {
+        int64_t result = 0;
+        if (managed->windowMessage(h, m, (uint64_t)w, (int64_t)l, &result))
+            return (LRESULT)result;
+    }
+    // Plugin windows stay up with the menu closed, so capture follows ImGui rather than the menu.
+    bool block = false;
+    {
+        const bool mouse = g_wantMouse, keyboard = g_wantKeyboard;
+        if (m == WM_INPUT)
+            block = BlockRawInput(l, mouse, keyboard);
+        else
+            block = (mouse && IsBlockableMouse(m)) || (keyboard && IsBlockableKey(m, w));
+    }
+    if (block)
+        return m == WM_INPUT ? DefWindowProcW(h, m, w, l) : 0;
+    return CallWindowProcW(orig, h, m, w, l);
+}
+
+void CreateContextOnce()
+{
+    if (g_context)
+        return;
+    ReadConfig();
+    ReadClientInfo();
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    g_iniPath = ToUtf8(HomeDir() + L"\\overlay-imgui.ini");
+    io.IniFilename = g_iniPath.c_str();
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding = 6.0f;
+    style.FrameRounding = 4.0f;
+    style.Colors[ImGuiCol_WindowBg].w = 0.88f;
+    g_fonts[0] = AddFont(io, "segoeui.ttf", 17.0f);
+    if (!g_fonts[0])
+        g_fonts[0] = io.Fonts->AddFontDefault();
+    g_fonts[1] = AddFont(io, "bahnschrift.ttf", 17.0f);
+    g_fonts[2] = AddFont(io, "consola.ttf", 15.0f);
+    g_context = true;
+    host::Start();
+    Log("ImGui %s context created; toggle key 0x%02X; client %s %s", IMGUI_VERSION, g_toggleKey, g_clientPath.c_str(),
+        g_clientVersion.c_str());
+}
+
+bool BindWindow(HWND hwnd)
+{
+    if (hwnd == g_hwnd)
+        return true;
+    if (g_hwnd) {
+        if (IsWindow(g_hwnd) && g_origProc)
+            SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_origProc);
+        ImGui_ImplWin32_Shutdown();
+        g_hwnd = nullptr;
+        g_origProc = nullptr;
+    }
+    if (!ImGui_ImplWin32_Init(hwnd))
+        return false;
+    g_origProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    g_hwnd = hwnd;
+    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&HookWndProc);
+    DWORD pid = 0;
+    DWORD windowThread = GetWindowThreadProcessId(hwnd, &pid);
+    g_windowThread = windowThread;
+    Log("bound to window %p (window thread %lu, present thread %lu)", (void*)hwnd, windowThread, GetCurrentThreadId());
+    return true;
+}
+
+bool BindBackend(const FrameTarget& t)
+{
+    if (g_backend && (g_backendDevice != t.deviceKey || g_backendFormat != t.format || g_backendQueue != t.queue)) {
+        WaitDeviceIdle(g_backendDevice);
+        ImGui_ImplVulkan_Shutdown();
+        g_backend = false;
+        Log("ImGui Vulkan backend released for rebind");
+    }
+    if (g_backend)
+        return true;
+    if (!ImGui_ImplVulkan_LoadFunctions(t.apiVersion, &BackendLoader, t.deviceKey)) {
+        Log("ImGui_ImplVulkan_LoadFunctions failed");
+        return false;
+    }
+    ImGui_ImplVulkan_InitInfo ii{};
+    ii.ApiVersion = t.apiVersion;
+    ii.Instance = t.instance;
+    ii.PhysicalDevice = t.physical;
+    ii.Device = t.device;
+    ii.QueueFamily = t.family;
+    ii.Queue = t.queue;
+    ii.DescriptorPoolSize = 64;
+    ii.MinImageCount = 2;
+    ii.ImageCount = t.imageCount > 8 ? t.imageCount : 8;
+    ii.PipelineInfoMain.RenderPass = t.renderPass;
+    ii.PipelineInfoMain.Subpass = 0;
+    ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    ii.CheckVkResultFn = &CheckVk;
+    if (!ImGui_ImplVulkan_Init(&ii)) {
+        Log("ImGui_ImplVulkan_Init failed");
+        return false;
+    }
+    g_backend = true;
+    g_backendDevice = t.deviceKey;
+    g_backendFormat = t.format;
+    g_backendQueue = t.queue;
+    Log("ImGui Vulkan backend ready (format %d, family %u)", t.format, t.family);
+    return true;
+}
+
+void DrawUi(const FrameTarget& t)
+{
+    const double now = ImGui::GetTime();
+    if (g_shownAt < 0.0)
+        g_shownAt = now;
+
+    if (!g_visible) {
+        if (now - g_shownAt < 20.0) {
+            ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f));
+            ImGui::SetNextWindowBgAlpha(0.55f);
+            ImGui::Begin("##chaosgate-hint", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize
+                             | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+            char key[32];
+            UINT scan = MapVirtualKeyW(g_toggleKey, MAPVK_VK_TO_VSC);
+            if (!GetKeyNameTextA((LONG)((scan & 0xFF) << 16 | (g_toggleKey == VK_INSERT ? 1 << 24 : 0)), key, sizeof(key)))
+                snprintf(key, sizeof(key), "0x%02X", g_toggleKey);
+            ImGui::Text("ChaosGate loaded. Press %s to open.", key);
+            ImGui::End();
+        }
+    }
+
+    const api::ManagedApi* managed = host::Managed();
+    if (managed) {
+        ImGuiErrorRecoveryState state;
+        ImGui::ErrorRecoveryStoreState(&state);
+        managed->draw();
+        ImGui::ErrorRecoveryTryToRecoverState(&state);
+    }
+    if (!g_visible || (managed && !g_diagnostics))
+        return;
+
+    ImGuiIO& io = ImGui::GetIO();
+    bool open = true;
+    ImGui::SetNextWindowPos(ImVec2(40.0f, 40.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(managed ? "ChaosGate diagnostics" : "ChaosGate", &open)) {
+        ImGui::TextDisabled("Overlay %s", kVersion);
+        ImGui::Separator();
+        if (ImGui::BeginTable("info", 2, ImGuiTableFlags_SizingStretchProp)) {
+            auto row = [](const char* k, const char* fmt, auto... args) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", k);
+                ImGui::TableNextColumn();
+                ImGui::Text(fmt, args...);
+            };
+            row("Frame rate", "%.1f fps (%.2f ms)", io.Framerate, io.Framerate > 0 ? 1000.0f / io.Framerate : 0.0f);
+            row("Presents", "%llu (overlay drew %llu)", (unsigned long long)stats.presents.load(),
+                (unsigned long long)stats.overlayFrames.load());
+            row("Swapchain", "%ux%u, format %d, %u images, %s", t.width, t.height, (int)t.format, t.imageCount,
+                stats.presentMode.load());
+            row("Swapchains made", "%u", stats.swapchainsCreated.load());
+            row("Window", "%.0fx%.0f", io.DisplaySize.x, io.DisplaySize.y);
+            row("GPU", "%s", stats.gpuName);
+            row("Vulkan", "device %u.%u.%u, instance %u.%u", VK_API_VERSION_MAJOR(stats.deviceApi),
+                VK_API_VERSION_MINOR(stats.deviceApi), VK_API_VERSION_PATCH(stats.deviceApi),
+                VK_API_VERSION_MAJOR(t.apiVersion), VK_API_VERSION_MINOR(t.apiVersion));
+            row("Text input", "%s", g_textInput < 0 ? "unknown (renders off the window thread)" : g_textInput ? "on" : "off");
+            row("Framework", "%s", host::Status());
+            row("Client", "%s", g_clientVersion.empty() ? "?" : g_clientVersion.c_str());
+            row("Base", "%p", (void*)GetModuleHandleW(nullptr));
+            ImGui::EndTable();
+        }
+        ImGui::Separator();
+        ImGui::Checkbox("Show the ImGui demo window", &g_showDemo);
+        if (ImGui::Button("Write diagnostics to the log")) {
+            Log("diagnostics: fps=%.1f presents=%llu swap=%ux%u fmt=%d images=%u mode=%s window=%.0fx%.0f gpu=\"%s\" client=%s base=%p",
+                io.Framerate, (unsigned long long)stats.presents.load(), t.width, t.height, (int)t.format, t.imageCount,
+                stats.presentMode.load(), io.DisplaySize.x, io.DisplaySize.y, stats.gpuName, g_clientVersion.c_str(),
+                (void*)GetModuleHandleW(nullptr));
+        }
+    }
+    ImGui::End();
+    if (!open) {
+        if (managed)
+            g_diagnostics = false;
+        else
+            g_visible = false;
+    }
+    if (g_showDemo)
+        ImGui::ShowDemoWindow(&g_showDemo);
+}
+
+} // namespace
+
+bool Disabled() { return g_disabled; }
+HWND Hwnd() { return g_hwnd; }
+const char* ClientVersion() { return g_clientVersion.c_str(); }
+bool MenuOpen() { return g_visible; }
+void SetMenuOpen(bool open) { g_visible = open; }
+bool DiagnosticsOpen() { return g_diagnostics; }
+void SetDiagnosticsOpen(bool open) { g_diagnostics = open; }
+bool StyleLinear() { return g_styleLinear; }
+ImFont* Font(int index) { return index >= 0 && index < 3 && g_fonts[index] ? g_fonts[index] : g_fonts[0]; }
+int TextInput() { return g_textInput; }
+unsigned ToggleKey() { return g_toggleKey; }
+void SetToggleKey(unsigned vk)
+{
+    if (vk == 0 || vk > 254 || vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE)
+        return;
+    g_toggleKey = (UINT)vk;
+    wchar_t v[16];
+    swprintf(v, 16, L"0x%02X", vk);
+    WritePrivateProfileStringW(L"overlay", L"toggle_key", v, (HomeDir() + L"\\overlay.ini").c_str());
+    Log("toggle key set to 0x%02X", vk);
+}
+
+VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(ImDrawData*)>& submit)
+{
+    std::lock_guard<std::mutex> renderLock(g_render);
+    FrameScope scope;
+    if (g_disabled)
+        return VK_NULL_HANDLE;
+
+    ImDrawData* dd = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lk(g_imgui);
+        CreateContextOnce();
+        if (!BindWindow(t.hwnd)) {
+            Disable("ImGui_ImplWin32_Init failed");
+            return VK_NULL_HANDLE;
+        }
+        if (!BindBackend(t)) {
+            Disable("Vulkan backend init failed");
+            return VK_NULL_HANDLE;
+        }
+
+        MatchStyleToFormat(t.format);
+        ProbeTextInput();
+        MaybeAutoLogin();
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f)
+            io.DisplayFramebufferScale = ImVec2((float)t.width / io.DisplaySize.x, (float)t.height / io.DisplaySize.y);
+        io.MouseDrawCursor = false;
+        ImGui::NewFrame();
+        DrawUi(t);
+        ImGui::Render();
+        g_wantMouse = io.WantCaptureMouse;
+        g_wantKeyboard = io.WantCaptureKeyboard;
+        dd = ImGui::GetDrawData();
+    }
+
+    if (!dd || dd->TotalVtxCount == 0 || dd->DisplaySize.x <= 0.0f || dd->DisplaySize.y <= 0.0f)
+        return VK_NULL_HANDLE;
+    VkSemaphore s = submit(dd);
+    if (s != VK_NULL_HANDLE)
+        stats.overlayFrames++;
+    return s;
+}
+
+void OnDeviceDestroyed(void* deviceKey)
+{
+    std::lock_guard<std::mutex> renderLock(g_render);
+    std::lock_guard<std::recursive_mutex> lk(g_imgui);
+    if (g_backend && g_backendDevice == deviceKey) {
+        ImGui_ImplVulkan_Shutdown();
+        g_backend = false;
+        g_backendDevice = nullptr;
+        Log("ImGui Vulkan backend released (device destroyed)");
+    }
+}
+
+} // namespace cg::overlay
