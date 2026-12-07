@@ -20,4 +20,8 @@ cd ChaosGate
 
 The build goes to `dist`. Start `ChaosGate.exe` and pick the Re-Fragmented folder if it isn't found automatically.
 
+## License
+
+[Mozilla Public License 2.0](LICENSE). Changes to ChaosGate's own files must stay open source under the same license. Plugins are your own work: they can use any license, open or closed. Bundled code in `third_party/` keeps its own license.
+
 Not affiliated with the Re-Fragmented team or the owners of .hack.
