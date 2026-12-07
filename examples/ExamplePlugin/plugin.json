@@ -1,0 +1,14 @@
+{
+  "InternalName": "ExamplePlugin",
+  "Name": "Example Plugin",
+  "Author": "ChaosGate",
+  "Version": "1.0.0",
+  "Description": "A session clock to start your own plugin from: a window you can drag, a toggle key, a settings page and saved settings.",
+  "Assembly": "ExamplePlugin.dll",
+  "Tags": [
+    "example",
+    "clock"
+  ],
+  "ApiLevel": 1,
+  "Changelog": "1.0.0: first version."
+}

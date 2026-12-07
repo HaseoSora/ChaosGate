@@ -1,0 +1,83 @@
+# Writing a ChaosGate plugin
+
+A plugin is a .NET 8 class library that ChaosGate loads into the game. It draws with Dear ImGui and can read window messages, show notifications and save settings. `examples/ExamplePlugin` is a complete plugin to copy from.
+
+## Rules
+
+Plugins run on a shared server. They must follow the Re-Fragmented server rules:
+
+- No automation: nothing that plays for the player.
+- No hidden game information: no RNG, drop tables, enemy stats or anything else the game does not show.
+- Nothing that replaces a game mechanic or an item players earn or buy, such as a map reveal.
+- Never read, store or send the player's login or the server address.
+
+ChaosGate never writes game memory or game files, and plugins should not either.
+
+## Quick start
+
+1. Clone the repo with `--recursive` and install the .NET 8 SDK.
+2. Copy `examples/ExamplePlugin` to a new folder next to it, for example `examples/MyPlugin`.
+3. Rename the `.csproj`, the namespace, and `InternalName`, `Name` and `Assembly` in `plugin.json`.
+4. Build and copy it into ChaosGate in one step:
+
+   ```
+   dotnet build -c Release -p:ChaosGateData=<ChaosGate>\data
+   ```
+
+   `<ChaosGate>\data` is the `data` folder next to `ChaosGate.exe`, or `%LOCALAPPDATA%\ChaosGate` when that folder is not writable.
+5. Start the game through ChaosGate, press Insert, and enable the plugin on the Installed page.
+
+After that, every build reloads the plugin in the running game, unless hot reload is off in the plugin manager's Settings.
+
+A plugin outside this repo can reference `framework\ChaosGate.Framework.dll` from a ChaosGate install instead of the project. Keep `Private="false"` so the framework is not copied next to the plugin.
+
+## plugin.json
+
+| Field | Meaning |
+|---|---|
+| `InternalName` | Unique id. Also the folder name and the settings folder name. |
+| `Name` | Name shown in the plugin manager. |
+| `Author`, `Description`, `Tags` | Shown in the plugin manager. |
+| `Version` | `major.minor.patch`. A higher version in `plugins-available` updates installed copies. |
+| `Assembly` | The plugin's DLL file name. |
+| `ApiLevel` | `1` for the standard API, `3` when the plugin uses `context.Memory`. |
+| `Changelog` | Shown in the plugin manager. `\n` starts a new line. |
+
+## Lifecycle and threads
+
+The plugin class implements `IChaosPlugin`:
+
+| Member | Called | Thread |
+|---|---|---|
+| `Initialize(PluginContext)` | once after loading | render |
+| `Draw()` | every frame, inside the ImGui frame | render |
+| `HasSettings`, `DrawSettings()` | while its settings window is open | render |
+| `Dispose()` | on disable, uninstall, update and hot reload | render |
+| `context.Update` event | every frame, before `Draw` | render |
+| `context.WindowMessage` event | every window message, before the game sees it | window |
+
+- Unsubscribe from every event in `Dispose`. A plugin is unloaded and loaded again on every hot reload.
+- `Dispose` is not called when the game closes. Save settings soon after they change.
+- Do little in `WindowMessage`. Set a flag there and act on it in `Update`.
+- Long work such as file or network access belongs on a background task. Stop that task in `Dispose`.
+- An exception in `Draw`, `DrawSettings` or `Update` disables the plugin and is written to the log.
+
+## API
+
+`PluginContext`:
+
+- `Manifest`: the plugin's `plugin.json`.
+- `Log.Info(...)`, `Log.Error(...)`: written to `data\logs\overlay-<pid>.log`.
+- `LoadConfig<T>()`, `SaveConfig<T>(config)`: `data\pluginConfigs\<InternalName>\config.json`. Only public properties are saved. `Vector2` and `Vector4` have none, so store numbers or `float[]`. Saving writes a file, so wait until a value stops changing instead of saving every frame.
+- `ConfigDirectory`: the plugin's own folder for other files.
+- `Notify(title, text, kind)`: a corner notification. Safe from any thread.
+- `Game.WindowHandle`, `Game.IsFocused`, `Game.Time` (seconds), `Game.ClientVersion`.
+- `Game.TextInputOpen`: chat or the login box has the keyboard. Ignore hotkeys while it is true.
+- `Game.OverlayMenuOpen`: the plugin manager is open.
+- `Memory` (API level 3): read-only memory access with signature scanning. Signatures can break on any client update.
+
+`Ui` wraps Dear ImGui: windows, text, buttons, checkboxes, sliders, combos, colour pickers, tables, tabs, popups and tooltips. `Draw` draws lines, rectangles, triangles and text. Pass `foreground: true` to draw over every window. `Colors` gives the current ChaosGate theme colours, so a plugin matches the user's theme.
+
+## Sharing a plugin
+
+Put the plugin folder (DLL plus `plugin.json`) in `plugins-available` of a ChaosGate install, and install it from the All plugins page. A plugin in its own files can use any license. See [LICENSE](../LICENSE).

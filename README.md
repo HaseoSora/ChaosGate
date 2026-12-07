@@ -20,6 +20,10 @@ cd ChaosGate
 
 The build goes to `dist`. Start `ChaosGate.exe` and pick the Re-Fragmented folder if it isn't found automatically.
 
+## Plugins
+
+See [docs/PLUGINS.md](docs/PLUGINS.md) to write your own, starting from [examples/ExamplePlugin](examples/ExamplePlugin).
+
 ## License
 
 [Mozilla Public License 2.0](LICENSE). Changes to ChaosGate's own files must stay open source under the same license. Plugins are your own work: they can use any license, open or closed. Bundled code in `third_party/` keeps its own license.
