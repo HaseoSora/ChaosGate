@@ -19,11 +19,8 @@ public enum TextureMatch
 /// <summary>State of the overlay's upload hooks, fixed when the game starts.</summary>
 public enum TextureSwapState { Off = 0, LogOnly = 1, On = 2, OnWithLog = 3 }
 
-/// <summary>What the game shows for a swap now (API level 11). <see cref="Loaded"/>: the overlay holds a texture the key
-/// matches. <see cref="Scale"/>: 0 when the art is not shown, 1 when shown at the texture's size, k when shown through a
-/// k-times HD image. <see cref="Pending"/>: the art is about to show, at the game's next frame. <see cref="NoHd"/>: shown at
-/// the texture's size, and a later game start would not show it in HD either. <see cref="OtherShown"/>: another swap for
-/// the same texture is the one shown.</summary>
+/// <summary>What the game shows for a swap now (API level 11). Scale: 0 hidden, 1 at the texture's size, k through a
+/// k-times image. NoHd: a later start would not show it in HD either. OtherShown: another swap wins the texture.</summary>
 public readonly record struct TextureSwapStatus(bool Loaded, int Scale, bool Pending, bool NoHd = false, bool OtherShown = false);
 
 /// <summary>Identifies one game texture by size and content hash, as the overlay log prints them
@@ -53,15 +50,8 @@ public readonly record struct TextureKey(int Width, int Height, ulong Hash, Text
     public override string ToString() => $"{Width}x{Height} {(Match == TextureMatch.AlphaMask ? "mask" : "exact")} {Hash:x16}";
 }
 
-/// <summary>Replaces one of the game's textures with plugin art (API level 10; live changes from level 11).
-/// Art 2 to 8 times the texture's size on both sides (same layout, scaled) is shown through a larger GPU image of the
-/// overlay's own; the game keeps addressing the texture by its original size.
-/// Registering, <see cref="Enabled"/> and <see cref="Dispose"/> take effect at the game's next frame when the overlay saw
-/// the texture's upload with its key in use (a registered swap, or a key asked for with
-/// <see cref="PluginContext.RequestTextureSwap(TextureKey, int)"/> before the game started); otherwise at the texture's
-/// next upload. HD art shows at the texture's size until the next game start when the texture was not prepared for HD.
-/// Needs swaps on at game start: see <see cref="PluginContext.RequestTextureSwap(bool)"/>.
-/// Swaps a plugin does not dispose are removed when it unloads.</summary>
+/// <summary>Replaces one game texture with plugin art at its size or 2 to 8 times it (API level 10; live from 11).
+/// Changes show at the next frame for a texture held since game start, otherwise at its next upload. Removed on unload.</summary>
 public sealed unsafe partial class TextureSwap : IDisposable
 {
     private uint _id;

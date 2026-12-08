@@ -4,21 +4,12 @@ namespace ChaosGate;
 
 public sealed partial class PluginContext
 {
-    /// <summary>Asks for texture swaps from the next game start (true), or withdraws the request (false) (API level 10).
-    /// ChaosGate turns swaps on while any installed and enabled plugin asks for them, and off again when none does.
-    /// The request is kept across sessions; disabling, updating or uninstalling the plugin withdraws it, so ask again in
-    /// Initialize. false also withdraws the keys asked for with <see cref="RequestTextureSwap(TextureKey, int)"/>.
-    /// Render thread only (Initialize, Update, Draw, DrawSettings); other threads get false.
-    /// Returns true when swaps will be on at the next start.</summary>
+    /// <summary>Asks for texture swaps from the next game start, or withdraws the request and its keys (API level 10).
+    /// Disabling, updating or uninstalling withdraws it. Render thread only. True when swaps will be on.</summary>
     public bool RequestTextureSwap(bool wanted) => PluginManager.RequestTextureSwap(Manifest.InternalName, wanted);
 
-    /// <summary>Has the overlay prepare one texture for live changes from the next game start, and asks for swaps (API level 11).
-    /// The overlay remembers the texture at its upload. With scale 2..8 it also shows the texture through a k-times HD image
-    /// holding the game's own pixels upscaled, so HD art registered later shows at once and sharp; scale 1 prepares it at
-    /// its own size; 0 withdraws the key. Unlike <see cref="RequestTextureSwap(bool)"/>, the request stays while the plugin
-    /// is installed, also when it is disabled, so enabling it again is instant. Uninstalling withdraws it; ask again in
-    /// Initialize, since an update may change it. The key's format must be 0. Render thread only; other threads get false.
-    /// Returns true when swaps will be on at the next start.</summary>
+    /// <summary>Holds one texture for live changes from the next game start (API level 11). Scale 2..8 adds a k-times HD
+    /// image, 1 keeps its size, 0 withdraws. Kept while installed. Key format 0, render thread only.</summary>
     public bool RequestTextureSwap(TextureKey key, int scale) => PluginManager.RequestTextureKey(Manifest.InternalName, key, scale);
 }
 

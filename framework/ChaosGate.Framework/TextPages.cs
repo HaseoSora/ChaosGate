@@ -24,13 +24,8 @@ public readonly record struct TextPageStats(
     long Seen, long Text, long NotText, long Promoted, long Shared, long LeftAsDrawn, long Glyphs, long Unknown,
     long Rewritten, long Freed, long SlowestMicroseconds);
 
-/// <summary>Draws the game's text pages at a higher resolution (API level 12).
-/// The game rasterises text into 128-wide 4-bit pages (cells 7x16 and 14x16, rows bottom-up) and uploads them as RGBA through
-/// its 16-colour text palette. With a font set, the overlay maps each upload back to palette levels, decodes the cells against
-/// the font's glyphs and shows the page through its own k-times image. Mode and glyph changes apply to pages already on screen
-/// at the game's next frames; a new scale applies to pages uploaded from then on.
-/// Needs texture swaps on at game start: see <see cref="PluginContext.RequestTextureSwap(bool)"/>. One plugin owns the layer at a
-/// time; its settings are cleared when it unloads. Calls are thread-safe and may run off the render thread.</summary>
+/// <summary>Draws the game's 128-wide 4-bit text pages through a k-times image (API level 12). A new scale reaches pages
+/// uploaded later. One plugin owns it at a time; cleared on unload. Thread-safe.</summary>
 public static unsafe class TextPages
 {
     public const int HalfWidth = 7, FullWidth = 14, CellHeight = 16, MinScale = 2, MaxScale = 8;
