@@ -148,7 +148,7 @@ public static unsafe class Ui
     public static void BulletText(string text) { fixed (byte* p = U(text)) A->BulletText(p); }
     public static void SetTooltip(string text) { fixed (byte* p = U(text)) A->SetTooltip(p); }
 
-    // Buttons and checkboxes follow the launcher: square 1 px border, accent while hovered, hexagon check mark.
+    // Buttons and checkboxes follow the launcher: square 1 px border that brightens toward the text colour on hover, hexagon check mark.
     public static bool Button(string label, Vector2 size = default)
     {
         bool r;
@@ -166,6 +166,41 @@ public static unsafe class Ui
     }
 
     internal static bool PlainButton(string label, Vector2 size) { fixed (byte* p = U(label)) return A->Button(p, size) != 0; }
+
+    // ImGui draws the button invisibly for layout and input; the chamfered plate and label are drawn over its exact rect.
+    // The label is drawn in the given face at the current size, so pass the face that is pushed.
+    internal static bool PrimaryButton(string label, Font face = Font.Body, Vector2 size = default)
+    {
+        PushStyleColor(StyleColor.Button, Clear);
+        PushStyleColor(StyleColor.ButtonHovered, Clear);
+        PushStyleColor(StyleColor.ButtonActive, Clear);
+        PushStyleColor(StyleColor.Text, Clear);
+        bool r;
+        fixed (byte* p = U(label)) r = A->Button(p, size) != 0;
+        PopStyleColor(4);
+        var min = ItemRectMin;
+        var max = ItemRectMax;
+        var t = Theme.Current;
+        var off = _disabled > 0;
+        var hovered = !off && IsItemHovered();
+        var rest = Theme.Mix(t.Accent, t.Frame, 0.4f);
+        var fill = off ? Theme.WithAlpha(t.Frame, 0.6f)
+            : hovered && Keys.LeftButtonDown ? Theme.Mix(t.Accent, t.Frame, 0.7f)
+            : hovered ? Theme.Mix(t.Text, rest, 0.16f)
+            : rest;
+        var cut = MathF.Min(7f * Scale, (max.Y - min.Y) * 0.4f);
+        Shape.Fill(min, max, cut, Shape.Cut.BottomRight, fill);
+        Shape.Outline(min, max, cut, Shape.Cut.BottomRight, off ? Theme.WithAlpha(t.Border, 0.6f) : hovered ? Theme.Mix(t.Text, t.Accent, 0.35f) : t.Accent);
+        var hash = label.IndexOf("##", StringComparison.Ordinal);
+        var text = hash < 0 ? label : label[..hash];
+        if (text.Length > 0)
+        {
+            var ts = CalcTextSize(text);
+            var at = new Vector2(MathF.Floor((min.X + max.X - ts.X) * 0.5f), MathF.Floor((min.Y + max.Y - ts.Y) * 0.5f));
+            Draw.Text(at, off ? t.TextDim : t.Text, text, face);
+        }
+        return r;
+    }
 
     private static readonly Vector4 Clear = new(0, 0, 0, 0);
 
@@ -189,7 +224,7 @@ public static unsafe class Ui
     private static void ItemBorder(Vector2 min, Vector2 max)
     {
         var t = Theme.Current;
-        Draw.Rect(min, max, _disabled == 0 && IsItemHovered() ? t.Accent : Theme.WithAlpha(t.Border, 0.85f));
+        Draw.Rect(min, max, _disabled == 0 && IsItemHovered() ? Theme.Mix(t.Text, t.Border, 0.7f) : Theme.WithAlpha(t.Border, 0.85f));
     }
 
     public static bool RadioButton(string label, bool active) { fixed (byte* p = U(label)) return A->RadioButton(p, active ? (byte)1 : (byte)0) != 0; }
@@ -359,11 +394,14 @@ public static unsafe class Ui
         return r;
     }
 
+    // Same factor the "Text and UI size" setting applies to fonts.
+    internal static float Scale => Math.Clamp(Style.Settings.UiScale, 0.75f, 2f);
+
     public static bool ToggleButton(string label, ref bool value)
     {
         PushStyleColor(StyleColor.Button, value ? Colors.ToggleOn : Colors.ToggleOff);
         PushStyleColor(StyleColor.ButtonHovered, value ? Colors.ToggleOnHover : Colors.ToggleOffHover);
-        var clicked = Button((value ? "On" : "Off") + "##" + label, new Vector2(48f, 0f));
+        var clicked = Button((value ? "On" : "Off") + "##" + label, new Vector2(48f * Scale, 0f));
         PopStyleColor(2);
         if (clicked)
             value = !value;
@@ -382,12 +420,71 @@ public static class Colors
     public static Vector4 Accent => Theme.Current.Accent;
     public static Vector4 Accent2 => Theme.Current.Accent2;
     internal static Vector4 ToggleOn => Theme.Mix(Theme.Current.Accent, Theme.Current.Panel, 0.35f);
-    internal static Vector4 ToggleOnHover => Theme.Current.Accent;
+    internal static Vector4 ToggleOnHover => Theme.Mix(Theme.Current.Text, ToggleOn, 0.16f);
     internal static Vector4 ToggleOff => Theme.Current.Frame;
-    internal static Vector4 ToggleOffHover => Theme.Current.FrameHover;
+    internal static Vector4 ToggleOffHover => Theme.Mix(Theme.Current.Text, Theme.Current.Frame, 0.12f);
 }
 
 public enum Font { Body = 0, Display = 1, Mono = 2 }
+
+// Truncated rectangles and the two ornaments (triangle pair, double slash). Coordinates are screen pixels.
+internal static class Shape
+{
+    [Flags]
+    public enum Cut { None = 0, TopLeft = 1, TopRight = 2, BottomRight = 4, BottomLeft = 8 }
+
+    // ImGui clips a bordered window 1 px inside its rect, so outlines sit 1.5 px in to stay whole.
+    public const float WindowInset = 1.5f;
+
+    private static int Points(Span<Vector2> p, Vector2 min, Vector2 max, float c, Cut cut)
+    {
+        c = MathF.Max(0f, MathF.Min(c, MathF.Min(max.X - min.X, max.Y - min.Y) * 0.5f));
+        var n = 0;
+        if ((cut & Cut.TopLeft) != 0) { p[n++] = new Vector2(min.X, min.Y + c); p[n++] = new Vector2(min.X + c, min.Y); }
+        else p[n++] = min;
+        if ((cut & Cut.TopRight) != 0) { p[n++] = new Vector2(max.X - c, min.Y); p[n++] = new Vector2(max.X, min.Y + c); }
+        else p[n++] = new Vector2(max.X, min.Y);
+        if ((cut & Cut.BottomRight) != 0) { p[n++] = new Vector2(max.X, max.Y - c); p[n++] = new Vector2(max.X - c, max.Y); }
+        else p[n++] = max;
+        if ((cut & Cut.BottomLeft) != 0) { p[n++] = new Vector2(min.X + c, max.Y); p[n++] = new Vector2(min.X, max.Y - c); }
+        else p[n++] = new Vector2(min.X, max.Y);
+        return n;
+    }
+
+    public static void Fill(Vector2 min, Vector2 max, float c, Cut cut, Vector4 color)
+    {
+        Span<Vector2> p = stackalloc Vector2[8];
+        Draw.Polygon(p[..Points(p, min, max, c, cut)], color);
+    }
+
+    public static void Outline(Vector2 min, Vector2 max, float c, Cut cut, Vector4 color, float thickness = 1f, float inset = 0.5f)
+    {
+        Span<Vector2> p = stackalloc Vector2[8];
+        var d = new Vector2(inset, inset);
+        Draw.Polyline(p[..Points(p, min + d, max - d, MathF.Max(0f, c - inset * 0.41f), cut)], color, thickness, closed: true);
+    }
+
+    // Up triangle with a down triangle below it, shifted right by half a base. Top-left at pos.
+    public static void TrianglePair(Vector2 pos, float side, Vector4 color)
+    {
+        var h = side * 0.866f;
+        Draw.Triangle(pos + new Vector2(0, h), pos + new Vector2(side * 0.5f, 0), pos + new Vector2(side, h), color);
+        var top = pos.Y + h + side * 0.08f;
+        var x = pos.X + side * 0.55f;
+        Draw.Triangle(new Vector2(x, top), new Vector2(x + side, top), new Vector2(x + side * 0.5f, top + h), color);
+    }
+
+    // Two parallel bars along a bottom-right chamfer of size c, at depths d and 2d inside it.
+    public static void DoubleSlash(Vector2 corner, float c, float d, float length, float thickness, Vector4 color)
+    {
+        var half = length * 0.3536f;
+        for (var i = 1; i <= 2; i++)
+        {
+            var m = (c + d * i) * 0.5f;
+            Draw.Line(corner - new Vector2(m - half, m + half), corner - new Vector2(m + half, m - half), color, thickness);
+        }
+    }
+}
 
 /// <summary>Custom drawing on the current window (or on top of everything with foreground: true).</summary>
 public static unsafe class Draw
@@ -459,7 +556,7 @@ public static unsafe class Draw
         {
             var s = ch < Ascii.Length ? Ascii[ch] : ch.ToString();
             if (ch != ' ')
-                Text(new Vector2(x, pos.Y), color, s, font, size, foreground);
+                Text(new Vector2(x, pos.Y), color, s, font, 0f, foreground);
             x += Ui.CalcTextSize(s).X + spacing;
         }
         Ui.PopFont();

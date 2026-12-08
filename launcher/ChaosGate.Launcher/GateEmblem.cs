@@ -1,10 +1,10 @@
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 
 namespace ChaosGate.Launcher;
 
 public enum GateMode { Idle, Busy, Running, Offline }
 
-// Same geometry as tools/make_icon.py.
 public sealed class GateEmblem : Control
 {
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 33 };
@@ -55,65 +55,57 @@ public sealed class GateEmblem : Control
         Draw(g, new RectangleF((Width - side) / 2f, (Height - side) / 2f, side, side), _outer, _inner, glow, _mode != GateMode.Offline, halo: true);
     }
 
+    private static Bitmap? _full, _small;
+
+    private static Bitmap? Mark(bool small)
+    {
+        var name = small ? "mark-small.png" : "mark.png";
+        ref var slot = ref small ? ref _small : ref _full;
+        if (slot == null)
+        {
+            using var stream = typeof(GateEmblem).Assembly.GetManifestResourceStream(name);
+            if (stream != null)
+            {
+                // GDI+ needs the source stream alive for a Bitmap; copy it so the stream can close.
+                using var decoded = new Bitmap(stream);
+                slot = new Bitmap(decoded);
+            }
+        }
+        return slot;
+    }
+
     public static void Draw(Graphics g, RectangleF r, float outerRot, float innerRot, float glow, bool lit, bool halo)
     {
         var t = LauncherTheme.Current;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         var s = r.Width;
         var c = new PointF(r.X + s / 2, r.Y + s / 2);
-        var amber = lit ? t.Accent : t.Dim;
-        var cream = lit ? t.Accent2 : LauncherTheme.Mix(t.Dim, t.Back, 0.7f);
-
         if (halo && lit)
         {
             using var path = new GraphicsPath();
             path.AddEllipse(c.X - s * 0.5f, c.Y - s * 0.5f, s, s);
             using var brush = new PathGradientBrush(path)
             {
-                CenterColor = Color.FromArgb((int)(28 + 36 * glow), t.Accent),
+                CenterColor = Color.FromArgb((int)(20 + 30 * glow), t.Accent),
                 SurroundColors = new[] { Color.FromArgb(0, t.Accent) },
             };
             g.FillEllipse(brush, c.X - s * 0.5f, c.Y - s * 0.5f, s, s);
         }
-
-        using (var disc = new SolidBrush(t.Back))
-            g.FillEllipse(disc, c.X - s * 0.45f, c.Y - s * 0.45f, s * 0.9f, s * 0.9f);
-        using (var edge = new Pen(t.Border, Math.Max(1f, s * 0.012f)))
-            g.DrawEllipse(edge, c.X - s * 0.45f, c.Y - s * 0.45f, s * 0.9f, s * 0.9f);
-
-        Arcs(g, c, s * 0.385f, s * 0.026f, amber, -80 + outerRot, 100, 3);
-        Arcs(g, c, s * 0.305f, s * 0.044f, cream, -77 + innerRot, 94, 3);
-
-        for (var k = 0; k < 3; k++)
-            Blade(g, c, -90 + k * 120, s * 0.155f, s * 0.395f, s * 0.042f, amber);
-
-        LauncherTheme.Hexagon(g, c, s * 0.11f, cream);
-        LauncherTheme.Hexagon(g, c, s * 0.064f, t.Back);
-        var core = lit ? Color.FromArgb((int)(150 + 105 * glow), t.Accent) : t.Dim;
-        LauncherTheme.Hexagon(g, c, s * 0.032f, core);
-    }
-
-    private static void Arcs(Graphics g, PointF c, float radius, float width, Color color, float start, float sweep, int count)
-    {
-        using var pen = new Pen(color, width) { StartCap = LineCap.Flat, EndCap = LineCap.Flat };
-        for (var k = 0; k < count; k++)
-            g.DrawArc(pen, c.X - radius, c.Y - radius, radius * 2, radius * 2, start + k * 360f / count, sweep);
-    }
-
-    private static void Blade(Graphics g, PointF c, float angle, float rTip, float rBase, float halfWidth, Color color)
-    {
-        var a = angle * MathF.PI / 180f;
-        var ux = MathF.Cos(a);
-        var uy = MathF.Sin(a);
-        var mid = (rTip + rBase) / 2;
-        using var brush = new SolidBrush(color);
-        g.FillPolygon(brush, new[]
+        if (Mark(s < 96f) is not { } bmp)
+            return;
+        var col = lit ? t.Accent : t.Dim;
+        // The mask is white; scale RGB to the theme colour and keep its alpha.
+        using var attrs = new ImageAttributes();
+        attrs.SetColorMatrix(new ColorMatrix(new[]
         {
-            new PointF(c.X + ux * rTip, c.Y + uy * rTip),
-            new PointF(c.X + ux * mid - uy * halfWidth, c.Y + uy * mid + ux * halfWidth),
-            new PointF(c.X + ux * rBase, c.Y + uy * rBase),
-            new PointF(c.X + ux * mid + uy * halfWidth, c.Y + uy * mid - ux * halfWidth),
-        });
+            new[] { col.R / 255f, 0f, 0f, 0f, 0f },
+            new[] { 0f, col.G / 255f, 0f, 0f, 0f },
+            new[] { 0f, 0f, col.B / 255f, 0f, 0f },
+            new[] { 0f, 0f, 0f, 1f, 0f },
+            new[] { 0f, 0f, 0f, 0f, 1f },
+        }));
+        g.DrawImage(bmp, Rectangle.Round(r), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, attrs);
     }
 }

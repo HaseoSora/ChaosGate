@@ -287,8 +287,8 @@ void ApplySelf(int slot, uint64_t address)
     SetThreadContext(GetCurrentThread(), &c);
 }
 
-// Sets DR registers on every other thread of this process. Returns threads touched.
-int ApplyToThreads(int slot, uint64_t address)
+// Sets DR registers on every other thread of this process. Returns threads touched; their ids go to done.
+int ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done = nullptr)
 {
     int touched = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, GetCurrentProcessId());
@@ -322,8 +322,11 @@ int ApplyToThreads(int slot, uint64_t address)
                     c.Dr7 &= ~(1ull << (2 * slot));
                 }
                 c.Dr6 = 0;
-                if (SetThreadContext(t, &c))
+                if (SetThreadContext(t, &c)) {
                     touched++;
+                    if (done)
+                        done->push_back(te.th32ThreadID);
+                }
             }
             ResumeThread(t);
             CloseHandle(t);
@@ -476,22 +479,14 @@ uint8_t Arm(int32_t slot, uint64_t address)
     s.r8.store(0, std::memory_order_relaxed);
     s.r9.store(0, std::memory_order_relaxed);
     s.rsp.store(0, std::memory_order_relaxed);
-    ApplyToThreads(slot, address);
-    s.address.store(address, std::memory_order_release);
     {
+        // Same lock as Disarm and Maintain: each rewrites whole debug-register sets.
         std::lock_guard<std::mutex> l(g_threadMutex);
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, GetCurrentProcessId());
-        if (snap != INVALID_HANDLE_VALUE) {
-            THREADENTRY32 te{};
-            te.dwSize = sizeof(te);
-            if (Thread32First(snap, &te)) {
-                do {
-                    if (te.th32OwnerProcessID == GetCurrentProcessId())
-                        g_armedThreads.insert(te.th32ThreadID);
-                } while (Thread32Next(snap, &te));
-            }
-            CloseHandle(snap);
-        }
+        // Only threads actually set count as armed; Maintain covers the rest.
+        std::vector<uint32_t> done;
+        ApplyToThreads(slot, address, &done);
+        s.address.store(address, std::memory_order_release);
+        g_armedThreads.insert(done.begin(), done.end());
         g_armedThreads.insert(GetCurrentThreadId());
     }
     Log("memory: root slot %d armed at 0x%llX", slot, (unsigned long long)address);
@@ -510,6 +505,12 @@ void Disarm(int32_t slot)
     {
         std::lock_guard<std::mutex> l(g_threadMutex);
         ApplyToThreads(slot, 0);
+        // Thread ids are reused; with nothing armed, forget them so the next Arm covers every thread.
+        bool any = false;
+        for (int i = 0; i < (int)kSlotCount; i++)
+            any = any || g_slots[i].address.load(std::memory_order_relaxed) != 0;
+        if (!any)
+            g_armedThreads.clear();
     }
     Log("memory: root slot %d disarmed (hits %llu)", slot, (unsigned long long)s.hits.load(std::memory_order_relaxed));
 }

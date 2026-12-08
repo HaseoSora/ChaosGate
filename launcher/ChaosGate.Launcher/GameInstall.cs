@@ -46,11 +46,16 @@ public sealed class GameInstall
         State == ClientState.Current && Endpoint.Length > 0
         && string.Equals(Endpoint, ConnectionEndpoint, StringComparison.OrdinalIgnoreCase);
 
-    public void Refresh()
+    /// <summary>Reads the install into a new instance; slow (hashes the client), so call it off the UI thread.</summary>
+    public static GameInstall Load(string root)
     {
-        Problem = null;
-        State = ClientState.Unknown;
-        Client = IsoDirectory = Endpoint = RecordedVersion = RecordedSha256 = ClientVersion = ClientSha256 = ConnectionEndpoint = Backend = "";
+        var install = new GameInstall(root);
+        install.Read();
+        return install;
+    }
+
+    private void Read()
+    {
         if (Root.Length == 0)
         {
             Problem = "Choose your Re-Fragmented folder in Settings.";

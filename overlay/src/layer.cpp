@@ -570,11 +570,26 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
     return cg::overlay::RenderFrame(target, [&](ImDrawData* dd) -> VkSemaphore {
         if (d->WaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
             return VK_NULL_HANDLE;
+        // A reset fence with no submit behind it would stall the next frame; replace it with a signaled one.
+        auto renewFence = [&]() {
+            VkFenceCreateInfo fe{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            fe.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+            d->DestroyFence(dev, fence, nullptr);
+            s->fences[index] = VK_NULL_HANDLE;
+            if (d->CreateFence(dev, &fe, nullptr, &s->fences[index]) != VK_SUCCESS) {
+                s->fences[index] = VK_NULL_HANDLE;
+                s->failed = true;
+            }
+        };
         d->ResetFences(dev, 1, &fence);
         d->ResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        d->BeginCommandBuffer(cmd, &bi);
+        if (d->BeginCommandBuffer(cmd, &bi) != VK_SUCCESS) {
+            cg::Log("overlay: vkBeginCommandBuffer failed");
+            renewFence();
+            return VK_NULL_HANDLE;
+        }
         VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rbi.renderPass = s->renderPass;
         rbi.framebuffer = s->framebuffers[index];
@@ -582,7 +597,11 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         d->CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
-        d->EndCommandBuffer(cmd);
+        if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
+            cg::Log("overlay: vkEndCommandBuffer failed");
+            renewFence();
+            return VK_NULL_HANDLE;
+        }
 
         std::vector<VkPipelineStageFlags> stages(info->waitSemaphoreCount, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -596,10 +615,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         VkResult r = d->QueueSubmit(queue, 1, &si, fence);
         if (r != VK_SUCCESS) {
             cg::Log("overlay: vkQueueSubmit failed result=%d", r);
-            VkFenceCreateInfo fe{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            fe.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-            d->DestroyFence(dev, fence, nullptr);
-            d->CreateFence(dev, &fe, nullptr, &s->fences[index]);
+            renewFence();
             return VK_NULL_HANDLE;
         }
         return s->semaphores[index];
@@ -719,6 +735,17 @@ PFN_vkVoidFunction BackendLoader(const char* name, void* user)
     if (PFN_vkVoidFunction f = d->gdpa(d->device, name))
         return f;
     return d->inst->gipa(d->inst->instance, name);
+}
+
+VkResult CreateSurface(void* deviceKey, HWND hwnd, VkSurfaceKHR* out)
+{
+    auto* d = static_cast<DeviceData*>(deviceKey);
+    if (!d || !d->inst->CreateWin32SurfaceKHR)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkWin32SurfaceCreateInfoKHR ci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+    ci.hinstance = GetModuleHandleW(nullptr);
+    ci.hwnd = hwnd;
+    return d->inst->CreateWin32SurfaceKHR(d->inst->instance, &ci, nullptr, out);
 }
 
 void WaitDeviceIdle(void* deviceKey)

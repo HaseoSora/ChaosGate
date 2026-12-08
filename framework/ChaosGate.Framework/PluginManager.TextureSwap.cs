@@ -14,6 +14,8 @@ internal static partial class PluginManager
 
     private const int MaxPromoteKeys = 16;
 
+    internal static bool IsRenderThread => _renderThread != 0 && Environment.CurrentManagedThreadId == _renderThread;
+
     private static bool OnRenderThread(string name)
     {
         if (_renderThread != 0 && Environment.CurrentManagedThreadId == _renderThread)
@@ -100,6 +102,15 @@ internal static partial class PluginManager
         if (best.Count == 0)
             return null;
         return string.Join(";", best.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).Take(MaxPromoteKeys).Select(kv => $"{kv.Key} x{kv.Value}"));
+    }
+
+    private static int _syncDeferred;
+
+    // Inside a batch the sync waits for the batch's own call at its end.
+    private static void SyncTextureSwapLater()
+    {
+        if (_syncDeferred == 0)
+            SyncTextureSwap();
     }
 
     // Brings overlay.ini [texswap] enabled and promote in line with the requests; returns whether swaps will be on at the next start.

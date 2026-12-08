@@ -335,8 +335,9 @@ internal sealed class AppUpdater
 
     public static string OfferText(AppRelease r) => $"ChaosGate {r.Version} is available" + (AppReleases.IsBeta(r) ? " (test version)." : ".");
 
-    /// <summary>Downloads and checks the package, unpacked into data\update\new. Throws IOException with the reason.</summary>
-    public async Task<string> DownloadAsync(AppRelease r)
+    /// <summary>Downloads and checks the package, unpacked into data\update\new. Throws IOException with the reason,
+    /// OperationCanceledException when cancelled.</summary>
+    public async Task<string> DownloadAsync(AppRelease r, IProgress<(long Done, long Total)>? progress = null, CancellationToken cancel = default)
     {
         if (!Enabled)
             throw new IOException(DisabledReason);
@@ -346,7 +347,7 @@ internal sealed class AppUpdater
         var zip = Path.Combine(DownloadsDir, $"ChaosGate-{r.Version}-{Guid.NewGuid().ToString("N")[..8]}.zip");
         try
         {
-            await RemoteHttp.GetFile(r.DownloadUrl, zip, r.Size, TimeSpan.FromSeconds(180)).ConfigureAwait(false);
+            await GetFile(r.DownloadUrl, zip, r.Size, progress, cancel).ConfigureAwait(false);
             if (AppReleases.ExtractChecked(zip, r, StagingDir) is { } bad)
                 throw new IOException(bad);
             return StagingDir;
@@ -354,6 +355,93 @@ internal sealed class AppUpdater
         finally
         {
             TryDelete(zip);
+        }
+    }
+
+    // The package download gives up when no bytes arrive for this long, not after a fixed total time.
+    public TimeSpan DownloadStall { get; set; } = TimeSpan.FromSeconds(30);
+    public TimeSpan DownloadLimit { get; set; } = TimeSpan.FromMinutes(20);
+
+    private static readonly Lazy<HttpClient> Http = new(() =>
+    {
+        var handler = new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            AutomaticDecompression = System.Net.DecompressionMethods.None,
+            UseCookies = false,
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
+        var c = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        c.DefaultRequestHeaders.UserAgent.Add(new System.Net.Http.Headers.ProductInfoHeaderValue("ChaosGate", RemoteHttp.UserAgentVersion));
+        return c;
+    });
+
+    // Same address checks and size cap as RemoteHttp.GetFile; redirects are followed by hand so every hop is checked.
+    private async Task GetFile(string url, string path, long cap, IProgress<(long Done, long Total)>? progress, CancellationToken cancel)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+            throw new IOException("not a valid address");
+        using var stall = new CancellationTokenSource();
+        using var overall = new CancellationTokenSource(DownloadLimit);
+        using var any = CancellationTokenSource.CreateLinkedTokenSource(cancel, stall.Token, overall.Token);
+        await using var into = new FileStream(path, FileMode.Create, FileAccess.Write);
+        try
+        {
+            for (var hop = 0; hop < 6; hop++)
+            {
+                if (!(hop == 0 ? PluginSignature.AllowedUrl(uri) : PluginSignature.AllowedHop(uri)))
+                    throw new IOException($"address not allowed ({uri.Scheme}://{uri.Host})");
+                stall.CancelAfter(DownloadStall);
+                using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+                using var resp = await Http.Value.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, any.Token).ConfigureAwait(false);
+                var code = (int)resp.StatusCode;
+                if (code is 301 or 302 or 303 or 307 or 308)
+                {
+                    var loc = resp.Headers.Location ?? throw new IOException("redirect without a target");
+                    uri = loc.IsAbsoluteUri ? loc : new Uri(uri, loc);
+                    continue;
+                }
+                if (code == 404)
+                    throw new RemoteHttp.NotFoundException($"HTTP 404 from {uri.Host}");
+                if (code != 200)
+                    throw new IOException($"HTTP {code} from {uri.Host}");
+                var length = resp.Content.Headers.ContentLength;
+                if (length > cap)
+                    throw new IOException($"file is larger than {cap / 1024} KB");
+                var total = Math.Max(1, length ?? cap);
+                await using var body = await resp.Content.ReadAsStreamAsync(any.Token).ConfigureAwait(false);
+                var buf = new byte[81920];
+                long done = 0;
+                var shown = -1;
+                while (true)
+                {
+                    stall.CancelAfter(DownloadStall);
+                    var n = await body.ReadAsync(buf, any.Token).ConfigureAwait(false);
+                    if (n == 0)
+                        break;
+                    done += n;
+                    if (done > cap)
+                        throw new IOException($"file is larger than {cap / 1024} KB");
+                    await into.WriteAsync(buf.AsMemory(0, n), any.Token).ConfigureAwait(false);
+                    var percent = (int)(Math.Min(done, total) * 100 / total);
+                    if (percent != shown)
+                    {
+                        shown = percent;
+                        progress?.Report((done, total));
+                    }
+                }
+                return;
+            }
+            throw new IOException("too many redirects");
+        }
+        catch (OperationCanceledException) when (stall.IsCancellationRequested && !cancel.IsCancellationRequested)
+        {
+            throw new IOException($"no data for {DownloadStall.TotalSeconds:0} s");
+        }
+        catch (OperationCanceledException) when (overall.IsCancellationRequested && !cancel.IsCancellationRequested)
+        {
+            throw new IOException($"took longer than {DownloadLimit.TotalMinutes:0} minutes");
         }
     }
 

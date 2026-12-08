@@ -13,6 +13,9 @@ public sealed class MainForm : Form
     internal static Color Accent => T.Accent;
 
     private const int BaseWidth = 800, BaseHeight = 500, CaptionH = 30, SideW = 300, FooterH = 34;
+    private const int EmblemY = CaptionH + 29, TitleY = EmblemY + 220, PlayY = TitleY + 66;
+    // Window chamfer at the top-left and bottom-right, in base units.
+    private const int WindowCut = 10;
 
     private readonly float _k;
     private readonly LauncherSettings _settings = LauncherSettings.Load();
@@ -20,7 +23,7 @@ public sealed class MainForm : Form
 
     private readonly GateEmblem _emblem = new();
     private readonly GateButton _playButton = new() { Look = GateButtonStyle.Primary, Text = "PLAY" };
-    private readonly GateButton _updateButton = new() { Text = "Update only" };
+    private readonly GateButton _updateButton = new() { Text = "Update game" };
     private readonly GateButton _officialButton = new() { Text = "Official launcher" };
     private readonly GateButton _minButton = new() { Look = GateButtonStyle.Caption, MinimizeGlyph = true, TabStop = false };
     private readonly GateButton _closeButton = new() { Look = GateButtonStyle.Caption, CloseGlyph = true, TabStop = false };
@@ -33,18 +36,19 @@ public sealed class MainForm : Form
     private readonly StatusRow _rendererRow = new("Renderer");
     private readonly StatusRow _overlayRow = new("Overlay");
     private readonly StatusRow _pluginsRow = new("Plugins");
-    private readonly StatusRow _gameRow = new("Game");
     private readonly StatusRow _loginRow = new("Login");
     private readonly GateButton _settingsButton = new() { Text = "Game settings" };
     private readonly GateButton _notesButton = new() { Text = "Patch notes" };
     private readonly GateButton _refreshButton = new() { Text = "Refresh" };
+    private readonly GateButton _logButton = new() { Text = "View log" };
+    private readonly GateButton _cancelButton = new() { Text = "Cancel", Visible = false };
 
     private readonly TextBox _rootBox = new();
     private readonly GateButton _detectButton = new() { Text = "Find" };
     private readonly GateButton _browseButton = new() { Text = "Browse..." };
-    private readonly GateCheck _overlayCheck = new() { Text = "Load the in-game overlay and plugins" };
-    private readonly GateCheck _autoLoginCheck = new() { Text = "Log in automatically with the saved login" };
-    private readonly GateCheck _closeCheck = new() { Text = "Close ChaosGate after the game starts" };
+    private readonly GateCheck _overlayCheck = new() { Text = "Load overlay and plugins" };
+    private readonly GateCheck _autoLoginCheck = new() { Text = "Log in automatically" };
+    private readonly GateCheck _closeCheck = new() { Text = "Close ChaosGate after launch" };
     private readonly Label _loginValue = new();
     private readonly GateButton _loginSetButton = new() { Text = "Set..." };
     private readonly GateButton _loginForgetButton = new() { Text = "Forget" };
@@ -57,9 +61,8 @@ public sealed class MainForm : Form
     private readonly GateButton _updateNotesButton = new() { Text = "What's new" };
     private readonly GateButton _goBackButton = new();
     private readonly GateButton _repairButton = new() { Text = "Repair" };
-    private readonly GateCheck _updateCheckBox = new() { Text = "Check when ChaosGate starts" };
-    private readonly GateCheck _updateAutoBox = new() { Text = "Install automatically" };
-    private readonly GateCheck _updateBetaBox = new() { Text = "ChaosGate test versions" };
+    private readonly GateCheck _updateCheckBox = new() { Text = "Check at startup" };
+    private readonly GateCheck _updateBetaBox = new() { Text = "Include test versions" };
     private AppRelease? _offer;
     private bool _checking;
     private bool _restarting;
@@ -73,6 +76,10 @@ public sealed class MainForm : Form
     private int _progress = -1;
     private bool _busy;
     private bool _running;
+    private CancellationTokenSource? _cancel;
+    private Process? _startingVia;
+    private DateTime _startingUntil;
+    private bool _starting;
 
     public MainForm()
     {
@@ -85,6 +92,7 @@ public sealed class MainForm : Form
         FormBorderStyle = FormBorderStyle.None;
         AutoScaleMode = AutoScaleMode.None;
         ClientSize = S(new Size(BaseWidth, BaseHeight));
+        RestoreWindowPosition();
         DoubleBuffered = true;
         BackColor = Back;
         ForeColor = Fore;
@@ -100,10 +108,8 @@ public sealed class MainForm : Form
         _closeCheck.Checked = _settings.CloseAfterLaunch;
         _autoLoginCheck.Checked = _settings.AutoLogin;
         _updateCheckBox.Checked = _settings.UpdateCheck;
-        _updateAutoBox.Checked = _settings.UpdateAuto;
         _updateBetaBox.Checked = _updater.Beta = _settings.UpdateBeta;
         _updateCheckBox.CheckedChanged += (_, _) => { _settings.UpdateCheck = _updateCheckBox.Checked; SaveSettings(); };
-        _updateAutoBox.CheckedChanged += (_, _) => { _settings.UpdateAuto = _updateAutoBox.Checked; SaveSettings(); };
         _updateBetaBox.CheckedChanged += async (_, _) =>
         {
             _settings.UpdateBeta = _updater.Beta = _updateBetaBox.Checked;
@@ -119,7 +125,7 @@ public sealed class MainForm : Form
 
         Shown += async (_, _) =>
         {
-            // First thing: the previous launcher is waiting for this to keep the new version.
+            // Confirm first; the old process waits for it.
             string? updateNote = null;
             try { updateNote = _updater.ConfirmStarted(); }
             catch (Exception ex)
@@ -132,16 +138,16 @@ public sealed class MainForm : Form
                     updateNote = "Could not record the update. Close ChaosGate and start it again.";
             }
             UpdateAnimation();
-            if (!InstallLocator.LooksValid(_settings.InstallRoot))
-                await DetectAsync(quiet: true);
+            var refreshed = !InstallLocator.LooksValid(_settings.InstallRoot) && await DetectAsync(quiet: true);
             if (!_install.HasOfficialLauncher)
                 SelectPage(1);
             else if (!_settings.NoticeSeen)
                 SelectPage(2);
             ActiveControl = _playButton;
-            await RefreshAsync();
+            if (!refreshed)
+                await RefreshAsync();
             if (!_install.HasOfficialLauncher)
-                SetStatus("Choose your Re-Fragmented folder: the one that holds Re-Fragment Launcher.exe.");
+                SetStatus("Pick the folder with Re-Fragment Launcher.exe.");
             else if (updateNote != null)
                 SetStatus(updateNote);
             if (!_settings.NoticeSeen)
@@ -165,7 +171,17 @@ public sealed class MainForm : Form
                 ApplySafety();
             }
         };
-        Resize += (_, _) => UpdateAnimation();
+        Resize += (_, _) =>
+        {
+            UpdateAnimation();
+            if (WindowState == FormWindowState.Minimized)
+                _watch.Stop();
+            else if (Visible && !_watch.Enabled)
+            {
+                _watch.Start();
+                UpdateGameLine();
+            }
+        };
         Activated += (_, _) => UpdateAnimation();
         Deactivate += (_, _) => UpdateAnimation();
         _watch.Start();
@@ -176,12 +192,18 @@ public sealed class MainForm : Form
             if (_moving)
             {
                 e.Cancel = true;
-                SetStatus("ChaosGate is moving its files. Wait a moment.");
+                SetStatus("Moving ChaosGate files. Wait a moment.");
                 return;
             }
             if (_busy && MessageBox.Show(this, "ChaosGate is still working (update or settings). Close anyway?", "ChaosGate",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                 e.Cancel = true;
+        };
+        FormClosed += (_, _) =>
+        {
+            if (!_restarting)
+                SaveWindowPosition();
+            EndStarting();
         };
     }
 
@@ -205,6 +227,31 @@ public sealed class MainForm : Form
         base.OnHandleCreated(e);
         Chrome.DarkCaption(this);
         Chrome.SquareCorners(this);
+        CutWindow();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (IsHandleCreated)
+            CutWindow();
+    }
+
+    private void CutWindow()
+    {
+        var size = ClientSize;
+        if (size.Width <= 0 || size.Height <= 0)
+            return;
+        var c = S(WindowCut);
+        using var path = new System.Drawing.Drawing2D.GraphicsPath();
+        path.AddPolygon(new[]
+        {
+            new Point(0, c), new Point(c, 0), new Point(size.Width, 0), new Point(size.Width, size.Height - c),
+            new Point(size.Width - c, size.Height), new Point(0, size.Height),
+        });
+        var old = Region;
+        Region = new Region(path);
+        old?.Dispose();
     }
 
     protected override void WndProc(ref Message m)
@@ -227,6 +274,11 @@ public sealed class MainForm : Form
             SelectPage((current + (e.Shift ? _tabs.Length - 1 : 1)) % _tabs.Length);
             e.Handled = true;
         }
+        else if (e.KeyCode == Keys.Escape && _cancel != null)
+        {
+            _cancel.Cancel();
+            e.Handled = true;
+        }
         base.OnKeyDown(e);
     }
 
@@ -235,27 +287,33 @@ public sealed class MainForm : Form
         var w = BaseWidth;
         _minButton.Bounds = R(w - 92, 0, 46, CaptionH);
         _minButton.Click += (_, _) => WindowState = FormWindowState.Minimized;
+        _minButton.AccessibleName = "Minimize";
         _closeButton.Bounds = R(w - 46, 0, 46, CaptionH);
         _closeButton.Click += (_, _) => Close();
+        _closeButton.AccessibleName = "Close";
 
         _minButton.BackColor = _closeButton.BackColor = LauncherTheme.Mix(T.Accent, T.Back, 0.06f);
-        _emblem.Bounds = R(45, CaptionH + 18, 210, 210);
+        _emblem.Bounds = R(45, EmblemY, 210, 210);
         _emblem.BackColor = T.Panel;
-        _playButton.Bounds = R(28, 352, SideW - 56, 54);
+        _playButton.Bounds = R(28, PlayY, SideW - 56, 54);
         _playButton.Font = Fonts.Play;
+        _playButton.BackColor = T.Panel;
         _playButton.Click += async (_, _) => await PlayAsync();
-        _updateButton.Bounds = R(28, 414, (SideW - 64) / 2, 30);
+        _updateButton.Bounds = R(28, PlayY + 62, (SideW - 64) / 2, 30);
         _updateButton.Click += async (_, _) => await UpdateAsync();
-        _officialButton.Bounds = R(36 + (SideW - 64) / 2, 414, (SideW - 64) / 2, 30);
-        _officialButton.Click += (_, _) => Launch(direct: false);
+        _officialButton.Bounds = R(36 + (SideW - 64) / 2, PlayY + 62, (SideW - 64) / 2, 30);
+        _officialButton.Click += async (_, _) => await LaunchAsync(direct: false);
+        var versionWidth = TextRenderer.MeasureText("v" + LauncherUpdate.Version, Fonts.Mono).Width;
+        _cancelButton.Bounds = new Rectangle(ClientSize.Width - versionWidth - S(24) - S(76), ClientSize.Height - S(FooterH) + S(5), S(76), S(FooterH - 10));
+        _cancelButton.Click += (_, _) => _cancel?.Cancel();
 
         var tabX = SideW + 28;
         for (var i = 0; i < _tabs.Length; i++)
         {
             var index = i;
-            _tabs[i].Bounds = R(tabX, CaptionH + 16, 96, 26);
+            _tabs[i].Bounds = R(tabX, CaptionH + 16, 112, 26);
             _tabs[i].Click += (_, _) => SelectPage(index);
-            tabX += 104;
+            tabX += 120;
         }
         foreach (var page in _pages)
         {
@@ -268,15 +326,11 @@ public sealed class MainForm : Form
         BuildAboutPage(_pages[2]);
         SelectPage(0);
 
-        _tips.SetToolTip(_playButton, "Checks for game updates with the official launcher's own code, applies them, then starts the game.");
-        _tips.SetToolTip(_updateButton, "Checks for and applies game updates without starting the game.");
-        _tips.SetToolTip(_officialButton, "Opens the official launcher. The overlay still loads when the game starts from it.");
-        _tips.SetToolTip(_settingsButton, "Opens the official game settings window.");
-        _tips.SetToolTip(_detectButton, "Looks for the Re-Fragmented folder in the usual places.");
-        _tips.SetToolTip(_autoLoginCheck, "With a saved login and the overlay on, the overlay types your login when the login box opens. Once per session, and never after you reach a town or field.");
-        _tips.SetToolTip(_loginSetButton, "Saves your game login on this PC, encrypted for your Windows account.");
+        _tips.SetToolTip(_playButton, "Updates the game first.");
+        _tips.SetToolTip(_officialButton, "The overlay still loads when the game starts from it.");
+        _tips.SetToolTip(_autoLoginCheck, "Needs the overlay. Fills in the login box once per session, before you reach a town or field.");
 
-        Controls.AddRange(new Control[] { _minButton, _closeButton, _emblem, _playButton, _updateButton, _officialButton });
+        Controls.AddRange(new Control[] { _minButton, _closeButton, _emblem, _playButton, _updateButton, _officialButton, _cancelButton });
         Controls.AddRange(_tabs);
         Controls.AddRange(_pages);
     }
@@ -284,29 +338,31 @@ public sealed class MainForm : Form
     private void BuildStatusPage(Panel page)
     {
         var width = page.Width / _k;
-        var rows = new[] { _clientRow, _serverRow, _rendererRow, _overlayRow, _pluginsRow, _gameRow, _loginRow };
+        var rows = new[] { _clientRow, _serverRow, _rendererRow, _overlayRow, _pluginsRow, _loginRow };
         for (var i = 0; i < rows.Length; i++)
         {
             rows[i].Bounds = R(0, i * 34, (int)width, 30);
             rows[i].NameWidth = S(86);
             rows[i].Font = Fonts.Body;
-            rows[i].MouseEnter += (s, _) => _tips.SetToolTip((Control)s!, ((StatusRow)s!).Detail);
+            rows[i].MouseEnter += (s, _) => _tips.SetToolTip((Control)s!, ((StatusRow)s!).Tip);
             page.Controls.Add(rows[i]);
         }
-        var bw = ((int)width - 16) / 3;
-        _settingsButton.Bounds = R(0, 254, bw, 30);
+        var bw = ((int)width - 24) / 4;
+        _settingsButton.Bounds = R(0, 220, bw, 30);
         _settingsButton.Click += async (_, _) => await GameSettingsAsync();
-        _notesButton.Bounds = R(bw + 8, 254, bw, 30);
+        _notesButton.Bounds = R(bw + 8, 220, bw, 30);
         _notesButton.Click += async (_, _) => await PatchNotesAsync();
-        _refreshButton.Bounds = R(2 * (bw + 8), 254, bw, 30);
+        _refreshButton.Bounds = R(2 * (bw + 8), 220, bw, 30);
         _refreshButton.Click += async (_, _) => await RefreshAsync();
-        page.Controls.AddRange(new Control[] { _settingsButton, _notesButton, _refreshButton });
+        _logButton.Bounds = R(3 * (bw + 8), 220, bw, 30);
+        _logButton.Click += (_, _) => OpenLatestLog();
+        page.Controls.AddRange(new Control[] { _settingsButton, _notesButton, _refreshButton, _logButton });
     }
 
     private void BuildSettingsPage(Panel page)
     {
         var width = (int)(page.Width / _k);
-        page.Controls.Add(new SectionLabel("Install folder") { Bounds = R(0, 0, width, 18) });
+        page.Controls.Add(new SectionLabel("Game folder") { Bounds = R(0, 0, width, 18) });
         _rootBox.Bounds = R(0, 24, width - 188, 26);
         _rootBox.ReadOnly = true;
         _rootBox.BackColor = Panel;
@@ -318,25 +374,22 @@ public sealed class MainForm : Form
         _browseButton.Bounds = R(width - 88, 23, 88, 28);
         _browseButton.Click += async (_, _) => await BrowseAsync();
 
-        page.Controls.Add(new SectionLabel("Launch") { Bounds = R(0, 66, width, 18) });
-        _overlayCheck.Bounds = R(0, 88, width, 26);
-        _autoLoginCheck.Bounds = R(0, 114, width, 26);
-        _closeCheck.Bounds = R(0, 140, width, 26);
+        _overlayCheck.Bounds = R(0, 66, width, 26);
+        _autoLoginCheck.Bounds = R(0, 92, width, 26);
+        _closeCheck.Bounds = R(0, 118, width, 26);
 
-        page.Controls.Add(new SectionLabel("Saved login") { Bounds = R(0, 178, width, 18) });
-        _loginValue.Bounds = R(0, 204, width - 188, 24);
+        _loginValue.Bounds = R(0, 162, width - 188, 24);
         _loginValue.AutoEllipsis = true;
         _loginValue.TextAlign = ContentAlignment.MiddleLeft;
-        _loginSetButton.Bounds = R(width - 180, 202, 84, 28);
+        _loginSetButton.Bounds = R(width - 180, 160, 84, 28);
         _loginSetButton.Click += (_, _) => EditLogin();
-        _loginForgetButton.Bounds = R(width - 88, 202, 88, 28);
+        _loginForgetButton.Bounds = R(width - 88, 160, 88, 28);
         _loginForgetButton.Click += (_, _) => ForgetLogin();
 
-        page.Controls.Add(new SectionLabel("Folders") { Bounds = R(0, 236, width, 18) });
         var fw = (width - 24) / 4;
         var folders = new (string Text, Func<string> Path, bool Create)[]
         {
-            ("Game", () => _install.Root, false),
+            ("Game folder", () => _install.Root, false),
             ("Game logs", () => _install.LogsDir, false),
             ("ChaosGate logs", () => LauncherSettings.LogDir, true),
             ("ChaosGate data", () => LauncherSettings.HomeDir, true),
@@ -344,63 +397,70 @@ public sealed class MainForm : Form
         for (var i = 0; i < folders.Length; i++)
         {
             var f = folders[i];
-            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 258, fw, 28) };
+            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 204, fw, 28) };
             b.Click += (_, _) => OpenFolder(f.Path(), f.Create);
             page.Controls.Add(b);
         }
 
-        page.Controls.Add(new SectionLabel("ChaosGate updates") { Bounds = R(0, 296, width, 18) });
-        _updateCheckBox.Bounds = R(0, 316, width / 2 + 20, 26);
-        _updateAutoBox.Bounds = R(width / 2 + 28, 316, width / 2 - 28, 26);
-        _updateBetaBox.Bounds = R(0, 342, width / 2 + 20, 26);
-        _updateCheckBox.Enabled = _updateAutoBox.Enabled = _updateBetaBox.Enabled = _updater.Enabled;
-        _tips.SetToolTip(_updateBetaBox, "Also offers test versions of ChaosGate before they are released. They may have bugs. "
-                                         + "Turning this off keeps your version until a higher normal one comes out, or use Go back on the About page.");
-
         page.Controls.AddRange(new Control[] { _rootBox, _detectButton, _browseButton, _overlayCheck, _autoLoginCheck, _closeCheck,
-            _loginValue, _loginSetButton, _loginForgetButton, _updateCheckBox, _updateAutoBox, _updateBetaBox });
+            _loginValue, _loginSetButton, _loginForgetButton });
     }
+
+    private const string Notice = "Unofficial community launcher and plugin host for Re-Fragmented, not affiliated with the Re-Fragmented team "
+                                + "or the owners of .hack. Use it at your own risk and follow the server's rules.";
+
+    private const string Facts = "- Game files are never changed. Only games it starts load the overlay.\n"
+                               + "- Game updates run official launcher code, on checked versions only.\n"
+                               + "- The login is encrypted on this PC and only typed into the login box.\n"
+                               + "- Plugins never automate play, reveal hidden data or replace mechanics.";
+
+    private int _updateActionsY, _updateTogglesY;
 
     private void BuildAboutPage(Panel page)
     {
         var width = (int)(page.Width / _k);
-        page.Controls.Add(new SectionLabel("ChaosGate") { Bounds = R(0, 0, width, 18) });
-        page.Controls.Add(new Label
-        {
-            Bounds = R(0, 24, width, 72),
-            ForeColor = Fore,
-            Text = "An unofficial, community-made launcher and plugin host for Re-Fragmented. It is not made by or affiliated with "
-                 + "the Re-Fragmented team or the owners of .hack. Use it at your own risk, and follow the server's rules.",
-        });
-        page.Controls.Add(new SectionLabel("What it does and doesn't do") { Bounds = R(0, 100, width, 18) });
-        page.Controls.Add(new Label
-        {
-            Bounds = R(0, 124, width, 176),
-            ForeColor = Dim,
-            Text = "- Game files are never changed. The overlay is a Vulkan layer that only games started by ChaosGate load.\n"
-                 + "- Game updates run the official launcher's own code, only for launcher versions ChaosGate has checked.\n"
-                 + "- ChaosGate and its official plugins update from GitHub. Your settings and login are kept.\n"
-                 + "- Your login stays on this PC, encrypted for your Windows account, and is only typed into the game's login box.\n"
-                 + "- Plugins follow the server's wishes: no automation, no hidden game information, nothing that replaces a game mechanic.",
-        });
-        _updateLabel.Bounds = R(0, 304, width - 160, 28);
+        var y = AddText(page, Notice, Fore, 0, width) + 10;
+        y = AddText(page, Facts, Dim, y, width) + 20;
+        _updateLabel.Bounds = R(0, y, width - 160, 28);
         _updateLabel.AutoEllipsis = true;
         _updateLabel.TextAlign = ContentAlignment.MiddleLeft;
         _updateLabel.ForeColor = Dim;
-        _checkUpdateButton.Bounds = R(width - 150, 304, 150, 28);
+        _checkUpdateButton.Bounds = R(width - 150, y, 150, 28);
         _checkUpdateButton.Click += async (_, _) => await CheckUpdateAsync(startup: false);
-        _applyUpdateButton.Bounds = R(0, 338, 120, 28);
+        _updateActionsY = y + 36;
+        _updateTogglesY = _updateActionsY + 38;
+        _applyUpdateButton.Bounds = R(0, _updateActionsY, 120, 28);
         _applyUpdateButton.Click += async (_, _) => await ApplyUpdateAsync();
-        _updateNotesButton.Bounds = R(128, 338, 120, 28);
+        _updateNotesButton.Bounds = R(128, _updateActionsY, 120, 28);
         _updateNotesButton.Click += (_, _) => ShowUpdateNotes();
-        _goBackButton.Bounds = R(0, 338, 200, 28);
+        _goBackButton.Bounds = R(0, _updateActionsY, 200, 28);
         _goBackButton.Click += async (_, _) => await GoBackAsync();
-        _repairButton.Bounds = R(0, 338, 120, 28);
+        _repairButton.Bounds = R(0, _updateActionsY, 120, 28);
         _repairButton.Click += async (_, _) => await RepairAsync();
-        _tips.SetToolTip(_repairButton, "Finishes putting back the files of an update that was cut short. ChaosGate may restart.");
-        _tips.SetToolTip(_checkUpdateButton, "Looks for a newer ChaosGate on GitHub. Your settings, login and plugins are kept.");
-        _tips.SetToolTip(_goBackButton, "Puts the version you had before the last update back. ChaosGate restarts.");
-        page.Controls.AddRange(new Control[] { _updateLabel, _checkUpdateButton, _applyUpdateButton, _updateNotesButton, _goBackButton, _repairButton });
+        _tips.SetToolTip(_repairButton, "May restart ChaosGate.");
+        PlaceUpdateToggles(false);
+        _updateCheckBox.Enabled = _updateBetaBox.Enabled = _updater.Enabled;
+        _tips.SetToolTip(_updateBetaBox, "Pre-releases may have bugs. Turning this off keeps your version until a newer release.");
+        page.Controls.AddRange(new Control[] { _updateLabel, _checkUpdateButton, _applyUpdateButton, _updateNotesButton, _goBackButton, _repairButton,
+            _updateCheckBox, _updateBetaBox });
+    }
+
+    // The toggles move up when no update action is shown.
+    private void PlaceUpdateToggles(bool actions)
+    {
+        var width = (int)(_pages[2].Width / _k);
+        var y = actions ? _updateTogglesY : _updateActionsY;
+        _updateCheckBox.Bounds = R(0, y, width / 2, 26);
+        _updateBetaBox.Bounds = R(width / 2, y, width - width / 2, 26);
+    }
+
+    // Returns the bottom edge in base units.
+    private int AddText(Panel page, string text, Color color, int y, int width)
+    {
+        var px = TextRenderer.MeasureText(text, Fonts.Body, new Size(S(width), int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix).Height;
+        var h = (int)Math.Ceiling(px / _k) + 2;
+        page.Controls.Add(new Label { Bounds = R(0, y, width, h), ForeColor = color, Font = Fonts.Body, UseMnemonic = false, Text = text });
+        return y + h;
     }
 
     private void SelectPage(int index)
@@ -424,41 +484,42 @@ public sealed class MainForm : Form
         var side = S(SideW);
         var foot = S(FooterH);
 
+        var cut = S(WindowCut);
         using (var band = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, 0, w, cap),
                    LauncherTheme.Mix(t.Accent, t.Back, 0.34f), LauncherTheme.Mix(t.Accent, t.Back, 0.04f), 0f))
             g.FillRectangle(band, 0, 0, w, cap);
-        GateEmblem.Draw(g, new RectangleF(S(7), S(5), S(20), S(20)), 0, 0, 1f, true, halo: false);
-        LauncherTheme.TextSpaced(g, "CHAOSGATE  //  " + t.Name.ToUpperInvariant(), Fonts.Strip, t.Accent2, S(34), S(9), 1.5f);
+        GateEmblem.Draw(g, new RectangleF(S(12), S(5), S(20), S(20)), 0, 0, 1f, true, halo: false);
+        LauncherTheme.TextSpaced(g, "CHAOSGATE", Fonts.Strip, LauncherTheme.Mix(t.Accent2, t.Back, 0.6f), S(39), S(9), 1.5f);
 
         using (var panel = new SolidBrush(t.Panel))
             g.FillRectangle(panel, 0, cap, side, h - cap - foot);
-        using (var wire = new Pen(Color.FromArgb(45, t.Accent)))
-        {
-            for (var i = 0; i < 5; i++)
-                g.DrawLine(wire, side - S(70) + i * S(16), cap, side - S(150) + i * S(16), cap + S(70));
-            g.DrawLine(wire, S(16), S(340), side - S(16), S(340));
-        }
+
+        // Triangle pair in the side panel's top-right corner; "//" right of the tabs.
+        var ornament = LauncherTheme.Mix(t.Dim, t.Back, 0.4f);
+        Gate.TrianglePair(g, new PointF(side - S(36), cap + S(10)), S(12), LauncherTheme.Mix(t.Dim, t.Panel, 0.4f));
+        var tabsRight = _tabs[^1].Right;
+        if (w - S(48) > tabsRight + S(8))
+            Gate.DoubleSlash(g, new RectangleF(w - S(48), cap + S(20), S(22), S(18)), ornament);
 
         var title = "ChaosGate";
-        var ts = g.MeasureString(title, Fonts.Display);
+        var ts = g.MeasureString(title, Gate.Header);
         using (var fore = new SolidBrush(t.Fore))
-            g.DrawString(title, Fonts.Display, fore, (side - ts.Width) / 2f, S(268));
-        var caption = "RE-FRAGMENTED // PLUGIN GATE";
-        var cs = LauncherTheme.MeasureSpaced(g, caption, Fonts.Mono, 2f);
-        LauncherTheme.TextSpaced(g, caption, Fonts.Mono, t.Dim, (side - cs.Width) / 2f, S(310), 2f);
+            g.DrawString(title, Gate.Header, fore, (side - ts.Width) / 2f, S(TitleY));
 
         using (var border = new Pen(t.Border))
         {
             g.DrawLine(border, 0, cap, w, cap);
             g.DrawLine(border, side, cap, side, h - foot);
             g.DrawLine(border, 0, h - foot, w, h - foot);
-            g.DrawRectangle(border, 0, 0, w - 1, h - 1);
+            // Crisp diagonals so the outline follows the window region's pixel steps.
+            var mode = g.SmoothingMode;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+            g.DrawPolygon(border, Gate.Chamfer(new Rectangle(0, 0, w - 1, h - 1), cut, true, true));
+            g.SmoothingMode = mode;
         }
-        using (var accent = new SolidBrush(t.Accent))
-            g.FillRectangle(accent, side + 1, cap + 1, S(3), S(46));
 
         using (var footBack = new SolidBrush(LauncherTheme.Mix(t.Panel, t.Back, 0.5f)))
-            g.FillRectangle(footBack, 1, h - foot + 1, w - 2, foot - 2);
+            g.FillPolygon(footBack, Gate.Chamfer(new Rectangle(1, h - foot + 1, w - 3, foot - 3), cut - 1, false, true));
         if (_progress >= 0)
         {
             using var bar = new SolidBrush(t.Accent);
@@ -467,7 +528,9 @@ public sealed class MainForm : Form
         var version = "v" + LauncherUpdate.Version;
         var vs = TextRenderer.MeasureText(version, Fonts.Mono);
         TextRenderer.DrawText(g, version, Fonts.Mono, new Point(w - vs.Width - S(12), h - foot + (foot - vs.Height) / 2), t.Dim);
-        TextRenderer.DrawText(g, "> " + _status, Fonts.Mono, new Rectangle(S(12), h - foot, w - vs.Width - S(36), foot), _busy ? t.Accent2 : t.Fore,
+        var statusRight = _cancelButton.Visible ? _cancelButton.Left - S(12) : w - vs.Width - S(24);
+        TextRenderer.DrawText(g, "> " + _status, Fonts.Mono, new Rectangle(S(12), h - foot, statusRight - S(12), foot),
+            _busy ? t.Accent2 : LauncherTheme.Mix(t.Fore, t.Dim, 0.6f),
             TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
 
@@ -492,15 +555,18 @@ public sealed class MainForm : Form
         await RefreshAsync();
     }
 
-    private async Task DetectAsync(bool quiet = false)
+    // True when an install was found and has been read.
+    private async Task<bool> DetectAsync(bool quiet = false)
     {
         if (_busy)
-            return;
+            return false;
         SetBusy(true, "Looking for Re-Fragmented...");
         var found = await Task.Run(InstallLocator.Detect);
-        SetBusy(false, found == null ? (quiet ? "" : "Not found in the usual places. Use Browse to pick the folder.") : "Found " + found);
-        if (found != null)
-            await UseInstallAsync(found);
+        SetBusy(false, found == null ? (quiet ? "" : "Not found. Use Browse.") : "Found " + found);
+        if (found == null)
+            return false;
+        await UseInstallAsync(found);
+        return true;
     }
 
     // No animation while unfocused or in game.
@@ -511,7 +577,7 @@ public sealed class MainForm : Form
     {
         using var dlg = new FolderBrowserDialog
         {
-            Description = "Pick the Re-Fragmented folder (the one with Re-Fragment Launcher.exe)",
+            Description = "Re-Fragmented folder (with Re-Fragment Launcher.exe)",
             UseDescriptionForTitle = true,
             SelectedPath = _install.Root,
         };
@@ -520,7 +586,7 @@ public sealed class MainForm : Form
         var root = InstallLocator.Normalize(dlg.SelectedPath);
         if (root == null)
         {
-            MessageBox.Show(this, "That folder doesn't hold Re-Fragment Launcher.exe and a Data folder. Pick the folder Re-Fragmented is installed in.",
+            MessageBox.Show(this, "That folder has no Re-Fragment Launcher.exe and Data folder.",
                 "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -532,21 +598,30 @@ public sealed class MainForm : Form
         if (_busy)
             return;
         SetBusy(true, "Checking the install...");
-        var install = _install;
-        await Task.Run(install.Refresh);
+        var install = await ReloadInstallAsync();
         SetBusy(false, install.Problem ?? "Ready.");
         UpdateAll();
+    }
+
+    // Reads the install on a worker into a new instance; it replaces _install unless another folder was chosen meanwhile.
+    private async Task<GameInstall> ReloadInstallAsync()
+    {
+        var root = _install.Root;
+        var fresh = await Task.Run(() => GameInstall.Load(root));
+        if (_install.Root == fresh.Root)
+            _install = fresh;
+        return fresh;
     }
 
     private async Task PlayAsync()
     {
         if (!BridgeClient.Available)
         {
-            Launch(direct: false);
+            await LaunchAsync(direct: false);
             return;
         }
         if (await UpdateAsync())
-            Launch(direct: true);
+            await LaunchAsync(direct: true);
     }
 
     // Returns true when the game is current and ready to start.
@@ -556,16 +631,18 @@ public sealed class MainForm : Form
             return false;
         SetBusy(true, "Checking for a launcher update...");
         SetProgress(0);
+        var cancel = BeginCancellable();
         try
         {
             var root = _install.Root;
-            var patcher = await BridgeClient.RunAsync("check-patcher", root);
+            var patcher = await BridgeClient.RunAsync("check-patcher", root, cancel: cancel);
             if (patcher.Status == BridgeStatus.PatcherUpdate)
             {
-                SetBusy(false, "The official launcher has an update of its own.");
-                if (MessageBox.Show(this, "The official launcher has downloaded an update of its own and needs to install it.\n\nOpen the official launcher now? It updates itself, then you can close it and use ChaosGate again.",
+                EndCancellable();
+                SetBusy(false, "The official launcher needs an update.");
+                if (MessageBox.Show(this, "The official launcher needs to update itself.\n\nOpen it now? Close it when it is done, then press Play again.",
                         "ChaosGate", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-                    Launch(direct: false);
+                    await LaunchAsync(direct: false);
                 return false;
             }
             if (!CheckBridge(patcher, "Could not check for a launcher update"))
@@ -576,21 +653,31 @@ public sealed class MainForm : Form
                 SetProgress(p.Percent);
                 SetStatus(p.Label);
             });
+            // The official updater writes game files; stopping it midway is not safe.
+            EndCancellable();
             SetStatus("Checking for updates...");
             var update = await BridgeClient.RunAsync("update", root, progress);
             if (!CheckBridge(update, "Update failed"))
                 return false;
 
-            await Task.Run(_install.Refresh);
+            var install = await ReloadInstallAsync();
             UpdateAll();
-            var version = update.Values.TryGetValue("version", out var v) ? v : _install.ClientVersion;
-            if (!_install.CanLaunchDirect)
+            var version = update.Values.TryGetValue("version", out var v) ? v : install.ClientVersion;
+            if (!install.CanLaunchDirect)
             {
-                SetBusy(false, _install.Problem ?? "The update finished, but the install is not in the expected state. Use the official launcher.");
+                SetBusy(false, install.Problem ?? "Update finished, but the install is not as expected. Use the official launcher.");
                 return false;
             }
-            SetBusy(false, $"Up to date ({version}).");
+            SetBusy(false, string.IsNullOrEmpty(version) ? "Up to date." : $"Up to date ({version}).");
             return true;
+        }
+        catch (OperationCanceledException)
+        {
+            EndCancellable();
+            await ReloadInstallAsync();
+            UpdateAll();
+            SetBusy(false, "Update cancelled.");
+            return false;
         }
         catch (Exception ex)
         {
@@ -600,6 +687,7 @@ public sealed class MainForm : Form
         }
         finally
         {
+            EndCancellable();
             if (!IsDisposed)
             {
                 SetProgress(-1);
@@ -635,9 +723,9 @@ public sealed class MainForm : Form
             if (!CheckBridge(r, "Could not open the settings"))
                 return;
             var saved = r.Values.TryGetValue("saved", out var s) && s == "1";
-            await Task.Run(_install.Refresh);
+            await ReloadInstallAsync();
             UpdateAll();
-            SetBusy(false, saved ? "Game settings saved." : "Game settings closed without changes.");
+            SetBusy(false, saved ? "Game settings saved." : "Game settings unchanged.");
         }
         catch (Exception ex)
         {
@@ -683,7 +771,7 @@ public sealed class MainForm : Form
         try
         {
             LoginStore.Save(dlg.Username, dlg.Password);
-            SetStatus(_autoLoginCheck.Checked ? "Login saved. The overlay fills in the login box when the game opens." : "Login saved. Turn on automatic login to use it.");
+            SetStatus(_autoLoginCheck.Checked ? "Login saved." : "Login saved. Automatic login is off.");
         }
         catch (Exception ex)
         {
@@ -725,13 +813,13 @@ public sealed class MainForm : Form
         switch (i.State)
         {
             case ClientState.Current:
-                _clientRow.Set($"{i.ClientVersion}, matches the official record", Level.Good);
+                _clientRow.Set($"{i.ClientVersion}, current", Level.Good);
                 break;
             case ClientState.Changed:
-                _clientRow.Set($"{i.ClientVersion}, an update is waiting. Press Play.", Level.Warn);
+                _clientRow.Set($"{i.ClientVersion}, update waiting", Level.Warn);
                 break;
             case ClientState.UpdatePending:
-                _clientRow.Set("An update was interrupted. Press Play to finish it.", Level.Warn);
+                _clientRow.Set("Update interrupted. Play finishes it.", Level.Warn);
                 break;
             default:
                 _clientRow.Set(i.Problem ?? "Not found", Level.Bad);
@@ -742,17 +830,17 @@ public sealed class MainForm : Form
         if (i.Endpoint.Length == 0)
             _serverRow.Set("Unknown", Level.Off);
         else if (i.Endpoint.Equals(i.ConnectionEndpoint, StringComparison.OrdinalIgnoreCase))
-            _serverRow.Set("Public server, connection ready", Level.Good);
+            _serverRow.Set("Public, ready", Level.Good);
         else
-            _serverRow.Set("Public server, set up on the next Play", Level.Warn);
+            _serverRow.Set("Public, set up on next Play", Level.Warn);
 
         var backend = i.Backend.Length == 0 ? "auto" : i.Backend;
         if (i.State == ClientState.Missing)
             _rendererRow.Set("-", Level.Off);
         else if (i.BackendSupportsOverlay)
-            _rendererRow.Set($"{backend}, works with the overlay", Level.Good);
+            _rendererRow.Set(backend, Level.Good);
         else
-            _rendererRow.Set($"{backend}. Set the renderer to Auto or Vulkan for the overlay.", Level.Warn);
+            _rendererRow.Set($"{backend}. The overlay needs Auto or Vulkan.", Level.Warn);
 
         _rootBox.Text = i.Root;
         UpdateOverlayLine();
@@ -764,15 +852,15 @@ public sealed class MainForm : Form
     private void UpdateOverlayLine()
     {
         if (!_overlayCheck.Checked)
-            _overlayRow.Set("Off, the game starts unmodified", Level.Off);
+            _overlayRow.Set("Off", Level.Off);
         else if (!GameLauncher.OverlayFilesPresent)
-            _overlayRow.Set("Overlay files are missing next to ChaosGate.exe", Level.Bad);
+            _overlayRow.Set("Files missing next to ChaosGate.exe", Level.Bad);
         else if (!_install.BackendSupportsOverlay)
             _overlayRow.Set("Won't load with this renderer", Level.Warn);
         else if (OverlayBlock() is { } block)
             _overlayRow.Set(OverlayOffText(block), Level.Warn);
         else
-            _overlayRow.Set($"Ready. {ToggleKeyName()} opens ChaosGate in game.", Level.Good);
+            _overlayRow.Set($"Ready. {ToggleKeyName()} opens it in game.", Level.Good);
     }
 
     // The signed kill list names game versions the overlay must not load on.
@@ -799,14 +887,14 @@ public sealed class MainForm : Form
         }
         if (enabled.Count == 0)
         {
-            _pluginsRow.Set($"None enabled. Press {ToggleKeyName()} in game to add some.", Level.Info);
+            _pluginsRow.Set($"None. Add some in game with {ToggleKeyName()}.", Level.Info);
             return;
         }
         // Errors are the ones the framework recorded in the last game session.
         var failed = enabled.Where(p => p.Error != null).ToList();
         var text = string.Join(", ", enabled.Select(p => p.Error == null ? p.Name : p.Name + " (error)"));
         var level = failed.Count == 0 ? Level.Good : failed.Count == enabled.Count ? Level.Bad : Level.Warn;
-        var detail = failed.Count == 0 ? text : string.Join("\n", failed.Select(p => $"{p.Name}: {p.Error}"));
+        var detail = failed.Count == 0 ? null : string.Join("\n", failed.Select(p => $"{p.Name}: {p.Error}"));
         _pluginsRow.Set(text, level, detail);
     }
 
@@ -815,14 +903,14 @@ public sealed class MainForm : Form
         var user = LoginStore.LoadUsername();
         if (user != null)
         {
-            _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, filled in automatically" : $"{user}, automatic login is off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
-            _loginValue.Text = "Saved for " + user;
+            _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, automatic" : $"{user}, automatic login off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
+            _loginValue.Text = "Login saved for " + user;
             _loginValue.ForeColor = Fore;
         }
         else if (LoginStore.Exists)
         {
-            _loginRow.Set("Saved, but this Windows user can't read it", Level.Warn);
-            _loginValue.Text = "Saved by another Windows user. Set it again.";
+            _loginRow.Set("Saved by another Windows user", Level.Warn);
+            _loginValue.Text = "Login saved by another Windows user. Set it again.";
             _loginValue.ForeColor = T.Warn;
         }
         else
@@ -837,24 +925,25 @@ public sealed class MainForm : Form
     private void UpdateGameLine()
     {
         var running = GameLauncher.FindRunningClients(_install);
-        _gameRow.Set(running.Length > 0 ? "Running" : "Not running", running.Length > 0 ? Level.Good : Level.Off);
         foreach (var p in running)
             p.Dispose();
         _running = running.Length > 0;
+        if (_starting && (_running || DateTime.UtcNow >= _startingUntil || StartingLauncherExited()))
+            EndStarting();
         UpdateAnimation();
-        _emblem.Mode = _busy ? GateMode.Busy : _running ? GateMode.Running : _install.HasOfficialLauncher ? GateMode.Idle : GateMode.Offline;
+        _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : _install.HasOfficialLauncher ? GateMode.Idle : GateMode.Offline;
         SetButtons();
     }
 
     private void SetButtons()
     {
-        var idle = !_busy && !_running;
+        var idle = !_busy && !_running && !_starting;
         var ready = _install.HasOfficialLauncher;
         _browseButton.Enabled = _detectButton.Enabled = !_busy;
         // An unconfirmed or half-restored update may still move files: no game starts until it is settled.
         var settled = !_confirmFailed && LauncherUpdate.RecoveryError == null && !_needsRepair;
         _playButton.Enabled = idle && ready && settled;
-        _playButton.Text = _running ? "IN GAME" : "PLAY";
+        _playButton.Text = _running ? "IN GAME" : _starting ? "STARTING" : "PLAY";
         _officialButton.Enabled = idle && ready && settled;
         _updateButton.Enabled = idle && ready && BridgeClient.Available;
         _settingsButton.Enabled = idle && ready && BridgeClient.Available;
@@ -863,24 +952,48 @@ public sealed class MainForm : Form
         _checkUpdateButton.Enabled = _updater.Enabled && !_busy && !_running && !_checking;
         _applyUpdateButton.Enabled = _goBackButton.Enabled = idle && !_checking && !_confirmFailed;
         _repairButton.Enabled = idle;
-        _emblem.Mode = _busy ? GateMode.Busy : _running ? GateMode.Running : ready ? GateMode.Idle : GateMode.Offline;
+        _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : ready ? GateMode.Idle : GateMode.Offline;
     }
 
-    private void Launch(bool direct)
+    private async Task LaunchAsync(bool direct)
     {
-        var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && _install.BackendSupportsOverlay;
+        if (_busy || _starting)
+            return;
+        var install = _install;
+        if (direct)
+        {
+            SetBusy(true, "Starting the game...");
+            try
+            {
+                install = await ReloadInstallAsync();
+            }
+            catch (Exception ex)
+            {
+                Program.Log("launch: " + ex.Message);
+                SetBusy(false, ex.Message);
+                return;
+            }
+            SetBusy(false, _status);
+        }
+        var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && install.BackendSupportsOverlay;
         var block = wanted ? OverlayBlock() : null;
         var overlay = wanted && block == null;
         var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists;
         try
         {
-            using var p = direct
-                ? GameLauncher.StartDirect(_install, overlay, autoLogin)
-                : GameLauncher.StartThroughOfficialLauncher(_install, overlay, autoLogin);
+            if (direct)
+                GameLauncher.StartDirect(install, overlay, autoLogin).Dispose();
+            else
+            {
+                // The client starts later from the official launcher, so PLAY waits for it.
+                _startingVia = GameLauncher.StartThroughOfficialLauncher(install, overlay, autoLogin);
+                _startingUntil = DateTime.UtcNow + TimeSpan.FromSeconds(45);
+                _starting = true;
+            }
             SetStatus((direct ? "Game started" : "Official launcher started") + (overlay ? " with the overlay." : " without the overlay.")
                       + (block != null ? " " + OverlayOffText(block) : ""));
             if (block != null)
-                Program.Log($"overlay off for client {_install.ClientVersion}: {block.Reason}");
+                Program.Log($"overlay off for client {install.ClientVersion}: {block.Reason}");
             if (_closeCheck.Checked)
             {
                 Close();
@@ -896,6 +1009,46 @@ public sealed class MainForm : Form
         UpdateGameLine();
     }
 
+    private bool StartingLauncherExited()
+    {
+        try
+        {
+            return _startingVia == null || _startingVia.HasExited;
+        }
+        catch (InvalidOperationException)
+        {
+            return true;
+        }
+    }
+
+    private void EndStarting()
+    {
+        _starting = false;
+        _startingVia?.Dispose();
+        _startingVia = null;
+    }
+
+    private CancellationToken BeginCancellable()
+    {
+        _cancel?.Dispose();
+        _cancel = new CancellationTokenSource();
+        _cancelButton.Visible = true;
+        Invalidate(new Rectangle(0, ClientSize.Height - S(FooterH), ClientSize.Width, S(FooterH)));
+        return _cancel.Token;
+    }
+
+    private void EndCancellable()
+    {
+        if (_cancel == null)
+            return;
+        _cancel.Dispose();
+        _cancel = null;
+        if (IsDisposed)
+            return;
+        _cancelButton.Visible = false;
+        Invalidate(new Rectangle(0, ClientSize.Height - S(FooterH), ClientSize.Width, S(FooterH)));
+    }
+
     private void UpdateUpdateRow(string? text = null)
     {
         _needsRepair = _updater.NeedsRepair;
@@ -904,6 +1057,7 @@ public sealed class MainForm : Form
         if (repair)
         {
             _applyUpdateButton.Visible = _updateNotesButton.Visible = _goBackButton.Visible = false;
+            PlaceUpdateToggles(true);
             _updateLabel.Text = "An update was not finished" + (LauncherUpdate.RecoveryError is { } why ? ": " + why : ".");
             _updateLabel.ForeColor = T.Warn;
             SetButtons();
@@ -913,6 +1067,7 @@ public sealed class MainForm : Form
         var back = _offer == null && _updater.Enabled && _updater.HasPrevious ? _updater.LoadState().Previous : "";
         _goBackButton.Visible = back.Length > 0;
         _goBackButton.Text = "Go back to " + back;
+        PlaceUpdateToggles(_offer != null || back.Length > 0);
         if (text != null)
             _updateLabel.Text = text;
         else if (_offer != null)
@@ -959,12 +1114,6 @@ public sealed class MainForm : Form
                 break;
             case CheckKind.Available:
                 UpdateUpdateRow();
-                var auto = startup && _settings.UpdateAuto && r.Release!.Version != _updater.LoadState().SkipAuto;
-                if (auto && !_busy && !_running)
-                {
-                    await ApplyUpdateAsync();
-                    return;
-                }
                 if (startup && !_busy)
                     SetStatus($"ChaosGate {r.Release!.Version} is available. Open About to update.");
                 break;
@@ -1011,12 +1160,30 @@ public sealed class MainForm : Form
             return;
         }
         SetBusy(true, $"Downloading ChaosGate {offer.Version}...");
+        SetProgress(0);
+        var cancel = BeginCancellable();
         try
         {
-            var staging = await _updater.DownloadAsync(offer);
+            var progress = new Progress<(long Done, long Total)>(d =>
+            {
+                if (_cancel == null || IsDisposed)
+                    return;
+                SetProgress((int)(d.Done * 100 / d.Total));
+                SetStatus($"Downloading ChaosGate {offer.Version}... {d.Done / 1048576.0:0.0} of {d.Total / 1048576.0:0.0} MB");
+            });
+            var staging = await _updater.DownloadAsync(offer, progress, cancel);
+            cancel.ThrowIfCancellationRequested();
+            EndCancellable();
+            SetProgress(-1);
             SetStatus($"Installing ChaosGate {offer.Version}...");
             _moving = true;
             await Task.Run(() => _updater.Apply(offer, staging, GameRunning));
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            SetBusy(false, "Update cancelled.");
+            UpdateUpdateRow();
+            return;
         }
         catch (Exception ex)
         {
@@ -1028,6 +1195,9 @@ public sealed class MainForm : Form
         finally
         {
             _moving = false;
+            EndCancellable();
+            if (!IsDisposed)
+                SetProgress(-1);
         }
         await RestartIntoNewVersionAsync(offer.Version);
     }
@@ -1037,6 +1207,7 @@ public sealed class MainForm : Form
     {
         SetStatus($"Starting ChaosGate {version}...");
         _watch.Stop();
+        SaveWindowPosition();
         Hide();
         Program.ReleaseInstance();
         var ok = false;
@@ -1103,6 +1274,7 @@ public sealed class MainForm : Form
     private void RestartRestored()
     {
         _watch.Stop();
+        SaveWindowPosition();
         Hide();
         Program.ReleaseInstance();
         try
@@ -1151,7 +1323,14 @@ public sealed class MainForm : Form
             RestartRestored();
             return;
         }
-        SetBusy(false, _updater.ConfirmStarted() ?? "Repaired.");
+        string? confirm;
+        try { confirm = _updater.ConfirmStarted(); }
+        catch (Exception ex)
+        {
+            Program.Log("repair confirm: " + ex);
+            confirm = "Repaired, but the update state was not saved: " + ex.Message;
+        }
+        SetBusy(false, confirm ?? "Repaired.");
         UpdateUpdateRow($"Version {LauncherUpdate.Version}.");
     }
 
@@ -1159,6 +1338,55 @@ public sealed class MainForm : Form
     {
         try { _settings.Save(); }
         catch (Exception ex) { SetStatus("Could not save settings: " + ex.Message); }
+    }
+
+    private void RestoreWindowPosition()
+    {
+        if (_settings.WindowX is not { } x || _settings.WindowY is not { } y)
+            return;
+        // At least part of the caption must be on a screen, so the window can still be dragged.
+        var caption = new Rectangle(x, y, Width, S(CaptionH));
+        var visible = Screen.AllScreens.Any(sc =>
+        {
+            var part = Rectangle.Intersect(sc.WorkingArea, caption);
+            return part.Width >= S(120) && part.Height >= S(CaptionH) / 2;
+        });
+        if (!visible)
+            return;
+        StartPosition = FormStartPosition.Manual;
+        Location = new Point(x, y);
+    }
+
+    private void SaveWindowPosition()
+    {
+        var at = WindowState == FormWindowState.Normal ? Location : RestoreBounds.Location;
+        if (_settings.WindowX == at.X && _settings.WindowY == at.Y)
+            return;
+        _settings.WindowX = at.X;
+        _settings.WindowY = at.Y;
+        try { _settings.Save(); }
+        catch (Exception ex) { Program.Log("save window position: " + ex.Message); }
+    }
+
+    private void OpenLatestLog()
+    {
+        var latest = Directory.Exists(LauncherSettings.LogDir)
+            ? new DirectoryInfo(LauncherSettings.LogDir).GetFiles("*.log").OrderByDescending(f => f.LastWriteTimeUtc).FirstOrDefault()
+            : null;
+        if (latest == null)
+        {
+            OpenFolder(LauncherSettings.LogDir, create: true);
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo(latest.FullName) { UseShellExecute = true })?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Program.Log("open log: " + ex.Message);
+            OpenFolder(LauncherSettings.LogDir, create: true);
+        }
     }
 
     private void OpenFolder(string path, bool create)
@@ -1169,7 +1397,14 @@ public sealed class MainForm : Form
             return;
         }
         if (create)
-            Directory.CreateDirectory(path);
+        {
+            try { Directory.CreateDirectory(path); }
+            catch (Exception ex)
+            {
+                SetStatus("Could not create the folder: " + ex.Message);
+                return;
+            }
+        }
         else if (!Path.IsPathFullyQualified(path) || !Directory.Exists(path))
         {
             SetStatus("Folder not found: " + path);

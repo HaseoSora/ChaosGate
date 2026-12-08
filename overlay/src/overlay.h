@@ -48,5 +48,7 @@ int TextInput();
 // Implemented by the layer.
 PFN_vkVoidFunction BackendLoader(const char* name, void* user);
 void WaitDeviceIdle(void* deviceKey);
+// Surface for an overlay-owned window, created below this layer so the layer's own hooks never see it.
+VkResult CreateSurface(void* deviceKey, HWND hwnd, VkSurfaceKHR* out);
 
 } // namespace cg::overlay

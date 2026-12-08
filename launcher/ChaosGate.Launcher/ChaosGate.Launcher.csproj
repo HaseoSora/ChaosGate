@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ChaosGate</AssemblyName>
     <RootNamespace>ChaosGate.Launcher</RootNamespace>
-    <Version>0.8.7</Version>
+    <Version>0.8.8</Version>
     <Product>ChaosGate</Product>
     <Description>Plugin launcher for the Re-Fragmented client</Description>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
@@ -47,5 +47,10 @@
     <Copy SourceFiles="@(BridgeFiles)" DestinationFolder="$(OutDir)bridge" SkipUnchangedFiles="true" />
     <Copy Condition="'$(PublishDir)' != ''" SourceFiles="@(BridgeFiles)" DestinationFolder="$(PublishDir)bridge" SkipUnchangedFiles="true" />
   </Target>
+
+  <ItemGroup>
+    <EmbeddedResource Include="assets\mark.png" LogicalName="mark.png" />
+    <EmbeddedResource Include="assets\mark-small.png" LogicalName="mark-small.png" />
+  </ItemGroup>
 
 </Project>

@@ -18,32 +18,31 @@ public sealed class LoginForm : Form
         ShowInTaskbar = false;
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(400, 210);
+        ClientSize = new Size(400, 172);
         BackColor = MainForm.Back;
         ForeColor = MainForm.Fore;
         Font = new Font("Segoe UI", 9.5f);
 
         var info = new Label
         {
-            Text = "Your Re-Fragmented game login. It is stored on this PC only, encrypted for your Windows account. "
-                 + "With \"Log in automatically\" on, the overlay fills in the login box for you, once per session.",
+            Text = "Stored on this PC, encrypted for your Windows account.",
             ForeColor = MainForm.Dim,
-            Bounds = new Rectangle(16, 12, 368, 58),
+            Bounds = new Rectangle(16, 12, 368, 20),
         };
-        var userLabel = new Label { Text = "Username", ForeColor = MainForm.Dim, AutoSize = true, Location = new Point(16, 82) };
-        var passLabel = new Label { Text = "Password", ForeColor = MainForm.Dim, AutoSize = true, Location = new Point(16, 116) };
+        var userLabel = new Label { Text = "Username", ForeColor = MainForm.Dim, AutoSize = true, Location = new Point(16, 49) };
+        var passLabel = new Label { Text = "Password", ForeColor = MainForm.Dim, AutoSize = true, Location = new Point(16, 83) };
         foreach (var box in new[] { _user, _pass })
         {
             box.BackColor = MainForm.Panel;
             box.ForeColor = MainForm.Fore;
             box.BorderStyle = BorderStyle.FixedSingle;
         }
-        _user.SetBounds(100, 79, 284, 24);
+        _user.SetBounds(100, 46, 284, 24);
         _user.Text = username;
-        _pass.SetBounds(100, 113, 284, 24);
+        _pass.SetBounds(100, 80, 284, 24);
         _pass.UseSystemPasswordChar = true;
 
-        var save = new GateButton { Text = "Save", Bounds = new Rectangle(208, 160, 84, 30) };
+        var save = new GateButton { Look = GateButtonStyle.Primary, Text = "Save", Bounds = new Rectangle(208, 124, 84, 30) };
         save.Click += (_, _) =>
         {
             if (Username.Length == 0 || Password.Length == 0)
@@ -59,7 +58,7 @@ public sealed class LoginForm : Form
             }
             DialogResult = DialogResult.OK;
         };
-        var cancel = new GateButton { Text = "Cancel", Bounds = new Rectangle(300, 160, 84, 30) };
+        var cancel = new GateButton { Text = "Cancel", Bounds = new Rectangle(300, 124, 84, 30) };
         cancel.DialogResult = DialogResult.Cancel;
         AcceptButton = save;
         CancelButton = cancel;

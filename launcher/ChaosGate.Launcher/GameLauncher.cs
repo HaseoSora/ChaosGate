@@ -28,9 +28,9 @@ public static class GameLauncher
     }
 
     // Same command line, working directory and update lock as the official launcher's public launch.
+    // install must come from GameInstall.Load just before this call.
     public static Process StartDirect(GameInstall install, bool overlay, bool autoLogin)
     {
-        install.Refresh();
         if (!install.CanLaunchDirect)
             throw new IOException("The client is not in the state the official launcher left it. Use Play instead.");
 

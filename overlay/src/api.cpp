@@ -52,6 +52,14 @@ uint8_t UiRecover()
 
 ImVec2 V(Vec2 v) { return ImVec2(v.x, v.y); }
 
+// Plugins work in game-window coordinates; with multi-viewport ImGui uses desktop coordinates, offset by the main viewport.
+ImVec2 Origin() { return ImGui::GetMainViewport()->Pos; }
+ImVec2 P(Vec2 v)
+{
+    const ImVec2 o = Origin();
+    return ImVec2(v.x + o.x, v.y + o.y);
+}
+
 // Style colours are linearised on sRGB swapchains (overlay.cpp); plugin colours get the same treatment.
 ImVec4 C(Vec4 c)
 {
@@ -107,12 +115,16 @@ double Time() { return ImGui::GetTime(); }
 uint8_t Begin(const char* n, uint8_t* open, int32_t f)
 {
     BoolRef o(open);
+    // HUD windows stay in the game: an OS window outside it cannot be transparent. Panels with a title or resize border may leave.
+    const bool hud = (f & (ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMouseInputs)) || (f & ImGuiWindowFlags_NoDecoration) == ImGuiWindowFlags_NoDecoration;
+    if (hud && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
+        ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
     return ImGui::Begin(n, o.get(), f);
 }
 void End() { ImGui::End(); }
 uint8_t BeginChild(const char* id, Vec2 s, int32_t cf, int32_t wf) { return ImGui::BeginChild(id, V(s), cf, wf); }
 void EndChild() { ImGui::EndChild(); }
-void SetNextWindowPos(Vec2 p, int32_t c) { ImGui::SetNextWindowPos(V(p), c); }
+void SetNextWindowPos(Vec2 p, int32_t c) { ImGui::SetNextWindowPos(P(p), c); }
 void SetNextWindowSize(Vec2 s, int32_t c) { ImGui::SetNextWindowSize(V(s), c); }
 void SetNextWindowSizeConstraints(Vec2 a, Vec2 b) { ImGui::SetNextWindowSizeConstraints(V(a), V(b)); }
 void SetNextWindowBgAlpha(float a) { ImGui::SetNextWindowBgAlpha(a); }
@@ -182,7 +194,8 @@ uint8_t BeginTabItem(const char* l, uint8_t* open, int32_t f)
     return ImGui::BeginTabItem(l, o.get(), f);
 }
 void EndTabItem() { ImGui::EndTabItem(); }
-uint8_t BeginTable(const char* id, int32_t c, int32_t f, Vec2 s) { return ImGui::BeginTable(id, c, f, V(s)); }
+// IM_ASSERT only logs here, so plugin indices and counts are checked before ImGui uses them.
+uint8_t BeginTable(const char* id, int32_t c, int32_t f, Vec2 s) { return c >= 1 && c < 512 ? ImGui::BeginTable(id, c, f, V(s)) : 0; }
 void EndTable() { ImGui::EndTable(); }
 void TableSetupColumn(const char* l, int32_t f, float w) { ImGui::TableSetupColumn(l, f, w); }
 void TableHeadersRow() { ImGui::TableHeadersRow(); }
@@ -193,10 +206,36 @@ void PushId(const char* id) { ImGui::PushID(id); }
 void PopId() { ImGui::PopID(); }
 uint8_t IsItemHovered() { return ImGui::IsItemHovered(); }
 uint8_t IsWindowHovered() { return ImGui::IsWindowHovered(); }
-void PushStyleColor(int32_t i, Vec4 c) { ImGui::PushStyleColor(i, C(c)); }
+// A bad index pushes a harmless entry so the plugin's matching pop stays balanced.
+void PushStyleColor(int32_t i, Vec4 c)
+{
+    if (i >= 0 && i < ImGuiCol_COUNT)
+        ImGui::PushStyleColor(i, C(c));
+    else
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyle().Colors[ImGuiCol_Text]);
+}
 void PopStyleColor(int32_t n) { ImGui::PopStyleColor(n); }
-void PushStyleVar(int32_t i, float v) { ImGui::PushStyleVar(i, v); }
-void PushStyleVar2(int32_t i, Vec2 v) { ImGui::PushStyleVar(i, V(v)); }
+static bool StyleVarIs(int32_t i, uint32_t count)
+{
+    if (i < 0 || i >= ImGuiStyleVar_COUNT)
+        return false;
+    const ImGuiStyleVarInfo* info = ImGui::GetStyleVarInfo(i);
+    return info->DataType == ImGuiDataType_Float && info->Count == count;
+}
+void PushStyleVar(int32_t i, float v)
+{
+    if (StyleVarIs(i, 1))
+        ImGui::PushStyleVar(i, v);
+    else
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha);
+}
+void PushStyleVar2(int32_t i, Vec2 v)
+{
+    if (StyleVarIs(i, 2))
+        ImGui::PushStyleVar(i, V(v));
+    else
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImGui::GetStyle().WindowPadding);
+}
 void PopStyleVar(int32_t n) { ImGui::PopStyleVar(n); }
 void BeginDisabled(uint8_t d) { ImGui::BeginDisabled(B(d)); }
 void EndDisabled() { ImGui::EndDisabled(); }
@@ -240,28 +279,34 @@ void StyleSetParams(const StyleParams* p)
     s.WindowTitleAlign = V(p->windowTitleAlign);
     s.FontScaleMain = p->fontScale < 0.6f ? 0.6f : p->fontScale > 2.5f ? 2.5f : p->fontScale;
 }
-ImDrawList* L(int32_t layer) { return layer == 1 ? ImGui::GetForegroundDrawList() : ImGui::GetWindowDrawList(); }
+// The foreground layer is the game window's, wherever the calling window sits.
+ImDrawList* L(int32_t layer) { return layer == 1 ? ImGui::GetForegroundDrawList(ImGui::GetMainViewport()) : ImGui::GetWindowDrawList(); }
 ImU32 U(Vec4 c) { return ImGui::ColorConvertFloat4ToU32(C(c)); }
-void DrawLine(int32_t l, Vec2 a, Vec2 b, Vec4 c, float t) { L(l)->AddLine(V(a), V(b), U(c), t); }
-void DrawRect(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r, float t) { L(l)->AddRect(V(a), V(b), U(c), r, t); }
-void DrawRectFilled(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r) { L(l)->AddRectFilled(V(a), V(b), U(c), r); }
+void DrawLine(int32_t l, Vec2 a, Vec2 b, Vec4 c, float t) { L(l)->AddLine(P(a), P(b), U(c), t); }
+void DrawRect(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r, float t) { L(l)->AddRect(P(a), P(b), U(c), r, t); }
+void DrawRectFilled(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r) { L(l)->AddRectFilled(P(a), P(b), U(c), r); }
 void DrawRectGradient(int32_t l, Vec2 a, Vec2 b, Vec4 tl, Vec4 tr, Vec4 br, Vec4 bl)
 {
-    L(l)->AddRectFilledMultiColor(V(a), V(b), U(tl), U(tr), U(br), U(bl));
+    L(l)->AddRectFilledMultiColor(P(a), P(b), U(tl), U(tr), U(br), U(bl));
 }
-void DrawTriangleFilled(int32_t l, Vec2 a, Vec2 b, Vec2 c, Vec4 col) { L(l)->AddTriangleFilled(V(a), V(b), V(c), U(col)); }
+void DrawTriangleFilled(int32_t l, Vec2 a, Vec2 b, Vec2 c, Vec4 col) { L(l)->AddTriangleFilled(P(a), P(b), P(c), U(col)); }
 void DrawText(int32_t l, Vec2 p, Vec4 c, const char* t, int32_t font, float size)
 {
     ImFont* f = overlay::Font(font);
-    L(l)->AddText(f, size > 0 ? size : ImGui::GetFontSize(), V(p), U(c), t ? t : "");
+    L(l)->AddText(f, size > 0 ? size : ImGui::GetFontSize(), P(p), U(c), t ? t : "");
 }
 Vec2 R(ImVec2 v) { return {v.x, v.y}; }
-Vec2 WindowPos() { return R(ImGui::GetWindowPos()); }
+Vec2 Q(ImVec2 v)
+{
+    const ImVec2 o = Origin();
+    return {v.x - o.x, v.y - o.y};
+}
+Vec2 WindowPos() { return Q(ImGui::GetWindowPos()); }
 Vec2 WindowSize() { return R(ImGui::GetWindowSize()); }
-Vec2 CursorScreenPos() { return R(ImGui::GetCursorScreenPos()); }
-void SetCursorScreenPos(Vec2 p) { ImGui::SetCursorScreenPos(V(p)); }
-Vec2 ItemRectMin() { return R(ImGui::GetItemRectMin()); }
-Vec2 ItemRectMax() { return R(ImGui::GetItemRectMax()); }
+Vec2 CursorScreenPos() { return Q(ImGui::GetCursorScreenPos()); }
+void SetCursorScreenPos(Vec2 p) { ImGui::SetCursorScreenPos(P(p)); }
+Vec2 ItemRectMin() { return Q(ImGui::GetItemRectMin()); }
+Vec2 ItemRectMax() { return Q(ImGui::GetItemRectMax()); }
 Vec2 DisplaySize() { return R(ImGui::GetIO().DisplaySize); }
 void PushFont(int32_t font, float size) { ImGui::PushFont(overlay::Font(font), size > 0 ? size : 0.0f); }
 void PopFont() { ImGui::PopFont(); }
@@ -278,7 +323,7 @@ uint8_t IsItemClicked() { return ImGui::IsItemClicked(); }
 void SetNextWindowFocus() { ImGui::SetNextWindowFocus(); }
 uint8_t BeginTooltip() { return ImGui::BeginTooltip(); }
 void EndTooltip() { ImGui::EndTooltip(); }
-Vec2 MousePos() { return R(ImGui::GetMousePos()); }
+Vec2 MousePos() { return Q(ImGui::GetMousePos()); }
 
 uint64_t ImageBase() { return memory::ImageBase(); }
 uint64_t AbsAddress(uint64_t ida) { return memory::AbsAddress(ida); }
@@ -303,10 +348,10 @@ void DrawPolygon(int32_t l, const Vec2* p, int32_t n, Vec4 col)
     d->PathClear();
     if (area >= 0.0f)
         for (int32_t i = 0; i < n; i++)
-            d->PathLineTo(V(p[i]));
+            d->PathLineTo(P(p[i]));
     else
         for (int32_t i = n - 1; i >= 0; i--)
-            d->PathLineTo(V(p[i]));
+            d->PathLineTo(P(p[i]));
     d->PathFillConvex(U(col));
 }
 void DrawPolyline(int32_t l, const Vec2* p, int32_t n, Vec4 col, float thickness, uint8_t closed)
@@ -316,14 +361,14 @@ void DrawPolyline(int32_t l, const Vec2* p, int32_t n, Vec4 col, float thickness
     ImDrawList* d = L(l);
     d->PathClear();
     for (int32_t i = 0; i < n; i++)
-        d->PathLineTo(V(p[i]));
+        d->PathLineTo(P(p[i]));
     d->PathStroke(U(col), thickness, closed ? ImDrawFlags_Closed : ImDrawFlags_None);
 }
 
 void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4 tint)
 {
     if (const uint64_t id = textures::TexId(tex))
-        L(l)->AddImage(ImTextureRef((ImTextureID)id), V(a), V(b), V(uv0), V(uv1), U(tint));
+        L(l)->AddImage(ImTextureRef((ImTextureID)id), P(a), P(b), V(uv0), V(uv1), U(tint));
 }
 
 static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) == sizeof(texswap::Info) &&

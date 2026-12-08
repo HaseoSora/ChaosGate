@@ -101,8 +101,7 @@ internal static partial class PluginManager
             CheckForUpdates();
     }
 
-    // The testing list is read even with testing versions off, so its revocations apply to everyone. Both lists are
-    // fetched at once and each is handed over as soon as it arrives, so a slow testing list never holds up the main one.
+    // Both lists load in parallel. The testing list is read even with testing off, for its revocations.
     private static async Task Fetch(string url)
     {
         var main = FetchList(url, testing: false);
@@ -211,7 +210,8 @@ internal static partial class PluginManager
             var key = e.Remote!.Key;
             if (State.AutoUpdateRemote && MayInstallUnasked(e))
             {
-                if (e.TriedRemote != key)
+                // A local copy still running would refuse the download; the key is tried at the next check instead.
+                if (e.TriedRemote != key && !e.Installing)
                 {
                     e.TriedRemote = key;
                     StartDownload(e, false);
@@ -323,6 +323,41 @@ internal static partial class PluginManager
 
     public static bool OptedIn(string name) => State.TestingPlugins.Contains(name, StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Updates that Update all leaves out: testing versions of plugins not opted in to testing versions.</summary>
+    public static int SkippedTesting
+    {
+        get
+        {
+            var n = 0;
+            foreach (var e in Entries.Values)
+                if (e.UpdateAvailable && !MayInstallUnasked(e))
+                    n++;
+            return n;
+        }
+    }
+
+    /// <summary>A line for the UPDATES page when SkippedTesting is not zero, else null.</summary>
+    public static string? SkippedTestingText => SkippedTesting switch
+    {
+        0 => null,
+        1 => "1 testing update is not part of Update all. Install it from its card, or opt the plugin in to testing versions.",
+        var n => $"{n} testing updates are not part of Update all. Install them from their cards, or opt the plugins in to testing versions.",
+    };
+
+    /// <summary>Starts every update Update all may install and returns how many testing updates it left out.</summary>
+    public static int UpdateAll()
+    {
+        var skipped = 0;
+        foreach (var e in Entries.Values.Where(e => e.UpdateAvailable).ToList())
+        {
+            if (MayInstallUnasked(e))
+                InstallOffer(e, false);
+            else
+                skipped++;
+        }
+        return skipped;
+    }
+
     public static void SetOptIn(PluginEntry e, bool on)
     {
         State.TestingPlugins.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
@@ -361,7 +396,7 @@ internal static partial class PluginManager
     public static void InstallOffer(PluginEntry e, bool enable)
     {
         var offer = e.Offer;
-        if (offer == null || e.Downloading)
+        if (offer == null || e.Busy)
             return;
         if (e.OfferIsRemote)
         {
@@ -375,17 +410,20 @@ internal static partial class PluginManager
             return;
         }
         var fresh = e.Installed == null;
-        if (!Install(e, offer))
-            return;
-        if (enable)
-            SetEnabled(e, true);
-        if (fresh && e.Error == null)
-            Notifications.Add("Installed", $"{offer.Name} {offer.Version}", NotifyKind.Success);
+        Install(e, offer, (cur, ok) =>
+        {
+            if (!ok)
+                return;
+            if (enable)
+                SetEnabled(cur, true);
+            if (fresh && cur.Error == null)
+                Notifications.Add("Installed", $"{offer.Name} {offer.Version}", NotifyKind.Success);
+        });
     }
 
     private static void StartDownload(PluginEntry e, bool enable)
     {
-        if (e.Remote is not { Verified: true } r || e.Downloading || RevokedBy(r.Manifest) != null)
+        if (e.Remote is not { Verified: true } r || e.Busy || RevokedBy(r.Manifest) != null)
             return;
         InFlight.Add(r.Entry.InternalName);
         e.InstallError = null;
@@ -423,14 +461,11 @@ internal static partial class PluginManager
     {
         var name = d.Entry.InternalName;
         Entries.TryGetValue(name, out var e);
+        var handedOver = false;
         try
         {
-            InFlight.Remove(name);
             if (d.Problem == null && d.Dir != null && !RemoteActive)
                 return;
-            // Checked again here, right before the copy, so nothing changed the folder since the worker checked it.
-            if (d.Problem == null && d.Dir != null && PluginSignature.TreeHash(d.Dir) != d.Entry.TreeSha256)
-                d = d with { Problem = "unpacked files changed before install" };
             if (d.Problem != null || d.Dir == null)
             {
                 Host.Log($"{name} {d.Entry.Version}: not installed: {d.Problem}");
@@ -450,27 +485,33 @@ internal static partial class PluginManager
             // An update that finishes after an uninstall, or after a newer copy arrived, is dropped.
             if (e.Installed == null ? !d.Enable : e.Installed.ParsedVersion >= m.ParsedVersion)
                 return;
-            var fresh = e.Installed == null;
-            SaveOrigin(d.Entry);
-            if (!Install(e, m))
+            if (RevokedBy(m) is { } revoked)
+            {
+                e.InstallError = $"Not installed: version {m.Version} was revoked.";
+                Host.Log($"{m.InternalName} {m.Version}: not installed, revoked: {revoked.Reason}");
                 return;
-            if (d.Enable)
-                SetEnabled(e, true);
-            if (e.Error == null)
-                Notifications.Add(fresh ? "Installed" : "Plugin updated", $"{m.Name} {m.Version}", NotifyKind.Success);
-            else
-                Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {e.Error}", NotifyKind.Error);
+            }
+            var fresh = e.Installed == null;
+            // The copy is checked against the signed file list before it replaces anything.
+            handedOver = StartCopy(e, m, (cur, ok) =>
+            {
+                if (!ok)
+                    return;
+                if (d.Enable)
+                    SetEnabled(cur, true);
+                if (cur.Error == null)
+                    Notifications.Add(fresh ? "Installed" : "Plugin updated", $"{m.Name} {m.Version}", NotifyKind.Success);
+                else
+                    Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
+            }, expectTree: d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true, origin: d.Entry);
         }
         finally
         {
-            try
+            if (!handedOver)
             {
-                if (d.Dir != null && Directory.Exists(d.Dir))
-                    Directory.Delete(d.Dir, true);
-            }
-            catch (Exception ex)
-            {
-                Host.Log($"{name}: download folder left: {ex.Message}");
+                InFlight.Remove(name);
+                if (d.Dir != null)
+                    Discard(name, d.Dir);
             }
         }
     }
@@ -592,14 +633,7 @@ internal static partial class PluginManager
     {
         try
         {
-            long count = 0, size = 0, newest = 0;
-            foreach (var f in new DirectoryInfo(dir).EnumerateFiles("*", SearchOption.AllDirectories))
-            {
-                count++;
-                size += f.Length;
-                newest = Math.Max(newest, f.LastWriteTimeUtc.Ticks);
-            }
-            var stamp = $"{count}/{size}/{newest}";
+            var stamp = PluginFiles.Stamp(dir, tree: true);
             if (TreeCache.TryGetValue(dir, out var c) && c.Stamp == stamp)
                 return c.Hash;
             var hash = PluginSignature.TreeHash(dir);

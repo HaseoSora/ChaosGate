@@ -56,6 +56,11 @@ bool g_styleLinear = false;
 DWORD g_windowThread = 0;
 int g_textInput = -1;
 bool g_autoLogin = false;
+bool g_viewports = false;
+VkFormat g_viewportFormat = VK_FORMAT_UNDEFINED;
+int g_viewportCount = 1;
+double g_nextViewportCheck = 0.0;
+bool g_rescueWindows = false;
 bool g_autoDone = false;
 std::atomic<bool> g_userTyped{false};
 ULONGLONG g_textInputSince = 0;
@@ -180,6 +185,45 @@ void ReadConfig()
     wchar_t autoLogin[8] = L"";
     GetEnvironmentVariableW(L"CHAOSGATE_AUTO_LOGIN", autoLogin, 8);
     g_autoLogin = autoLogin[0] == L'1';
+    g_viewports = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
+}
+
+int CreateViewportSurface(ImGuiViewport* vp, ImU64, const void*, ImU64* out)
+{
+    return (int)CreateSurface(g_backendDevice, (HWND)vp->PlatformHandleRaw, (VkSurfaceKHR*)out);
+}
+
+// Overlay windows outside the game belong to the present thread, which has no message loop of its own.
+void PumpViewportMessages()
+{
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    for (int i = 1; i < pio.Viewports.Size; i++) {
+        HWND h = (HWND)pio.Viewports[i]->PlatformHandleRaw;
+        if (!h)
+            continue;
+        MSG m;
+        while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) {
+            // The toggle key works while a window outside the game has focus.
+            const bool down = m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN;
+            if ((down || m.message == WM_KEYUP || m.message == WM_SYSKEYUP) && m.wParam == g_toggleKey) {
+                if (down && !(m.lParam & (1LL << 30))) {
+                    g_visible = !g_visible;
+                    Log("overlay %s", g_visible ? "shown" : "hidden");
+                }
+                continue;
+            }
+            // hwnd 0 reaches only ChaosGate's key capture, never plugin handlers.
+            if (down) {
+                if (const api::ManagedApi* managed = host::Managed()) {
+                    int64_t result = 0;
+                    if (managed->windowMessage(nullptr, m.message, (uint64_t)m.wParam, (int64_t)m.lParam, &result))
+                        continue;
+                }
+            }
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
 }
 
 // Releases always reach the game, so nothing pressed before the overlay took focus stays held.
@@ -283,6 +327,8 @@ void CreateContextOnce()
     io.IniFilename = g_iniPath.c_str();
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    if (g_viewports)
+        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 6.0f;
@@ -295,7 +341,7 @@ void CreateContextOnce()
     g_fonts[2] = AddFont(io, "consola.ttf", 15.0f);
     g_context = true;
     host::Start();
-    Log("ImGui %s context created; toggle key 0x%02X; client %s %s", IMGUI_VERSION, g_toggleKey, g_clientPath.c_str(),
+    Log("ImGui %s context created; toggle key 0x%02X; outside windows %s; client %s %s", IMGUI_VERSION, g_toggleKey, g_viewports ? "on" : "off", g_clientPath.c_str(),
         g_clientVersion.c_str());
 }
 
@@ -351,6 +397,11 @@ bool BindBackend(const FrameTarget& t)
     ii.PipelineInfoMain.Subpass = 0;
     ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.CheckVkResultFn = &CheckVk;
+    // Outside windows render in the game's format, so the linearised style matches.
+    g_viewportFormat = t.format;
+    ii.PipelineInfoForViewports.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    ii.PipelineInfoForViewports.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+    ii.PipelineInfoForViewports.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_viewportFormat;
     if (!ImGui_ImplVulkan_Init(&ii)) {
         Log("ImGui_ImplVulkan_Init failed");
         return false;
@@ -371,7 +422,8 @@ void DrawUi(const FrameTarget& t)
 
     if (!g_visible) {
         if (now - g_shownAt < 20.0) {
-            ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f));
+            const ImVec2 o = ImGui::GetMainViewport()->Pos;
+            ImGui::SetNextWindowPos(ImVec2(o.x + 12.0f, o.y + 12.0f));
             ImGui::SetNextWindowBgAlpha(0.55f);
             ImGui::Begin("##chaosgate-hint", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize
@@ -398,7 +450,10 @@ void DrawUi(const FrameTarget& t)
 
     ImGuiIO& io = ImGui::GetIO();
     bool open = true;
-    ImGui::SetNextWindowPos(ImVec2(40.0f, 40.0f), ImGuiCond_FirstUseEver);
+    {
+        const ImVec2 o = ImGui::GetMainViewport()->Pos;
+        ImGui::SetNextWindowPos(ImVec2(o.x + 40.0f, o.y + 40.0f), ImGuiCond_FirstUseEver);
+    }
     ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_FirstUseEver);
     if (ImGui::Begin(managed ? "ChaosGate diagnostics" : "ChaosGate", &open)) {
         ImGui::TextDisabled("Overlay %s", kVersion);
@@ -497,6 +552,26 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
         textures::Process(t);
         ProbeTextInput();
         MaybeAutoLogin();
+        ImGuiIO& vio = ImGui::GetIO();
+        // ChaosGate's settings write multi_viewport; picked up within a second.
+        if (ImGui::GetTime() >= g_nextViewportCheck) {
+            g_nextViewportCheck = ImGui::GetTime() + 1.0;
+            const bool want = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, (HomeDir() + L"\\overlay.ini").c_str()) == 1;
+            if (want != g_viewports) {
+                g_viewports = want;
+                if (want) {
+                    vio.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+                } else {
+                    vio.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+                    ImGui::DestroyPlatformWindows();
+                    g_viewportCount = 1;
+                    g_rescueWindows = true;
+                }
+                Log("overlay: windows outside the game %s", want ? "on" : "off");
+            }
+        }
+        if (vio.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
+            PumpViewportMessages();
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGuiIO& io = ImGui::GetIO();
@@ -504,8 +579,29 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
             io.DisplayFramebufferScale = ImVec2((float)t.width / io.DisplaySize.x, (float)t.height / io.DisplaySize.y);
         io.MouseDrawCursor = false;
         ImGui::NewFrame();
+        // Windows that were on another screen come back into the game once the switch is off.
+        if (g_rescueWindows) {
+            g_rescueWindows = false;
+            const ImVec2 o = ImGui::GetMainViewport()->Pos, d = io.DisplaySize;
+            for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) {
+                const bool off = w->Pos.x + w->Size.x < o.x + 20.0f || w->Pos.y + w->Size.y < o.y + 20.0f
+                                 || w->Pos.x > o.x + d.x - 20.0f || w->Pos.y > o.y + d.y - 20.0f;
+                if (off && !w->ParentWindow)
+                    ImGui::SetWindowPos(w, ImVec2(o.x + 40.0f, o.y + 40.0f));
+            }
+        }
         DrawUi(t);
         ImGui::Render();
+        if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+            ImGui::GetPlatformIO().Platform_CreateVkSurface = &CreateViewportSurface;
+            ImGui::UpdatePlatformWindows();
+            ImGui::RenderPlatformWindowsDefault();
+            const int n = ImGui::GetPlatformIO().Viewports.Size;
+            if (n != g_viewportCount) {
+                Log("overlay: %d window(s) outside the game", n - 1);
+                g_viewportCount = n;
+            }
+        }
         g_wantMouse = io.WantCaptureMouse;
         g_wantKeyboard = io.WantCaptureKeyboard;
         dd = ImGui::GetDrawData();

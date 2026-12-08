@@ -34,6 +34,7 @@ internal static partial class PluginManager
                 Host.Log($"{what} {h.Serial}: {h.Revoked.Count} revocation(s)");
         }
         LoadOverlaySafety();
+        Invalidate();
     }
 
     // The launcher's saved kill list. Checked here too, because a game started from the official launcher skips the launcher's check.
@@ -87,11 +88,48 @@ internal static partial class PluginManager
         return _clientSha;
     }
 
-    // Revocations apply to every copy; testing-list ones spare versions the main list released.
-    public static Revocation? RevokedBy(PluginManifest m) =>
-        SignedLists.RevokedFor(m.InternalName, m.Version, Lists.Header, SignedLists.ReleasedIn(Lists.Repo, m.InternalName), TestingLists.Header);
+    // Answers per manifest object, dropped whenever OfferEpoch moves. Render thread only.
+    private static readonly Dictionary<PluginManifest, Revocation?> RevokedMemo = new();
+    private static readonly Dictionary<PluginManifest, bool> ClientMemo = new();
+    private static readonly Dictionary<PluginManifest, SignedPlugin?> ListedMemo = new();
+    private static int _memoEpoch = -1;
 
-    public static bool ForThisGame(PluginManifest m) => SignedLists.ClientMatches(m.Clients, ClientVersionText, ClientSha);
+    // False off the render thread, where callers get a fresh answer and nothing is stored.
+    private static bool CheckMemo()
+    {
+        if (!IsRenderThread)
+            return false;
+        if (_memoEpoch == OfferEpoch)
+            return true;
+        RevokedMemo.Clear();
+        ClientMemo.Clear();
+        ListedMemo.Clear();
+        _memoEpoch = OfferEpoch;
+        return true;
+    }
+
+    // Revocations apply to every copy; testing-list ones spare versions the main list released.
+    public static Revocation? RevokedBy(PluginManifest m)
+    {
+        var memo = CheckMemo();
+        if (memo && RevokedMemo.TryGetValue(m, out var r))
+            return r;
+        r = SignedLists.RevokedFor(m.InternalName, m.Version, Lists.Header, SignedLists.ReleasedIn(Lists.Repo, m.InternalName), TestingLists.Header);
+        if (memo)
+            RevokedMemo[m] = r;
+        return r;
+    }
+
+    public static bool ForThisGame(PluginManifest m)
+    {
+        var memo = CheckMemo();
+        if (memo && ClientMemo.TryGetValue(m, out var ok))
+            return ok;
+        ok = SignedLists.ClientMatches(m.Clients, ClientVersionText, ClientSha);
+        if (memo)
+            ClientMemo[m] = ok;
+        return ok;
+    }
 
     // Revoked copies are held whatever their source; the game version gate holds official copies only, so local work still loads.
     public static PluginHold? HoldOf(PluginEntry e)
@@ -99,11 +137,19 @@ internal static partial class PluginManager
         var m = e.Installed;
         if (m == null)
             return null;
-        if (_overlayOff != null)
-            return new PluginHold("PAUSED", false, OverlayOffText);
-        if (RevokedBy(m) is { } r)
-            return new PluginHold("REVOKED", true, "Revoked: " + Sentence(r.Reason));
-        return e.InstalledOfficial && !ForThisGame(m) ? new PluginHold("WAITING", false, WaitingText) : null;
+        var render = IsRenderThread;
+        if (render && e.HoldEpoch == OfferEpoch && ReferenceEquals(e.HoldFor, m) && e.HoldOfficial == e.InstalledOfficial)
+            return e.HoldCached;
+        var hold = _overlayOff != null ? new PluginHold("PAUSED", false, OverlayOffText)
+            : RevokedBy(m) is { } r ? new PluginHold("REVOKED", true, "Revoked: " + Sentence(r.Reason))
+            : e.InstalledOfficial && !ForThisGame(m) ? new PluginHold("WAITING", false, WaitingText) : null;
+        if (!render)
+            return hold;
+        e.HoldCached = hold;
+        e.HoldFor = m;
+        e.HoldOfficial = e.InstalledOfficial;
+        e.HoldEpoch = OfferEpoch;
+        return hold;
     }
 
     public static bool Offerable(PluginEntry e, PluginManifest m) =>
@@ -157,7 +203,9 @@ internal static partial class PluginManager
     // Render thread. Null when taken, else why the fetched list was refused (older, or a different list with the same serial).
     private static string? AcceptList(PluginRepo verified, byte[] raw, bool testing)
     {
-        if ((testing ? TestingLists : Lists).Accept(verified, raw, out var saveError) is { } refused)
+        var refused = (testing ? TestingLists : Lists).Accept(verified, raw, out var saveError);
+        Invalidate();
+        if (refused != null)
             return refused;
         if (saveError != null)
             Host.Log((testing ? "testing" : "plugin") + " list cache not saved: " + saveError);
@@ -165,8 +213,23 @@ internal static partial class PluginManager
     }
 
     /// <summary>The signed entry for this name and version from the accepted lists (current or cached), for Released and History.</summary>
-    public static SignedPlugin? ListedEntry(PluginManifest m) =>
-        new[] { Lists.Repo, TestingLists.Repo }.Where(r => r != null)
-            .SelectMany(r => r!.Plugins)
-            .FirstOrDefault(p => p.InternalName.Equals(m.InternalName, StringComparison.OrdinalIgnoreCase) && p.Version == m.Version);
+    public static SignedPlugin? ListedEntry(PluginManifest m)
+    {
+        var memo = CheckMemo();
+        if (memo && ListedMemo.TryGetValue(m, out var hit))
+            return hit;
+        hit = Find(Lists.Repo) ?? Find(TestingLists.Repo);
+        if (memo)
+            ListedMemo[m] = hit;
+        return hit;
+
+        SignedPlugin? Find(PluginRepo? repo)
+        {
+            if (repo != null)
+                foreach (var p in repo.Plugins)
+                    if (p.InternalName.Equals(m.InternalName, StringComparison.OrdinalIgnoreCase) && p.Version == m.Version)
+                        return p;
+            return null;
+        }
+    }
 }

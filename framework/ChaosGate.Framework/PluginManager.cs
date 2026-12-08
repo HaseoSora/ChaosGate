@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.Loader;
-using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace ChaosGate;
@@ -163,6 +162,7 @@ internal sealed class PluginEntry
     // Hash of the plugins-available folder at the last auto-update attempt; a failed update is retried only after it changes.
     public string TriedAvailableHash = "";
     public bool RetryUpdate;
+    public bool LoadAfterRetire;
     public string? Error;
     public string? InstallError;
     public bool SettingsOpen;
@@ -173,6 +173,11 @@ internal sealed class PluginEntry
 
     // Remote source state. Official means the files match a signed release.
     public bool Downloading => PluginManager.IsDownloading(InternalName);
+
+    /// <summary>Files are being copied into the plugins folder; the entry's buttons should wait.</summary>
+    public bool Installing => PluginManager.IsInstalling(InternalName);
+
+    public bool Busy => Downloading || Installing;
     public bool InstalledOfficial, AvailableOfficial, InstalledTesting;
     // Both list entries for this plugin while the GitHub source is on; Remote is the one offered.
     public RemotePlugin? StableRemote, TestingRemote;
@@ -181,13 +186,59 @@ internal sealed class PluginEntry
     private PluginManifest? Signed => _remote is { Verified: true } r ? r.Manifest : null;
 
     // Newest version the sources offer, accepted or not. A tie goes to the remote copy unless the local one matches it.
-    public PluginManifest? Newest => Pick(_available, Signed, _ => true);
+    public PluginManifest? Newest => Offers.Newest;
 
     // Newest version this ChaosGate can load that is not revoked or held for this game version.
-    public PluginManifest? Offer => Pick(_available, Signed, m => PluginManager.Offerable(this, m));
+    public PluginManifest? Offer => Offers.Offer;
 
-    public bool OfferIsRemote => Offer is { } o && ReferenceEquals(o, Signed);
+    public bool OfferIsRemote => Offers.IsRemote;
     public bool OfferOfficial => OfferIsRemote || (Offer != null && ReferenceEquals(Offer, _available) && AvailableOfficial);
+
+    private readonly record struct OfferState(PluginManifest? Offer, PluginManifest? Newest, bool IsRemote, bool UpdateAvailable, bool UpdateBlocked);
+
+    private OfferState _offers;
+    private PluginManifest? _keyInstalled, _keyAvailable;
+    private RemotePlugin? _keyRemote;
+    private bool _keyOfficial;
+    private int _keyEpoch = -1;
+
+    // Stored on the render thread until a source, the official match or anything behind PluginManager.OfferEpoch changes.
+    private OfferState Offers
+    {
+        get
+        {
+            if (!PluginManager.IsRenderThread)
+                return Compute();
+            var epoch = PluginManager.OfferEpoch;
+            if (epoch != _keyEpoch || !ReferenceEquals(_keyInstalled, _installed) || !ReferenceEquals(_keyAvailable, _available)
+                || !ReferenceEquals(_keyRemote, _remote) || _keyOfficial != AvailableOfficial)
+            {
+                _offers = Compute();
+                _keyEpoch = epoch;
+                _keyInstalled = _installed;
+                _keyAvailable = _available;
+                _keyRemote = _remote;
+                _keyOfficial = AvailableOfficial;
+            }
+            return _offers;
+        }
+    }
+
+    private OfferState Compute()
+    {
+        var signed = Signed;
+        var newest = Pick(_available, signed, _ => true);
+        var offer = Pick(_available, signed, m => PluginManager.Offerable(this, m));
+        var update = _installed != null && offer != null && offer.ParsedVersion > _installed.ParsedVersion;
+        var blocked = _installed != null && !update && newest != null && newest.ParsedVersion > _installed.ParsedVersion;
+        return new OfferState(offer, newest, offer != null && ReferenceEquals(offer, signed), update, blocked);
+    }
+
+    // HoldOf's last answer and what it was computed from.
+    internal PluginHold? HoldCached;
+    internal PluginManifest? HoldFor;
+    internal bool HoldOfficial;
+    internal int HoldEpoch = -1;
 
     private PluginManifest? Pick(PluginManifest? local, PluginManifest? remote, Func<PluginManifest, bool> ok)
     {
@@ -202,8 +253,8 @@ internal sealed class PluginEntry
         return local.ParsedVersion > remote.ParsedVersion ? local : remote;
     }
 
-    public bool UpdateAvailable => Installed != null && Offer != null && Offer.ParsedVersion > Installed.ParsedVersion;
-    public bool UpdateBlocked => Installed != null && !UpdateAvailable && Newest is { } n && n.ParsedVersion > Installed.ParsedVersion;
+    public bool UpdateAvailable => Offers.UpdateAvailable;
+    public bool UpdateBlocked => Offers.UpdateBlocked;
 }
 
 internal static partial class PluginManager
@@ -245,6 +296,7 @@ internal static partial class PluginManager
         _renderThread = Environment.CurrentManagedThreadId;
         LoadState();
         Directory.CreateDirectory(InstalledRoot);
+        CleanStaging();
         LoadOrigins();
         LoadListCache();
         CleanDownloads();
@@ -294,46 +346,28 @@ internal static partial class PluginManager
         return top.EndsWith(".new", StringComparison.OrdinalIgnoreCase) || top.EndsWith(".old", StringComparison.OrdinalIgnoreCase);
     }
 
-    // Render thread, once per frame. Waits for writes to settle before acting.
+    // Render thread, once per frame. Waits for writes to settle, then hashes on a worker before acting.
     public static void Tick()
     {
         TickRemote();
-        var since = Interlocked.Read(ref _dirtySince);
-        if (since == 0 || Environment.TickCount64 - since < 1000)
-            return;
-        Interlocked.CompareExchange(ref _dirtySince, 0, since);
-        TreeCache.Clear();
-        Rescan();
-        foreach (var e in Entries.Values.ToList())
-        {
-            // A failed update (for example one copied while its files were still being written) is retried
-            // only once the plugin source changes again.
-            if (State.AutoUpdate && e.Available != null && !e.OfferIsRemote && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
-                && Hash(e.Available) != e.TriedAvailableHash)
-            {
-                AutoUpdate(e);
-            }
-            else if (e.Loaded && State.HotReload && e.Installed != null && Hash(e.Installed) != e.LoadedHash)
-            {
-                Host.Log($"reloading {e.InternalName}: files changed");
-                Unload(e);
-                Load(e);
-            }
-            else if (!e.Loaded && e.Error != null && e.Installed != null && State.HotReload && IsEnabled(e) && Hash(e.Installed) != e.LoadedHash)
-            {
-                Host.Log($"retrying {e.InternalName}: its files changed");
-                Load(e);
-            }
-        }
+        TickFiles();
     }
 
     private static void AutoUpdate(PluginEntry e)
     {
+        if (IsInstalling(e.InternalName))
+            return;
         var from = e.Installed?.Version ?? "none";
         var to = e.Available!.Version;
         Host.Log($"auto-updating {e.InternalName} {from} -> {to}");
+        if (Install(e, null, (cur, ok) => AutoUpdated(cur, ok, from, to), trackSource: true))
+            return;
         e.TriedAvailableHash = Hash(e.Available);
-        var installed = Install(e);
+        AutoUpdated(e, false, from, to);
+    }
+
+    private static void AutoUpdated(PluginEntry e, bool installed, string from, string to)
+    {
         e.RetryUpdate = !installed || e.Error != null;
         if (!e.RetryUpdate)
             Notifications.Add("Plugin updated", $"{e.Display.Name} {from} -> {to}", NotifyKind.Success);
@@ -344,9 +378,15 @@ internal static partial class PluginManager
     /// <summary>Grows with every rescan, so views can drop what they cached for folders that went away.</summary>
     public static int ScanCount { get; private set; }
 
+    /// <summary>Changes whenever an input of Offer, HoldOf or the revocation checks may have changed.</summary>
+    public static int OfferEpoch { get; private set; }
+
+    private static void Invalidate() => OfferEpoch++;
+
     public static void Rescan()
     {
         ScanCount++;
+        Invalidate();
         var installed = Scan(InstalledRoot);
         var available = State.LocalSource ? Scan(AvailableRoot) : new List<PluginManifest>();
         foreach (var e in Entries.Values)
@@ -389,21 +429,39 @@ internal static partial class PluginManager
         if (!Directory.Exists(root))
             return list;
         foreach (var dir in Directory.GetDirectories(root))
-            if (!dir.EndsWith(".new", StringComparison.OrdinalIgnoreCase) && !dir.EndsWith(".old", StringComparison.OrdinalIgnoreCase)
-                && PluginManifest.Read(dir) is { } m)
+        {
+            if (dir.EndsWith(".new", StringComparison.OrdinalIgnoreCase) || dir.EndsWith(".old", StringComparison.OrdinalIgnoreCase)
+                || PluginManifest.Read(dir) is not { } m)
+                continue;
+            if (PluginSignature.ValidName(m.InternalName))
                 list.Add(m);
+            else if (BadNameLogged.Add(dir))
+                Host.Log($"{dir}: skipped, InternalName '{m.InternalName}' cannot be used as a folder name");
+        }
         return list;
     }
+
+    private static readonly HashSet<string> BadNameLogged = new(StringComparer.OrdinalIgnoreCase);
 
     public static bool IsEnabled(PluginEntry e) => State.Enabled.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase);
 
     public static void SetEnabled(PluginEntry e, bool enabled)
     {
+        MarkEnabled(e, enabled);
+        SaveState();
+        SyncTextureSwapLater();
+        ApplyEnabled(e, enabled);
+    }
+
+    private static void MarkEnabled(PluginEntry e, bool enabled)
+    {
         State.Enabled.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         if (enabled)
             State.Enabled.Add(e.InternalName);
-        SaveState();
-        SyncTextureSwap();
+    }
+
+    private static void ApplyEnabled(PluginEntry e, bool enabled)
+    {
         if (enabled)
         {
             if (!e.Loaded)
@@ -416,8 +474,8 @@ internal static partial class PluginManager
         e.Error = null;
     }
 
-    // True when the plugin source was copied in. Copy errors go to InstallError, load errors to Error.
-    public static bool Install(PluginEntry e, PluginManifest? source = null)
+    // True when the copy started; done runs later on the render thread. Copy errors go to InstallError, load errors to Error.
+    public static bool Install(PluginEntry e, PluginManifest? source = null, Action<PluginEntry, bool>? done = null, bool trackSource = false)
     {
         source ??= e.Available;
         if (source == null)
@@ -428,63 +486,13 @@ internal static partial class PluginManager
             Host.Log($"{source.InternalName} {source.Version}: not installed, revoked: {revoked.Reason}");
             return false;
         }
-        var wasLoaded = e.Loaded;
-        var ok = false;
-        Unload(e);
-        // The new version asks again in Initialize if it still swaps textures. Key requests stay, so the overlay
-        // keeps preparing the texture across the update's restart.
-        if (State.TextureSwap.RemoveAll(n => n.Equals(source.InternalName, StringComparison.OrdinalIgnoreCase)) > 0)
-            SaveState();
-        var target = Path.Combine(InstalledRoot, source.InternalName);
-        try
-        {
-            var staging = target + ".new";
-            var old = target + ".old";
-            if (Directory.Exists(staging))
-                Directory.Delete(staging, true);
-            if (Directory.Exists(old))
-                Directory.Delete(old, true);
-            CopyDirectory(source.Directory, staging);
-            var hadTarget = Directory.Exists(target);
-            if (hadTarget)
-                Directory.Move(target, old);
-            try
-            {
-                Directory.Move(staging, target);
-            }
-            catch
-            {
-                if (hadTarget && !Directory.Exists(target))
-                    Directory.Move(old, target);
-                throw;
-            }
-            try
-            {
-                if (hadTarget)
-                    Directory.Delete(old, true);
-            }
-            catch (Exception ex)
-            {
-                Host.Log($"{e.InternalName}: old copy left in {old}: {ex.Message}");
-            }
-            e.Error = null;
-            e.InstallError = null;
-            ok = true;
-        }
-        catch (Exception ex)
-        {
-            e.InstallError = "Install failed: " + ex.Message;
-            Host.Log($"{e.InternalName}: {e.InstallError}");
-        }
-        TreeCache.Clear();
-        Rescan();
-        if (e.Installed != null && (wasLoaded || IsEnabled(e)))
-            Load(e);
-        return ok;
+        return StartCopy(e, source, done, trackSource: trackSource);
     }
 
     public static void Uninstall(PluginEntry e)
     {
+        CancelCopy(e.InternalName);
+        e.RetryUpdate = false;
         e.SettingsOpen = false;
         Unload(e);
         State.Enabled.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
@@ -494,6 +502,10 @@ internal static partial class PluginManager
         ForgetOrigin(e.InternalName);
         try
         {
+            // A tagged old copy left behind would be restored at the next start.
+            foreach (var stale in PluginFiles.TaggedOld(InstalledRoot, e.InternalName))
+                if (PluginFiles.Delete(stale) is { } why)
+                    Host.Log($"{e.InternalName}: folder left in {stale}: {why}");
             if (e.Installed != null)
                 Directory.Delete(e.Installed.Directory, true);
             e.Error = null;
@@ -511,6 +523,14 @@ internal static partial class PluginManager
         var m = e.Installed;
         if (m == null || e.Loaded)
             return;
+        if (Retiring.Any(r => r.Name.Equals(m.InternalName, StringComparison.OrdinalIgnoreCase)))
+        {
+            // The old copy still owns its patches, watches and text layer; load once it is gone.
+            e.LoadAfterRetire = true;
+            Host.Log($"{m.InternalName}: load waits for the previous copy to finish unloading");
+            return;
+        }
+        e.LoadAfterRetire = false;
         e.LoadedHash = Hash(m);
         if (!Accepts(m.ApiLevel))
         {
@@ -522,6 +542,7 @@ internal static partial class PluginManager
             return;
         PluginLoadContext? alc = null;
         PluginContext? ctx = null;
+        IChaosPlugin? created = null;
         try
         {
             alc = new PluginLoadContext(ContextPrefix + m.InternalName, m.Directory);
@@ -529,6 +550,7 @@ internal static partial class PluginManager
             var type = asm.GetExportedTypes().FirstOrDefault(t => typeof(IChaosPlugin).IsAssignableFrom(t) && !t.IsAbstract)
                        ?? throw new InvalidOperationException("no public IChaosPlugin type");
             var instance = (IChaosPlugin)Activator.CreateInstance(type)!;
+            created = instance;
             ctx = new PluginContext(m);
             instance.Initialize(ctx);
             e.Context = alc;
@@ -538,16 +560,22 @@ internal static partial class PluginManager
             e.Error = null;
             e.StackWarned = false;
             Host.Log($"loaded {m.InternalName} {m.Version}");
-            SyncTextureSwap();
+            SyncTextureSwapLater();
         }
         catch (Exception ex)
         {
+            e.Instance = null;
+            e.PluginContext = null;
+            e.Context = null;
+            e.Session = null;
+            try { created?.Dispose(); }
+            catch (Exception dex) { Host.Log($"{m.InternalName}: Dispose after a failed load threw: {dex.Message}"); }
             ctx?.Memory.Release();
             alc?.ReleaseTextures();
             e.Error = (ex is TargetInvocationException { InnerException: { } inner } ? inner : ex).Message;
             Host.Log($"{m.InternalName}: load failed: {ex}");
             alc?.Unload();
-            SyncTextureSwap();
+            SyncTextureSwapLater();
         }
         Publish();
     }
@@ -584,6 +612,12 @@ internal static partial class PluginManager
             var r = Retiring[i];
             Retiring.RemoveAt(i);
             Finish(r);
+            if (Entries.TryGetValue(r.Name, out var e) && e.LoadAfterRetire)
+            {
+                e.LoadAfterRetire = false;
+                if (IsEnabled(e))
+                    Load(e);
+            }
         }
     }
 
@@ -671,41 +705,28 @@ internal static partial class PluginManager
             SavedErrors[k] = v;
     }
 
+    // plugins.json and overlay.ini are written once for the whole profile.
     public static void ApplyProfile(List<string> plugins)
     {
-        foreach (var e in Entries.Values.Where(x => x.Installed != null).ToList())
-            SetEnabled(e, plugins.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase));
+        var list = Entries.Values.Where(x => x.Installed != null)
+            .Select(e => (Entry: e, On: plugins.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase))).ToList();
+        foreach (var (e, on) in list)
+            MarkEnabled(e, on);
+        SaveState();
+        _syncDeferred++;
+        try
+        {
+            foreach (var (e, on) in list)
+                ApplyEnabled(e, on);
+        }
+        finally
+        {
+            _syncDeferred--;
+        }
+        SyncTextureSwapLater();
     }
 
     private static void Publish() => Active = Entries.Values.Where(x => x.Loaded).ToArray();
-
-    private static string Hash(PluginManifest m)
-    {
-        try
-        {
-            using var sha = SHA256.Create();
-            foreach (var f in Directory.GetFiles(m.Directory).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-            {
-                var bytes = File.ReadAllBytes(f);
-                sha.TransformBlock(bytes, 0, bytes.Length, null, 0);
-            }
-            sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
-            return Convert.ToHexString(sha.Hash!);
-        }
-        catch (Exception)
-        {
-            return "";
-        }
-    }
-
-    private static void CopyDirectory(string from, string to)
-    {
-        Directory.CreateDirectory(to);
-        foreach (var f in Directory.GetFiles(from))
-            File.Copy(f, Path.Combine(to, Path.GetFileName(f)), overwrite: true);
-        foreach (var d in Directory.GetDirectories(from))
-            CopyDirectory(d, Path.Combine(to, Path.GetFileName(d)));
-    }
 
     private static void LoadState()
     {

@@ -9,6 +9,10 @@ internal static unsafe class Host
     public static string HomeDir { get; private set; } = "";
     public static string AppDir { get; private set; } = "";
     public static string Version => typeof(Host).Assembly.GetName().Version?.ToString(3) ?? "?";
+    public static string LogDir => Path.Combine(HomeDir, "logs");
+    // Named by the overlay's Log: one file per game process.
+    public static string LogPath => Path.Combine(LogDir, $"overlay-{Environment.ProcessId}.log");
+    public static string ConfigDir(string internalName) => Path.Combine(HomeDir, "pluginConfigs", internalName);
 
     public static void Log(string text)
     {
@@ -101,8 +105,8 @@ internal static unsafe class Host
             if (!e.SettingsOpen || e.Instance is not { HasSettings: true })
                 continue;
             Exception? error = null;
-            Ui.SetNextWindowSize(new System.Numerics.Vector2(420, 0), Cond.FirstUseEver);
-            Ui.PushFont(Font.Body, Math.Clamp(Style.Settings.PluginTextSize, 12f, 20f));
+            Ui.SetNextWindowSize(new System.Numerics.Vector2(420 * Ui.Scale, 0), Cond.FirstUseEver);
+            Ui.PushFont(Font.Body, 15f);
             var shown = Ui.Begin($"{e.Display.Name} settings###settings-{e.InternalName}", ref e.SettingsOpen);
             Native.Api->UiCheckpoint();
             Ui.ResetWindows(1, 1);
@@ -121,6 +125,7 @@ internal static unsafe class Host
             else if (unbalanced)
                 StackWarning(e, "DrawSettings");
         }
+        Native.Api->UiCheckpoint();
         try
         {
             if (Native.Api->MenuOpen() != 0)
@@ -132,6 +137,8 @@ internal static unsafe class Host
         {
             Log("installer: " + ex);
         }
+        if (Native.Api->UiRecover() != 0)
+            Log("installer: unbalanced ImGui stack recovered");
         try
         {
             if (Style.Settings.Notifications)
@@ -162,6 +169,9 @@ internal static unsafe class Host
                 Native.Api->SetToggleKey((uint)wparam);
             return true;
         }
+        // From an overlay window outside the game: key capture only.
+        if (hwnd == 0)
+            return false;
         var active = PluginManager.Active;
         if (active.Length == 0)
             return false;

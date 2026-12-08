@@ -87,9 +87,10 @@ internal static partial class PluginSignature
     [GeneratedRegex(@"^[0-9a-f]{64}$")]
     private static partial Regex HashPattern();
 
-    // Used as a folder name, so no separators, no "..", no device names.
+    // Used as a folder name, so no separators, no "..", no device names, no install staging suffix.
     public static bool ValidName(string name) =>
         NamePattern().IsMatch(name) && !name.EndsWith('.') && !name.Contains("..")
+        && !name.EndsWith(".new", StringComparison.OrdinalIgnoreCase) && !name.EndsWith(".old", StringComparison.OrdinalIgnoreCase)
         && !Regex.IsMatch(name, @"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", RegexOptions.IgnoreCase);
 
     public static bool ValidVersion(string v) => VersionPattern().IsMatch(v);

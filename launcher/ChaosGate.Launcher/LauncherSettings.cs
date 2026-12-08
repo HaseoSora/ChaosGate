@@ -4,14 +4,19 @@ namespace ChaosGate.Launcher;
 
 public sealed class LauncherSettings
 {
+    // Set when launcher.json exists but could not be read; saving then would replace it with defaults.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Unreadable { get; private set; }
+
     public string InstallRoot { get; set; } = "";
     public bool OverlayEnabled { get; set; } = true;
     public bool CloseAfterLaunch { get; set; }
     public bool AutoLogin { get; set; } = true;
     public bool NoticeSeen { get; set; }
     public bool UpdateCheck { get; set; } = true;
-    public bool UpdateAuto { get; set; }
     public bool UpdateBeta { get; set; }
+    public int? WindowX { get; set; }
+    public int? WindowY { get; set; }
 
     public static string AppDir => AppContext.BaseDirectory;
     public static string HomeDir { get; } = ResolveHome();
@@ -52,14 +57,26 @@ public sealed class LauncherSettings
             if (File.Exists(FilePath))
                 return JsonSerializer.Deserialize<LauncherSettings>(File.ReadAllText(FilePath)) ?? new LauncherSettings();
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            Program.Log("launcher.json could not be read, settings will not be saved this session: " + ex.Message);
+            return new LauncherSettings { Unreadable = true };
+        }
+        catch (Exception ex)
+        {
+            // Kept so the next save does not lose the old install path and options.
+            Program.Log("launcher.json unreadable, using defaults: " + ex.Message);
+            try { File.Copy(FilePath, FilePath + ".bad", true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
         return new LauncherSettings();
     }
 
     public void Save()
     {
+        if (Unreadable)
+            return;
         Directory.CreateDirectory(HomeDir);
         var tmp = FilePath + ".tmp";
         File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOptions));

@@ -56,6 +56,8 @@ public sealed unsafe class RootWatch : IDisposable
 public sealed unsafe partial class GameMemory
 {
     private readonly List<RootWatch> _watches = new();
+    // Set at unload; later arms and patches (from a plugin's own threads) are undone at once.
+    private volatile bool _released;
     private static GameMemory? _live;
     private static long _lastMaintain;
 
@@ -122,8 +124,16 @@ public sealed unsafe partial class GameMemory
         if (Native.Api->RootArm(slot, (ulong)address) == 0)
             return null;
         var w = new RootWatch(this, slot, address);
-        lock (_watches) { _watches.Add(w); }
-        return w;
+        lock (_watches)
+        {
+            if (!_released)
+            {
+                _watches.Add(w);
+                return w;
+            }
+        }
+        w.Dispose();
+        return null;
     }
 
     internal void Forget(RootWatch w)
@@ -134,6 +144,7 @@ public sealed unsafe partial class GameMemory
     /// <summary>Disarms everything this plugin armed; called when the plugin unloads.</summary>
     internal void Release()
     {
+        _released = true;
         lock (_watches)
         {
             foreach (var w in _watches.ToArray())

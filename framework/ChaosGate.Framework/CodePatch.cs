@@ -183,9 +183,18 @@ public sealed unsafe partial class GameMemory
         if (!Available || address == 0)
             return null;
         var p = CodePatch.Apply(this, ImageBaseValue, address, original, replacement);
-        if (p != null)
-            lock (_patches) { _patches.Add(p); }
-        return p;
+        if (p == null)
+            return null;
+        lock (_patches)
+        {
+            if (!_released)
+            {
+                _patches.Add(p);
+                return p;
+            }
+        }
+        p.Dispose();
+        return null;
     }
 
     internal void Forget(CodePatch p)

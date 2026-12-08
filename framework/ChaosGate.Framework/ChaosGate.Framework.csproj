@@ -9,7 +9,7 @@
     <RollForward>LatestMajor</RollForward>
     <AssemblyName>ChaosGate.Framework</AssemblyName>
     <RootNamespace>ChaosGate</RootNamespace>
-    <Version>0.8.7</Version>
+    <Version>0.8.8</Version>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>CS1591</NoWarn>
     <PlatformTarget>x64</PlatformTarget>
@@ -26,6 +26,11 @@
   <ItemGroup Condition="'$(CHAOSGATE_PUBLIC)' != ''">
     <Compile Remove="Ext\**" />
     <AssemblyMetadata Include="ChaosGateBuild" Value="public" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="assets\mark.png" LogicalName="mark.png" />
+    <EmbeddedResource Include="assets\mark-small.png" LogicalName="mark-small.png" />
   </ItemGroup>
 
 </Project>
