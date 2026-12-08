@@ -326,7 +326,8 @@ void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4
         L(l)->AddImage(ImTextureRef((ImTextureID)id), V(a), V(b), V(uv0), V(uv1), U(tint));
 }
 
-static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) == sizeof(texswap::Info));
+static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) == sizeof(texswap::Info) &&
+              sizeof(TexSwapShown) == sizeof(texswap::Shown));
 int32_t TexSwapState() { return texswap::Current(); }
 uint32_t TexSwapAdd(const TexSwapKey* k, const void* rgba, uint32_t stride, const char* name)
 {
@@ -337,6 +338,13 @@ uint32_t TexSwapAddScaled(const TexSwapKey* k, const void* rgba, uint32_t width,
     return texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, width, height, stride, name);
 }
 uint8_t TexSwapInfo_(uint32_t id, TexSwapInfo* out) { return texswap::GetInfo(id, reinterpret_cast<texswap::Info*>(out)); }
+uint8_t TexSwapShown_(uint32_t id, TexSwapShown* out) { return texswap::GetShown(id, reinterpret_cast<texswap::Shown*>(out)); }
+
+static_assert(sizeof(TexTextFont) == sizeof(texswap::TextFont) && sizeof(TexTextGlyphs) == sizeof(texswap::TextGlyphSet) &&
+              sizeof(TexTextStats) == sizeof(texswap::TextStats));
+uint8_t TexTextFont_(const TexTextFont* f) { return texswap::SetTextFont(reinterpret_cast<const texswap::TextFont*>(f)); }
+uint8_t TexTextGlyphs_(const TexTextGlyphs* g) { return texswap::SetTextGlyphs(reinterpret_cast<const texswap::TextGlyphSet*>(g)); }
+uint8_t TexTextStats_(TexTextStats* out) { return texswap::GetTextStats(reinterpret_cast<texswap::TextStats*>(out)); }
 
 const NativeApi kTable = {
     sizeof(NativeApi), kApiVersion,
@@ -364,6 +372,8 @@ const NativeApi kTable = {
 #endif
     TexSwapState, TexSwapAdd, texswap::Remove, texswap::Enable, TexSwapInfo_,
     TexSwapAddScaled,
+    TexSwapShown_,
+    TexTextFont_, TexTextGlyphs_, texswap::SetTextMode, TexTextStats_,
 };
 
 } // namespace
@@ -371,3 +381,32 @@ const NativeApi kTable = {
 const NativeApi* Table() { return &kTable; }
 
 } // namespace cg::api
+
+#ifdef CG_TEST
+// Registry entry points for the headless harness, which has no framework.
+extern "C" __declspec(dllexport) uint32_t cg_test_texswap_add(const cg::api::TexSwapKey* key, const void* rgba, uint32_t width,
+                                                              uint32_t height, const char* name)
+{
+    return key ? cg::texswap::Add(reinterpret_cast<const cg::texswap::Key*>(key), rgba, width, height, 0, name) : 0;
+}
+extern "C" __declspec(dllexport) void cg_test_texswap_remove(uint32_t id) { cg::texswap::Remove(id); }
+extern "C" __declspec(dllexport) uint8_t cg_test_texswap_enable(uint32_t id, uint8_t on) { return cg::texswap::Enable(id, on); }
+extern "C" __declspec(dllexport) uint8_t cg_test_texswap_shown(uint32_t id, cg::api::TexSwapShown* out)
+{
+    return cg::texswap::GetShown(id, reinterpret_cast<cg::texswap::Shown*>(out));
+}
+extern "C" __declspec(dllexport) uint8_t cg_test_text_font(const cg::api::TexTextFont* f)
+{
+    return cg::texswap::SetTextFont(reinterpret_cast<const cg::texswap::TextFont*>(f));
+}
+extern "C" __declspec(dllexport) uint8_t cg_test_text_glyphs(const cg::api::TexTextGlyphs* g)
+{
+    return cg::texswap::SetTextGlyphs(reinterpret_cast<const cg::texswap::TextGlyphSet*>(g));
+}
+extern "C" __declspec(dllexport) uint8_t cg_test_text_mode(uint32_t mode, uint32_t scale) { return cg::texswap::SetTextMode(mode, scale); }
+extern "C" __declspec(dllexport) uint8_t cg_test_text_stats(cg::api::TexTextStats* out)
+{
+    return cg::texswap::GetTextStats(reinterpret_cast<cg::texswap::TextStats*>(out));
+}
+extern "C" __declspec(dllexport) void cg_test_text_internals(uint64_t out[8]) { cg::texswap::TextInternals(out); }
+#endif

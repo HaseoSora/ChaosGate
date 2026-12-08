@@ -6,18 +6,29 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 15;
+constexpr uint32_t kApiVersion = 17;
 #else
-constexpr uint32_t kApiVersion = 14;
+constexpr uint32_t kApiVersion = 16;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
 
 struct Vec2 { float x, y; };
 
-// Mirrors texswap::Key and texswap::Info.
+// Mirrors texswap::Key, texswap::Info and texswap::Shown.
 struct TexSwapKey { uint32_t width, height, format, match; uint64_t hash; };
 struct TexSwapInfo { uint64_t hits; uint32_t enabled, lastFormat; };
+struct TexSwapShown { uint32_t scale, loaded, pending, flags; };
+// Mirror texswap::TextFont, TextGlyphSet and TextStats.
+struct TexTextFont {
+    uint32_t size; uint32_t palette[16]; uint32_t halfCount, fullCount; const uint8_t* half; const uint8_t* full; uint64_t halfLen, fullLen;
+};
+struct TexTextGlyphs { uint32_t size; uint32_t scale; uint32_t ramp[256]; const uint8_t* half; const uint8_t* full; uint64_t halfLen, fullLen; };
+struct TexTextStats {
+    uint32_t size, mode, scale, glyphScale;
+    uint32_t fontLoaded, alive, hdKb, reserved;
+    uint64_t seen, text, notText, promoted, shared, vanilla, glyphs, unknown, rewrites, freed, slowestUs;
+};
 struct Vec4 { float x, y, z, w; };
 
 struct StyleParams {
@@ -197,6 +208,16 @@ struct NativeApi {
     // v14: art of width x height, the key's size or 2..8 times it on both sides (HD promotion).
     uint32_t (*texSwapAddScaled)(const TexSwapKey* key, const void* rgba, uint32_t width, uint32_t height, uint32_t stride,
                                  const char* name);
+
+    // v15: registry changes reach textures the layer saw uploaded while the game runs. scale 0 = not shown, 1 = at the
+    // texture's size, k = through its k-times HD image; loaded = such a texture exists; pending = waiting for a submit.
+    uint8_t (*texSwapShown)(uint32_t id, TexSwapShown* out);
+
+    // v16: HD text pages (texswap.h). Font and glyphs null clear; mode 0 off, 1 count, 2 upscale, 3 glyphs; scale 2..8.
+    uint8_t (*texTextFont)(const TexTextFont* font);
+    uint8_t (*texTextGlyphs)(const TexTextGlyphs* glyphs);
+    uint8_t (*texTextMode)(uint32_t mode, uint32_t scale);
+    uint8_t (*texTextStats)(TexTextStats* out);
 };
 
 // Filled in by the framework's Initialize.

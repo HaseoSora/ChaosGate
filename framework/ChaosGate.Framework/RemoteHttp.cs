@@ -23,6 +23,11 @@ internal static class RemoteHttp
 
     public static string UserAgentVersion = "1.0";
 
+    public sealed class NotFoundException : IOException
+    {
+        public NotFoundException(string message) : base(message) { }
+    }
+
     public static async Task<byte[]> GetBytes(string url, long cap, TimeSpan timeout)
     {
         using var ms = new MemoryStream();
@@ -56,6 +61,8 @@ internal static class RemoteHttp
                     uri = loc.IsAbsoluteUri ? loc : new Uri(uri, loc);
                     continue;
                 }
+                if (code == 404)
+                    throw new NotFoundException($"HTTP 404 from {uri.Host}");
                 if (code != 200)
                     throw new IOException($"HTTP {code} from {uri.Host}");
                 if (resp.Content.Headers.ContentLength is { } len && len > cap)

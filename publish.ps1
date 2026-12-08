@@ -1,8 +1,13 @@
 # Builds everything into -Out. Out\data (settings, saved login, logs, plugins) is kept.
 # -PluginsOnly works while the game runs: installed plugins pick up the new version without a restart.
 # -Package makes a clean public build in a temp folder and zips it next to -Out, with only the $Shared plugins.
-# -Release -Plugins A,B builds those plugins public, signs them and updates pluginmaster.json in -ReleaseOut.
+# -Release -Plugins A,B builds those plugins public, signs them and updates pluginmaster.json in -ReleaseOut. A version that is in the
+# published testing list is promoted as tested (same zip). With -Testing it updates pluginmaster-testing.json in -TestingOut instead.
 # -ReleaseApp -Notes "..." builds the package, signs it and writes ChaosGate-<version>.zip and chaosgate-release.json to -AppReleaseOut.
+# With -Beta it makes a test version for the rolling beta release in -BetaOut.
+# -Revoke Name -UpTo 1.2.3|all -Reason "..." (or -Unrevoke Name) edits the published plugin list (-Testing: the testing list,
+# where -UpTo must not be a version the main list released, nor all for a main-list plugin, unless -Force);
+# -OverlayOff/-OverlayOn <client> edits the kill list in the latest release's chaosgate-release.json. Both print the upload line. One mode per run.
 # CHAOSGATE_PRIVATE_WORDS (comma separated) adds words that must not appear in a package or release.
 param(
     [string]$Out = (Join-Path $PSScriptRoot 'dist'),
@@ -18,10 +23,34 @@ param(
     [switch]$ReleaseApp,
     [string]$Notes,
     [string]$MinVersion = '',
-    [string]$AppReleaseOut = (Join-Path $PSScriptRoot 'dist\app-release')
+    [string]$AppReleaseOut = (Join-Path $PSScriptRoot 'dist\app-release'),
+    [string]$Revoke,
+    [string]$UpTo,
+    [string]$Unrevoke,
+    [string]$Reason = '',
+    [string]$OverlayOff,
+    [string]$OverlayOn,
+    [string]$SafetyOut = (Join-Path $PSScriptRoot 'dist\safety-update'),
+    [string]$ListEditOut = (Join-Path $PSScriptRoot 'dist\plugin-list-edit'),
+    [switch]$Testing,
+    [string]$TestingOut = (Join-Path $PSScriptRoot 'dist\plugin-testing'),
+    [switch]$Beta,
+    [switch]$Force,
+    [string]$BetaOut = (Join-Path $PSScriptRoot 'dist\app-beta')
 )
 $ErrorActionPreference = 'Stop'
+$modes = @($Package, $Release, $ReleaseApp, $PluginsOnly, [bool]($Revoke -or $Unrevoke), [bool]($OverlayOff -or $OverlayOn)) | Where-Object { $_ }
+if (@($modes).Count -gt 1 -or ($Revoke -and $Unrevoke) -or ($OverlayOff -and $OverlayOn)) {
+    throw 'Pass one of -Package, -Release, -ReleaseApp, -PluginsOnly, -Revoke, -Unrevoke, -OverlayOff or -OverlayOn per run.'
+}
+if ($Testing -and -not ($Release -or $Revoke -or $Unrevoke)) { throw '-Testing goes with -Release, -Revoke or -Unrevoke.' }
+if ($Beta -and -not $ReleaseApp) { throw '-Beta goes with -ReleaseApp.' }
+if ($Force -and -not ($Revoke -and $Testing)) { throw '-Force goes with -Revoke -Testing.' }
+$StableList = 'pluginmaster.json'
+$TestingList = 'pluginmaster-testing.json'
+$BetaReleaseUrl = "https://github.com/$Repo/releases/download/beta/chaosgate-release.json"
 $root = $PSScriptRoot
+$AppReleaseUrl = "https://github.com/$Repo/releases/latest/download/chaosgate-release.json"
 $Shared = @('BackgroundController', 'ChaosGateTweaks', 'PartyHud', 'Ping')
 # Never built public: these ship art that is not ours to distribute. A LOCAL-ONLY file in a plugin folder does the same.
 $LocalOnly = @('MenuSkin')
@@ -183,28 +212,61 @@ function New-AppRelease {
         if ((Remove-Allowed $Notes).IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw 'The notes contain a private string; nothing written.' }
     }
     $signer = Get-SignTool
+    $outDir = if ($Beta) { $BetaOut } else { $AppReleaseOut }
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+    $published = Get-Published $AppReleaseUrl (Join-Path $outDir 'published-release.json')
+    $publishedBeta = $null
+    if ($Beta) {
+        $publishedBeta = Get-Published $BetaReleaseUrl (Join-Path $outDir 'published-beta.json')
+        $betaVersion = Get-JsonVersion $publishedBeta
+    }
+    else {
+        $safetySerial = Get-Serial $published 'Safety'
+        Assert-NoPending 'Safety' $safetySerial @((Join-Path $SafetyOut 'chaosgate-release.json'))
+    }
     $pkg = Build-PackageStaging $needles
-    $tag = "v$($pkg.Version)"
-    New-Item -ItemType Directory -Force $AppReleaseOut | Out-Null
-    $notesFile = Join-Path $AppReleaseOut 'notes.txt'
+    $tag = if ($Beta) { 'beta' } else { "v$($pkg.Version)" }
+    $notesFile = Join-Path $outDir 'notes.txt'
     [IO.File]::WriteAllText($notesFile, $Notes.Trim() + "`n")
     try {
-        $packArgs = @('app-pack', '--dir', $pkg.Staging, '--out', $AppReleaseOut, '--url', "https://github.com/$Repo/releases/download/$tag", '--notes-file', $notesFile)
+        $packArgs = @('app-pack', '--dir', $pkg.Staging, '--out', $outDir, '--url', "https://github.com/$Repo/releases/download/$tag", '--notes-file', $notesFile)
         if ($MinVersion) { $packArgs += @('--min-version', $MinVersion) }
+        if ($Beta) {
+            $packArgs += @('--channel', 'beta')
+            if ($published) { $packArgs += @('--stable-from', $published) }
+            if ($publishedBeta) { $packArgs += @('--beta-from', $publishedBeta) }
+        }
+        elseif ($published) { $packArgs += @('--safety-from', $published) }
         & $signer @packArgs
         if ($LASTEXITCODE) { throw 'signing the release failed' }
     }
     finally {
         Remove-Item $pkg.Staging -Recurse -Force
     }
-    $zip = Join-Path $AppReleaseOut "ChaosGate-$($pkg.Version).zip"
-    $manifest = Join-Path $AppReleaseOut 'chaosgate-release.json'
+    $zip = Join-Path $outDir "ChaosGate-$($pkg.Version).zip"
+    $manifest = Join-Path $outDir 'chaosgate-release.json'
     & $signer app-verify --manifest $manifest --zip $zip
     if ($LASTEXITCODE) { throw 'the release does not verify; nothing to upload' }
 
     ''
+    if ($Beta) {
+        $now = Get-JsonVersion (Get-Published $BetaReleaseUrl (Join-Path $outDir 'published-check.json'))
+        Remove-Item (Join-Path $outDir 'published-check.json') -ErrorAction SilentlyContinue
+        if ($now -ne $betaVersion) { throw "The published test version changed from '$betaVersion' to '$now' during this run; nothing to upload. Run again." }
+        'Upload (first time only: gh release create beta --repo ' + $Repo + ' --prerelease --title "ChaosGate test versions" --notes "Test versions of ChaosGate. Turn on ChaosGate test versions in the launcher settings to get them.")'
+        "gh release upload beta `"$zip`" --repo $Repo"
+        "gh release upload beta `"$manifest`" --repo $Repo --clobber"
+        return
+    }
+    Assert-Unchanged $AppReleaseUrl (Join-Path $outDir 'published-check.json') 'Safety' $safetySerial
     'Upload (makes it the latest release, which ChaosGate checks):'
     "gh release create $tag `"$zip`" `"$manifest`" --repo $Repo --title `"ChaosGate $($pkg.Version)`" --notes-file `"$notesFile`" --latest"
+}
+
+# The Version field of a release file; empty when there is none.
+function Get-JsonVersion([string]$path) {
+    if (-not $path -or -not (Test-Path $path)) { return '' }
+    return [string](Get-Content $path -Raw | ConvertFrom-Json).Version
 }
 
 function New-PluginRelease {
@@ -213,18 +275,24 @@ function New-PluginRelease {
     $needles = Get-PrivateNeedles
     $signer = Get-SignTool
 
-    New-Item -ItemType Directory -Force $ReleaseOut | Out-Null
-    $manifest = Join-Path $ReleaseOut 'pluginmaster.json'
+    $outDir = if ($Testing) { $TestingOut } else { $ReleaseOut }
+    $listName = if ($Testing) { $TestingList } else { $StableList }
+    New-Item -ItemType Directory -Force $outDir | Out-Null
+    $manifest = Join-Path $outDir $listName
+    $published = Get-Published "$ReleaseUrl/$listName" (Join-Path $outDir "published-$listName")
+    $listSerial = Get-Serial $published 'List'
+    Assert-NoPending 'List' $listSerial @($manifest, (Join-Path $ListEditOut $listName))
+    # The other list: testing versions must be above the stable ones; stable releases promote a version already in testing.
+    $otherName = if ($Testing) { $StableList } else { $TestingList }
+    $other = Get-Published "$ReleaseUrl/$otherName" (Join-Path $outDir "published-$otherName")
     # Always start from the published list: a local one may hold entries whose zips never got uploaded.
     Remove-Item $manifest -ErrorAction SilentlyContinue
-    try {
-        Invoke-WebRequest "$ReleaseUrl/pluginmaster.json" -OutFile $manifest -UseBasicParsing
-        'started from the published pluginmaster.json'
+    if ($published) {
+        Copy-Item $published $manifest
+        "started from the published $listName"
     }
-    catch {
-        Remove-Item $manifest -ErrorAction SilentlyContinue
-        if ($_.Exception.Response.StatusCode.value__ -ne 404) { throw "could not read the published pluginmaster.json: $($_.Exception.Message)" }
-        'no published pluginmaster.json yet; starting a new one'
+    else {
+        "no published $listName yet; starting a new one"
     }
 
     $staging = Join-Path $env:TEMP 'chaosgate-plugin-release'
@@ -253,18 +321,154 @@ function New-PluginRelease {
                 if (Test-Contains $bytes $needle) { throw "Private string found in $($dir.Name)\$($file.Name); not released." }
             }
         }
-        & $signer pack --dir $dir.FullName --out $ReleaseOut --url $ReleaseUrl --manifest $manifest
+        if (-not $Testing -and (Test-Listed $other $json.InternalName $json.Version)) {
+            & $signer promote --manifest $manifest --from $other --name $json.InternalName --version $json.Version
+            if ($LASTEXITCODE) { throw "promoting $($dir.Name) failed" }
+            continue
+        }
+        $packArgs = @('pack', '--dir', $dir.FullName, '--out', $outDir, '--url', $ReleaseUrl, '--manifest', $manifest)
+        if ($Testing) {
+            $packArgs += @('--track', 'testing')
+            if ($other) { $packArgs += @('--stable', $other) }
+        }
+        elseif ($other) { $packArgs += @('--testing', $other) }
+        & $signer @packArgs
         if ($LASTEXITCODE) { throw "signing $($dir.Name) failed" }
-        $zips += Join-Path $ReleaseOut "$($json.InternalName)-$($json.Version).zip"
+        $zips += Join-Path $outDir "$($json.InternalName)-$($json.Version).zip"
     }
     Remove-Item $staging -Recurse -Force
-    & $signer verify --manifest $manifest --zips $ReleaseOut
+    $trackArgs = if ($Testing) { @('--track', 'testing') } else { @() }
+    & $signer seal --manifest $manifest @trackArgs
+    if ($LASTEXITCODE) { throw 'signing the plugin list failed' }
+    & $signer verify --manifest $manifest --zips $outDir
     if ($LASTEXITCODE) { throw 'the plugin list does not verify; nothing to upload' }
+    Assert-Unchanged "$ReleaseUrl/$listName" (Join-Path $outDir 'published-check.json') 'List' $listSerial
 
     ''
     'Upload (first time only: gh release create plugins --repo ' + $Repo + ' --prerelease --title Plugins --notes "Official ChaosGate plugins.")'
-    "gh release upload plugins $(($zips | ForEach-Object { '"' + $_ + '"' }) -join ' ') --repo $Repo"
+    if ($zips.Count) { "gh release upload plugins $(($zips | ForEach-Object { '"' + $_ + '"' }) -join ' ') --repo $Repo" }
     "gh release upload plugins `"$manifest`" --repo $Repo --clobber"
+}
+
+# True when a published list file has this plugin at this version.
+function Test-Listed([string]$path, [string]$name, [string]$version) {
+    if (-not $path -or -not (Test-Path $path)) { return $false }
+    $list = Get-Content $path -Raw | ConvertFrom-Json
+    return [bool](@($list.Plugins) | Where-Object { $_.InternalName -ieq $name -and $_.Version -eq $version })
+}
+
+# Downloads a published file; returns its path, or $null on 404.
+function Get-Published([string]$url, [string]$path) {
+    Remove-Item $path -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+    try {
+        Invoke-WebRequest $url -OutFile $path -UseBasicParsing
+        return $path
+    }
+    catch {
+        Remove-Item $path -ErrorAction SilentlyContinue
+        if ($_.Exception.Response.StatusCode.value__ -ne 404) { throw "could not read $($url): $($_.Exception.Message)" }
+        return $null
+    }
+}
+
+# The signed serial of a list block ('List' in pluginmaster.json, 'Safety' in chaosgate-release.json); 0 when absent.
+function Get-Serial([string]$path, [string]$block) {
+    if (-not $path -or -not (Test-Path $path)) { return [long]0 }
+    $json = Get-Content $path -Raw | ConvertFrom-Json
+    if (-not $json.$block) { return [long]0 }
+    return [long]$json.$block.Serial
+}
+
+# A local file sealed above the published serial was signed but maybe never uploaded; a second edit would sign the same serial twice.
+function Assert-NoPending([string]$block, [long]$published, [string[]]$paths) {
+    foreach ($path in $paths) {
+        $serial = Get-Serial $path $block
+        if ($serial -gt $published) { throw "$path has $block serial $serial, above the published $published. Upload it or delete it first." }
+    }
+}
+
+# Refuses to print an upload line when someone published a newer list while this one was built.
+function Assert-Unchanged([string]$url, [string]$path, [string]$block, [long]$expected) {
+    $now = Get-Serial (Get-Published $url $path) $block
+    Remove-Item $path -ErrorAction SilentlyContinue
+    if ($now -ne $expected) { throw "The published $block serial changed from $expected to $now during this run; nothing to upload. Run again." }
+}
+
+function Assert-PublicText([string]$text) {
+    foreach ($needle in Get-PrivateNeedles) {
+        if ((Remove-Allowed $text).IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw 'The reason contains a private string; nothing written.' }
+    }
+}
+
+function Edit-PluginList {
+    $signer = Get-SignTool
+    $listName = if ($Testing) { $TestingList } else { $StableList }
+    $releaseOutDir = if ($Testing) { $TestingOut } else { $ReleaseOut }
+    $trackArgs = if ($Testing) { @('--track', 'testing') } else { @() }
+    $manifest = Join-Path $ListEditOut $listName
+    $published = Get-Published "$ReleaseUrl/$listName" (Join-Path $ListEditOut "published-$listName")
+    if (-not $published) { throw "no published $listName" }
+    $listSerial = Get-Serial $published 'List'
+    Assert-NoPending 'List' $listSerial @($manifest, (Join-Path $releaseOutDir $listName))
+    Copy-Item $published $manifest -Force
+    if ($Revoke) {
+        if (-not $UpTo -or -not $Reason) { throw 'Pass -UpTo <version|all> and -Reason "..." with -Revoke.' }
+        Assert-PublicText $Reason
+        if ($Testing) {
+            # A testing revocation must not target a version the main list released unless -Force.
+            $stablePath = Join-Path $ListEditOut "published-$StableList"
+            [void](Get-Published "$ReleaseUrl/$StableList" $stablePath)
+            $trackArgs += @('--stable', $stablePath)
+            if ($Force) { $trackArgs += @('--force', 'yes') }
+        }
+        & $signer revoke --manifest $manifest --name $Revoke --upto $UpTo --reason $Reason @trackArgs
+    }
+    else {
+        & $signer unrevoke --manifest $manifest --name $Unrevoke @trackArgs
+    }
+    if ($LASTEXITCODE) { throw 'editing the plugin list failed' }
+    & $signer verify --manifest $manifest
+    if ($LASTEXITCODE) { throw 'the plugin list does not verify; nothing to upload' }
+    Assert-Unchanged "$ReleaseUrl/$listName" (Join-Path $ListEditOut 'published-check.json') 'List' $listSerial
+    ''
+    "gh release upload plugins `"$manifest`" --repo $Repo --clobber"
+}
+
+function Edit-OverlaySafety {
+    $signer = Get-SignTool
+    $manifest = Join-Path $SafetyOut 'chaosgate-release.json'
+    $published = Get-Published $AppReleaseUrl (Join-Path $SafetyOut 'published-release.json')
+    if (-not $published) { throw 'no published chaosgate-release.json' }
+    $safetySerial = Get-Serial $published 'Safety'
+    Assert-NoPending 'Safety' $safetySerial @($manifest)
+    Copy-Item $published $manifest -Force
+    if ($OverlayOff) {
+        if (-not $Reason) { throw 'Pass -Reason "..." with -OverlayOff.' }
+        Assert-PublicText $Reason
+        & $signer overlay-off --manifest $manifest --client $OverlayOff --reason $Reason
+    }
+    else {
+        & $signer overlay-on --manifest $manifest --client $OverlayOn
+    }
+    if ($LASTEXITCODE) { throw 'editing the kill list failed' }
+    & $signer app-verify --manifest $manifest
+    if ($LASTEXITCODE) { throw 'the release file does not verify; nothing to upload' }
+    Assert-Unchanged $AppReleaseUrl (Join-Path $SafetyOut 'published-check.json') 'Safety' $safetySerial
+    $version = (Get-Content $manifest -Raw | ConvertFrom-Json).Version
+    ''
+    'Upload (replaces the file on the latest release; the release itself stays):'
+    "gh release upload v$version `"$manifest`" --repo $Repo --clobber"
+}
+
+if ($Revoke -or $Unrevoke) {
+    Edit-PluginList
+    return
+}
+
+if ($OverlayOff -or $OverlayOn) {
+    Edit-OverlaySafety
+    return
 }
 
 if ($Package) {

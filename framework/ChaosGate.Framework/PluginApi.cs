@@ -30,6 +30,9 @@ public sealed class PluginManifest
     public string[] Tags { get; set; } = Array.Empty<string>();
     public int ApiLevel { get; set; } = 1;
     public string Changelog { get; set; } = "";
+    /// <summary>Game client versions (as the exe reports them, for example "v0.1.720a") or client exe SHA-256 values this
+    /// plugin was made for. Empty: any client.</summary>
+    public string[] Clients { get; set; } = Array.Empty<string>();
 
     [JsonIgnore] public string Directory { get; internal set; } = "";
 
@@ -47,6 +50,7 @@ public sealed class PluginManifest
                 return null;
             if (m.Name.Length == 0)
                 m.Name = m.InternalName;
+            m.Clients = (m.Clients ?? Array.Empty<string>()).Where(c => c != null).ToArray();
             m.Directory = dir;
             return m;
         }

@@ -40,6 +40,60 @@ internal static partial class Installer
         }
     }
 
+    private static void TestingBadge(PluginEntry e)
+    {
+        var testing = e.Installed != null ? e.InstalledTesting : e.OfferIsRemote && e.Remote!.Testing;
+        if (!testing)
+            return;
+        Ui.SameLine(0, 6);
+        Widgets.Badge("TESTING", T.Warn);
+        if (Ui.IsItemHovered())
+            Ui.SetTooltip("A testing version. It is signed, but newer and less checked than a normal release.");
+    }
+
+    // Released and History come from the signed list, current or cached; nothing is shown for local copies.
+    private static void ReleaseDetails(PluginManifest m)
+    {
+        if (PluginManager.ListedEntry(m) is not { } entry)
+            return;
+        if (!string.IsNullOrEmpty(entry.Released))
+            Ui.TextDisabled($"Released on {entry.Released}.");
+        if (entry.History is not { Count: > 0 } history)
+            return;
+        Ui.TextColored(T.Accent, "Earlier versions");
+        foreach (var h in history.Take(8))
+            Ui.TextWrapped($"{h.Version}" + (h.Released.Length > 0 ? $", {h.Released}" : "") + (h.Changelog.Length > 0 ? ": " + h.Changelog : ""));
+    }
+
+    private static void TestingOptIn(PluginEntry e)
+    {
+        if (!PluginManager.RemoteActive || !PluginManager.State.Testing)
+            return;
+        var opted = PluginManager.OptedIn(e.InternalName);
+        var test = e.TestingRemote is { Verified: true } t ? t : null;
+        if (test == null && !opted)
+            return;
+        if (Ui.Checkbox("Get testing versions of this plugin", ref opted))
+            PluginManager.SetOptIn(e, opted);
+        if (Ui.IsItemHovered())
+            Ui.SetTooltip("Testing versions are offered only when they are higher than the normal one.");
+        if (test != null && !opted && e.StableRemote is { Verified: true } s && SignedLists.CompareVersions(test.Entry.Version, s.Entry.Version) > 0)
+            Ui.TextDisabled($"Testing version {test.Entry.Version} is available.");
+    }
+
+    private static void ReportButton(PluginEntry e)
+    {
+        var official = e.Installed != null ? e.InstalledOfficial : e.OfferOfficial;
+        if (!official)
+            return;
+        if (e.Installed != null)
+            Ui.SameLine();
+        if (Ui.SmallButton("Report a problem"))
+            PluginManager.OpenIssues();
+        if (Ui.IsItemHovered())
+            Ui.SetTooltip("Opens the ChaosGate issues page on GitHub in your browser.");
+    }
+
     private static void DrawSources()
     {
         var state = PluginManager.State;
@@ -67,6 +121,12 @@ internal static partial class Installer
             state.AutoUpdateRemote = autoRemote;
             PluginManager.SaveState();
         }
+        var testing = state.Testing;
+        if (Ui.Checkbox("Receive testing versions", ref testing))
+            PluginManager.SetTesting(testing);
+        if (Ui.IsItemHovered())
+            Ui.SetTooltip("Testing versions are new and may have bugs. Choose which plugins get them in each plugin's details. " +
+                          "Testing copies you already have stay until a higher normal version comes out.");
         Ui.EndDisabled();
         var local = state.LocalSource;
         if (Ui.Checkbox("Local plugin folder (plugins-available)", ref local))

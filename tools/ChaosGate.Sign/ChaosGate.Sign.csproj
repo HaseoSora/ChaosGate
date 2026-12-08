@@ -14,6 +14,7 @@
   <ItemGroup>
     <Compile Include="..\..\framework\ChaosGate.Framework\Ed25519.cs" Link="Shared\Ed25519.cs" />
     <Compile Include="..\..\framework\ChaosGate.Framework\PluginSignature.cs" Link="Shared\PluginSignature.cs" />
+    <Compile Include="..\..\framework\ChaosGate.Framework\SignedLists.cs" Link="Shared\SignedLists.cs" />
     <Compile Include="..\..\framework\ChaosGate.Framework\OfficialKeys.cs" Link="Shared\OfficialKeys.cs" />
     <Compile Include="..\..\launcher\ChaosGate.Launcher\Update\AppRelease.cs" Link="Shared\AppRelease.cs" />
   </ItemGroup>

@@ -19,6 +19,13 @@ public enum TextureMatch
 /// <summary>State of the overlay's upload hooks, fixed when the game starts.</summary>
 public enum TextureSwapState { Off = 0, LogOnly = 1, On = 2, OnWithLog = 3 }
 
+/// <summary>What the game shows for a swap now (API level 11). <see cref="Loaded"/>: the overlay holds a texture the key
+/// matches. <see cref="Scale"/>: 0 when the art is not shown, 1 when shown at the texture's size, k when shown through a
+/// k-times HD image. <see cref="Pending"/>: the art is about to show, at the game's next frame. <see cref="NoHd"/>: shown at
+/// the texture's size, and a later game start would not show it in HD either. <see cref="OtherShown"/>: another swap for
+/// the same texture is the one shown.</summary>
+public readonly record struct TextureSwapStatus(bool Loaded, int Scale, bool Pending, bool NoHd = false, bool OtherShown = false);
+
 /// <summary>Identifies one game texture by size and content hash, as the overlay log prints them
 /// ("texswap: upload 256x256 fmt=37 exact=... mask=..."). Format 0 accepts any 8-bit RGBA or BGRA format.</summary>
 public readonly record struct TextureKey(int Width, int Height, ulong Hash, TextureMatch Match = TextureMatch.Exact, int Format = 0)
@@ -46,12 +53,14 @@ public readonly record struct TextureKey(int Width, int Height, ulong Hash, Text
     public override string ToString() => $"{Width}x{Height} {(Match == TextureMatch.AlphaMask ? "mask" : "exact")} {Hash:x16}";
 }
 
-/// <summary>Replaces one of the game's textures with plugin art when the game uploads it to the GPU (API level 10).
+/// <summary>Replaces one of the game's textures with plugin art (API level 10; live changes from level 11).
 /// Art 2 to 8 times the texture's size on both sides (same layout, scaled) is shown through a larger GPU image of the
 /// overlay's own; the game keeps addressing the texture by its original size.
-/// The swap shows from the texture's next upload and stays until it is uploaded again after <see cref="Dispose"/>; many
-/// textures upload once per session, so a change may need a game restart.
-/// Needs swaps on at game start: see <see cref="PluginContext.RequestTextureSwap"/>.
+/// Registering, <see cref="Enabled"/> and <see cref="Dispose"/> take effect at the game's next frame when the overlay saw
+/// the texture's upload with its key in use (a registered swap, or a key asked for with
+/// <see cref="PluginContext.RequestTextureSwap(TextureKey, int)"/> before the game started); otherwise at the texture's
+/// next upload. HD art shows at the texture's size until the next game start when the texture was not prepared for HD.
+/// Needs swaps on at game start: see <see cref="PluginContext.RequestTextureSwap(bool)"/>.
 /// Swaps a plugin does not dispose are removed when it unloads.</summary>
 public sealed unsafe partial class TextureSwap : IDisposable
 {
@@ -165,7 +174,7 @@ public sealed unsafe partial class TextureSwap : IDisposable
         return s;
     }
 
-    /// <summary>A disabled swap leaves the next upload untouched; it is not undone on the GPU until then.</summary>
+    /// <summary>A disabled swap shows the game's own pixels again, at the game's next frame for a texture the overlay holds.</summary>
     public bool Enabled
     {
         get => Info().Enabled != 0;
@@ -179,6 +188,19 @@ public sealed unsafe partial class TextureSwap : IDisposable
 
     /// <summary>How many uploads were replaced so far.</summary>
     public long Hits => (long)Info().Hits;
+
+    /// <summary>What the game shows for this swap now (API level 11).</summary>
+    public TextureSwapStatus Status
+    {
+        get
+        {
+            TexSwapShown s = default;
+            var id = _id;
+            if (id == 0 || Native.Api == null || Native.Api->TexSwapShown(id, &s) == 0)
+                return default;
+            return new TextureSwapStatus(s.Loaded != 0, (int)s.Scale, s.Pending != 0, (s.Flags & 1) != 0, (s.Flags & 2) != 0);
+        }
+    }
 
     private TexSwapInfo Info()
     {

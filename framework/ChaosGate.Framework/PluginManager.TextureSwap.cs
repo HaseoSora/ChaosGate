@@ -12,20 +12,28 @@ internal static partial class PluginManager
 
     private static string OverlayIniPath => Path.Combine(Host.HomeDir, "overlay.ini");
 
+    private const int MaxPromoteKeys = 16;
+
+    private static bool OnRenderThread(string name)
+    {
+        if (_renderThread != 0 && Environment.CurrentManagedThreadId == _renderThread)
+            return true;
+        if (!_offThreadLogged)
+            Host.Log($"{name}: texture swap request ignored: not on the render thread");
+        _offThreadLogged = true;
+        return false;
+    }
+
     // The request is stored in plugins.json and counts only while the plugin is installed, enabled and not stopped.
     public static bool RequestTextureSwap(string name, bool wanted)
     {
-        if (_renderThread == 0 || Environment.CurrentManagedThreadId != _renderThread)
-        {
-            if (!_offThreadLogged)
-                Host.Log($"{name}: texture swap request ignored: not on the render thread");
-            _offThreadLogged = true;
+        if (!OnRenderThread(name))
             return false;
-        }
         var had = State.TextureSwap.Contains(name, StringComparer.OrdinalIgnoreCase);
-        if (wanted == had && _texSwapKnown && _texSwapError == null)
+        var keys = !wanted && State.TextureKeys.Remove(name);
+        if (wanted == had && !keys && _texSwapKnown && _texSwapError == null)
             return _texSwapNext;
-        if (wanted != had)
+        if (wanted != had || keys)
         {
             State.TextureSwap.RemoveAll(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
             if (wanted)
@@ -35,14 +43,78 @@ internal static partial class PluginManager
         return SyncTextureSwap();
     }
 
-    // Brings overlay.ini [texswap] enabled in line with the requests; returns whether swaps will be on at the next start.
+    public static string PromoteText(TextureKey key, int scale) => $"{key} x{scale}";
+
+    // Key requests count while the plugin is installed and not held, enabled or not, so a later enable or style change
+    // needs no restart. An update keeps them; uninstalling drops them.
+    public static bool RequestTextureKey(string name, TextureKey key, int scale)
+    {
+        if (key.Width <= 0 || key.Height <= 0 || key.Format != 0)
+            throw new ArgumentOutOfRangeException(nameof(key), "the key needs a positive size and format 0");
+        if (scale < 0 || scale > 8 || (long)key.Width * scale > 2048 || (long)key.Height * scale > 2048)
+            throw new ArgumentOutOfRangeException(nameof(scale), "scale is 0 (withdraw) or 1 to 8, at most 2048 on each side");
+        if (!OnRenderThread(name))
+            return false;
+        var prefix = key + " x";
+        var list = State.TextureKeys.TryGetValue(name, out var l) ? l : new List<string>();
+        var text = PromoteText(key, scale);
+        var had = list.Any(t => t.Equals(text, StringComparison.OrdinalIgnoreCase));
+        var changed = scale == 0 ? list.RemoveAll(t => t.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) > 0 : !had;
+        if (!changed && _texSwapKnown && _texSwapError == null)
+            return _texSwapNext;
+        if (changed)
+        {
+            if (scale != 0)
+            {
+                list.RemoveAll(t => t.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+                list.Add(text);
+            }
+            if (list.Count == 0)
+                State.TextureKeys.Remove(name);
+            else
+                State.TextureKeys[name] = list;
+            SaveState();
+        }
+        return SyncTextureSwap();
+    }
+
+    // overlay.ini promote= value: each key once with its largest scale, from installed plugins ChaosGate accepts.
+    private static string? PromoteValue()
+    {
+        var best = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, list) in State.TextureKeys)
+        {
+            if (!Entries.TryGetValue(name, out var e) || e.Installed == null || !Accepts(e.Installed.ApiLevel) || HoldOf(e) != null)
+                continue;
+            foreach (var t in list)
+            {
+                var cut = t.LastIndexOf(" x", StringComparison.Ordinal);
+                if (cut <= 0 || !int.TryParse(t[(cut + 2)..], out var k) || k < 1 || k > 8)
+                    continue;
+                string key;
+                try { key = TextureKey.Parse(t[..cut]).ToString(); }
+                catch (FormatException) { continue; }
+                best[key] = Math.Max(best.GetValueOrDefault(key), k);
+            }
+        }
+        if (best.Count == 0)
+            return null;
+        return string.Join(";", best.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).Take(MaxPromoteKeys).Select(kv => $"{kv.Key} x{kv.Value}"));
+    }
+
+    // Brings overlay.ini [texswap] enabled and promote in line with the requests; returns whether swaps will be on at the next start.
     public static bool SyncTextureSwap()
     {
-        var wanted = State.TextureSwap.Any(n => Entries.TryGetValue(n, out var e) && e.Installed != null && e.Error == null
-                                               && IsEnabled(e) && Accepts(e.Installed.ApiLevel));
+        var promote = PromoteValue();
+        var wanted = promote != null || State.TextureSwap.Any(n => Entries.TryGetValue(n, out var e) && e.Installed != null && e.Error == null
+                                               && HoldOf(e) == null && IsEnabled(e) && Accepts(e.Installed.ApiLevel));
         try
         {
             var next = OverlayIni.SyncTextureSwap(OverlayIniPath, wanted, out var changed);
+            OverlayIni.SyncPromote(OverlayIniPath, promote, out var promoteChanged);
+            if (promoteChanged)
+                Host.Log(promote == null ? "no textures prepared for live changes from the next game start"
+                                         : $"textures prepared for live changes from the next game start: {promote}");
             if (changed || !_texSwapKnown || next != _texSwapNext)
                 Host.Log($"texture swaps {(next ? "on" : "off")} from the next game start{(next == wanted ? "" : " (set by hand in overlay.ini)")}");
             _texSwapNext = next;

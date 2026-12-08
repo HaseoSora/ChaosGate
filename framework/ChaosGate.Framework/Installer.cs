@@ -284,7 +284,7 @@ internal static unsafe partial class Installer
         if (_page == Page.Updates && PluginManager.Entries.Values.Any(e => e.UpdateAvailable))
         {
             if (Ui.Button("Update all"))
-                foreach (var e in PluginManager.Entries.Values.Where(e => e.UpdateAvailable).ToList())
+                foreach (var e in PluginManager.Entries.Values.Where(e => e.UpdateAvailable && PluginManager.MayInstallUnasked(e)).ToList())
                     PluginManager.InstallOffer(e, false);
         }
         Ui.Spacing();
@@ -331,11 +331,13 @@ internal static unsafe partial class Installer
     }
 
     private static int StatusRank(PluginEntry e) =>
-        e.Error != null ? 0 : e.UpdateAvailable ? 1 : e.Loaded ? 2 : e.Installed != null ? 3 : 4;
+        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable ? 1 : e.Loaded ? 2 : e.Installed != null ? 3 : 4;
 
     private static (string Text, Vector4 Color) Status(PluginEntry e) =>
         e.Error != null ? ("ERROR", T.Bad)
         : e.Downloading ? ("DOWNLOADING", T.Accent2)
+        : PluginManager.HoldOf(e) is { } hold ? (hold.Badge, hold.Bad ? T.Bad : T.Warn)
+        : e.Installed == null && e.Offer == null && e.Newest is { } n && PluginManager.RevokedBy(n) != null ? ("REVOKED", T.Bad)
         : e.UpdateAvailable ? ("UPDATE", T.Warn)
         : e.Loaded ? ("ACTIVE", T.Good)
         : e.Installed != null ? ("OFF", T.TextDim)
@@ -350,6 +352,7 @@ internal static unsafe partial class Installer
         var cardPos = Ui.WindowPos;
 
         Ui.PushFont(Font.Body, CardTextSize);
+        CardIcon(e);
         Ui.PushFont(Font.Display, CardTitleSize);
         Ui.Text(m.Name);
         Ui.PopFont();
@@ -357,6 +360,7 @@ internal static unsafe partial class Installer
         Widgets.Badge(status, statusColor);
         Ui.SameLine(0, 6);
         OriginBadge(e);
+        TestingBadge(e);
         var meta = $"v{m.Version}  //  {m.Author}";
         Ui.PushFont(Font.Mono, CardMetaSize);
         Ui.SameLine(Math.Max(Ui.WindowSize.X - Ui.CalcTextSize(meta).X - 14, 0));
@@ -378,12 +382,16 @@ internal static unsafe partial class Installer
             Ui.TextColored(T.Bad, e.Error);
         if (e.InstallError != null)
             Ui.TextColored(T.Bad, e.InstallError);
+        if (PluginManager.HoldOf(e) is { } held)
+            Ui.TextColored(held.Bad ? T.Bad : T.Warn, held.Text);
+        else if (e.Installed != null && !e.InstalledOfficial && !PluginManager.ForThisGame(e.Installed))
+            Ui.TextColored(T.Warn, "Made for another game version. Loads because it is a local plugin.");
         if (e.Downloading)
             Ui.TextColored(T.Accent2, "Downloading and checking the signature...");
         else if (e.UpdateAvailable)
             Ui.TextColored(T.Warn, $"Version {e.Offer!.Version} is ready to install" + (e.OfferIsRemote ? " from GitHub." : "."));
         else if (e.UpdateBlocked)
-            Ui.TextColored(T.Warn, $"Version {e.Newest!.Version} {PluginManager.Refusal(e.Newest.ApiLevel)}.");
+            Ui.TextColored(T.Warn, $"Version {e.Newest!.Version} {PluginManager.NotOffered(e, e.Newest)}.");
         if (e.Remote is { Verified: false } refused)
             Ui.TextColored(T.Bad, $"Version {refused.Entry.Version} from the plugin list was refused: {refused.Problem}.");
 
@@ -395,7 +403,7 @@ internal static unsafe partial class Installer
         {
             var accepted = e.Offer != null;
             if (!accepted && e.Error == null && e.Newest is { } newest)
-                Ui.TextColored(T.Warn, $"This plugin {PluginManager.Refusal(newest.ApiLevel)}.");
+                Ui.TextColored(T.Warn, $"This plugin {PluginManager.NotOffered(e, newest)}.");
             Ui.BeginDisabled(!accepted || e.Downloading);
             if (Ui.Button("Install"))
                 PluginManager.InstallOffer(e, true);
@@ -469,11 +477,16 @@ internal static unsafe partial class Installer
             }
             if (PluginManager.Accepts(m.ApiLevel) && PluginManager.Since(m.ApiLevel) is { } since)
                 Ui.TextDisabled($"Works with ChaosGate {since} or newer.");
+            if (m.Clients.Length > 0)
+                Ui.TextDisabled("Made for game version " + string.Join(", ", m.Clients.Select(c => c.Length == 64 ? c[..12] + "..." : c)) + ".");
+            ReleaseDetails(m);
             Ui.TextDisabled("Source: " + PluginManager.SourceOf(e));
+            TestingOptIn(e);
             if ((e.Installed?.Directory ?? m.Directory).Length > 0)
                 Ui.TextDisabled("Folder: " + (e.Installed?.Directory ?? m.Directory));
             if (e.Installed != null && Ui.SmallButton("Open folder"))
                 OpenFolder(e.Installed.Directory);
+            ReportButton(e);
             Ui.Unindent(8);
         }
 
@@ -745,6 +758,11 @@ internal static unsafe partial class Installer
                        "reveal nothing the game keeps hidden, and replace nothing players earn or buy.");
         Ui.Spacing();
         Ui.TextDisabled("A fan-made tool for the Re-Fragmented community. Not affiliated with the game's rights holders.");
+        Ui.Spacing();
+        if (Ui.Button("Report a problem"))
+            PluginManager.OpenIssues();
+        if (Ui.IsItemHovered())
+            Ui.SetTooltip("Opens the ChaosGate issues page on GitHub in your browser.");
     }
 
     public static void OpenFolder(string path)

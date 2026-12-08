@@ -244,7 +244,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateDevice(VkPhysicalDevice physical, const 
     VkPhysicalDeviceMemoryProperties memProps{};
     if (inst->GetPhysicalDeviceMemoryProperties)
         inst->GetPhysicalDeviceMemoryProperties(physical, &memProps);
-    cg::texswap::OnCreateDevice(Key(*out), *out, gdpa, d->props, memProps);
+    cg::texswap::OnCreateDevice(Key(*out), *out, gdpa, d->setLoaderData, d->props, memProps);
     {
         std::lock_guard<std::mutex> lk(g_mapLock);
         g_devices[Key(*out)] = d;
@@ -302,8 +302,11 @@ VKAPI_ATTR void VKAPI_CALL CG_GetDeviceQueue(VkDevice device, uint32_t family, u
         return;
     d->GetDeviceQueue(device, family, index, queue);
     if (*queue) {
-        std::lock_guard<std::mutex> lk(g_mapLock);
-        d->queueFamily[*queue] = family;
+        {
+            std::lock_guard<std::mutex> lk(g_mapLock);
+            d->queueFamily[*queue] = family;
+        }
+        cg::texswap::OnGetQueue(Key(device), *queue, family);
     }
 }
 
@@ -314,8 +317,11 @@ VKAPI_ATTR void VKAPI_CALL CG_GetDeviceQueue2(VkDevice device, const VkDeviceQue
         return;
     d->GetDeviceQueue2(device, info, queue);
     if (*queue) {
-        std::lock_guard<std::mutex> lk(g_mapLock);
-        d->queueFamily[*queue] = info->queueFamilyIndex;
+        {
+            std::lock_guard<std::mutex> lk(g_mapLock);
+            d->queueFamily[*queue] = info->queueFamilyIndex;
+        }
+        cg::texswap::OnGetQueue(Key(device), *queue, info->queueFamilyIndex);
     }
 }
 

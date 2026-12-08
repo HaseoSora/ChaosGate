@@ -28,6 +28,7 @@ internal sealed class UpdateState
 internal sealed class AppUpdater
 {
     public const string DefaultReleaseUrl = "https://" + PluginSignature.ReleaseHome + "latest/download/" + AppReleases.ManifestName;
+    public const string DefaultBetaUrl = "https://" + PluginSignature.ReleaseHome + "download/" + AppReleases.Beta + "/" + AppReleases.ManifestName;
 
     public const string Applying = "applying", Trial = "trial", Ok = "ok", Restoring = "restoring", Restored = "restored";
 
@@ -40,8 +41,15 @@ internal sealed class AppUpdater
     public string CurrentVersion { get; }
     public IReadOnlyList<string> Keys { get; }
     public string ReleaseUrl { get; set; } = DefaultReleaseUrl;
+    public string BetaUrl { get; set; } = DefaultBetaUrl;
+    // "ChaosGate test versions": also read the beta release and offer it when it is the highest.
+    public bool Beta { get; set; }
     public string? DisabledReason { get; }
     public bool Enabled => DisabledReason == null;
+
+    // The release file is also read for its overlay kill list when only self-updating is off (read-only folder).
+    public bool CanFetch { get; }
+    public SafetyList? FetchedSafety { get; private set; }
 
 #if CHAOSGATE_TEST
     public int FailAfterMoves { get; set; } = -1;
@@ -67,6 +75,7 @@ internal sealed class AppUpdater
         CurrentVersion = currentVersion;
         Keys = keys;
         _log = log ?? (_ => { });
+        CanFetch = officialBuild && keys.Count > 0;
         if (!officialBuild)
             DisabledReason = "Updates are off in this build.";
         else if (keys.Count == 0)
@@ -248,16 +257,48 @@ internal sealed class AppUpdater
 
     public async Task<CheckResult> CheckAsync()
     {
+        FetchedSafety = null;
+        if (!CanFetch)
+            return new CheckResult(CheckKind.Failed, DisabledReason!);
+        var (main, problem) = await Fetch(ReleaseUrl, null).ConfigureAwait(false);
+        // The kill list is taken from the main release only.
+        FetchedSafety = main?.Safety;
         if (!Enabled)
             return new CheckResult(CheckKind.Failed, DisabledReason!);
+        var result = problem ?? Evaluate(main!);
+        if (!Beta)
+            return result;
+        var (beta, betaProblem) = await Fetch(BetaUrl, AppReleases.Beta).ConfigureAwait(false);
+        if (betaProblem != null)
+        {
+            if (!betaProblem.Message.StartsWith("HTTP 404", StringComparison.Ordinal))
+                _log("test version check: " + betaProblem.Message);
+            return result;
+        }
+        return Pick(result, Evaluate(beta!));
+    }
+
+    /// <summary>The higher offer of the main and the beta result; otherwise the main result, unless only the beta check worked.</summary>
+    public static CheckResult Pick(CheckResult main, CheckResult beta)
+    {
+        if (beta.Kind == CheckKind.Available && (main.Kind != CheckKind.Available || AppReleases.Compare(beta.Release!.Version, main.Release!.Version) > 0))
+            return beta;
+        if (main.Kind is CheckKind.Failed or CheckKind.Refused && beta.Kind == CheckKind.UpToDate)
+            return beta;
+        return main;
+    }
+
+    // A release file from url; it must be of the expected channel, so one channel's file never stands in for the other's.
+    private static async Task<(AppRelease? Release, CheckResult? Problem)> Fetch(string url, string? channel)
+    {
         byte[] bytes;
         try
         {
-            bytes = await RemoteHttp.GetBytes(ReleaseUrl, AppReleases.MaxManifestBytes, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            bytes = await RemoteHttp.GetBytes(url, AppReleases.MaxManifestBytes, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException)
         {
-            return new CheckResult(CheckKind.Failed, ex.Message);
+            return (null, new CheckResult(CheckKind.Failed, ex.Message));
         }
         AppRelease r;
         try
@@ -266,9 +307,11 @@ internal sealed class AppUpdater
         }
         catch (JsonException)
         {
-            return new CheckResult(CheckKind.Refused, "update information is unreadable");
+            return (null, new CheckResult(CheckKind.Refused, "update information is unreadable"));
         }
-        return Evaluate(r);
+        if (r.Channel != channel)
+            return (null, new CheckResult(CheckKind.Refused, "the release file is for another update channel"));
+        return (r, null);
     }
 
     public CheckResult Evaluate(AppRelease r)
@@ -277,14 +320,20 @@ internal sealed class AppUpdater
             return new CheckResult(CheckKind.Manual, "A newer ChaosGate may be out. Download it from the release page.");
         if (AppReleases.Check(r, Keys) is { } bad)
             return new CheckResult(CheckKind.Refused, bad);
-        if (!PluginSignature.AllowedUrl(r.DownloadUrl))
+        if (!PluginSignature.AllowedUrl(r.DownloadUrl) || !AppReleases.DownloadFitsChannel(r))
             return new CheckResult(CheckKind.Refused, "download address is not allowed");
         if (AppReleases.Compare(r.Version, CurrentVersion) <= 0)
             return new CheckResult(CheckKind.UpToDate, "Up to date.", r);
         if (r.MinVersion.Length > 0 && AppReleases.Compare(CurrentVersion, r.MinVersion) < 0)
             return new CheckResult(CheckKind.Manual, $"ChaosGate {r.Version} is out. This version can't update to it; download it from the release page.", r);
-        return new CheckResult(CheckKind.Available, $"ChaosGate {r.Version} is available.", r);
+        return new CheckResult(CheckKind.Available, OfferText(r), r);
     }
+
+    /// <summary>A test version offered while test versions are off is dropped.</summary>
+    public static CheckResult ForSetting(CheckResult r, bool beta) =>
+        r.Kind == CheckKind.Available && r.Release != null && AppReleases.IsBeta(r.Release) && !beta ? new CheckResult(CheckKind.UpToDate, "Up to date.") : r;
+
+    public static string OfferText(AppRelease r) => $"ChaosGate {r.Version} is available" + (AppReleases.IsBeta(r) ? " (test version)." : ".");
 
     /// <summary>Downloads and checks the package, unpacked into data\update\new. Throws IOException with the reason.</summary>
     public async Task<string> DownloadAsync(AppRelease r)

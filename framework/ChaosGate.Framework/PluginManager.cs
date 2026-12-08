@@ -15,9 +15,14 @@ internal sealed class PluginState
     public bool RemoteSource { get; set; } = true;
     public string RemoteUrl { get; set; } = PluginManager.DefaultRemoteUrl;
     public bool AutoUpdateRemote { get; set; }
+    // "Receive testing versions", and the plugins opted in to them in their details.
+    public bool Testing { get; set; }
+    public List<string> TestingPlugins { get; set; } = new();
     public Dictionary<string, List<string>> Profiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     // Plugins that asked for texture swaps at the next start.
     public List<string> TextureSwap { get; set; } = new();
+    // Per plugin, textures it asked the overlay to prepare for live changes ("WxH exact|mask hash xK").
+    public Dictionary<string, List<string>> TextureKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 // Plugin assemblies load from memory into a collectible context, so their files stay unlocked and can be replaced
@@ -30,6 +35,8 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
 
     private readonly List<GameTexture> _textures = new();
     private bool _released;
+
+    internal bool Released { get { lock (_textures) return _released; } }
 
     // False once the plugin's textures were released: a worker that creates one after unload must dispose it.
     internal bool Track(GameTexture t)
@@ -77,6 +84,7 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
             t.Dispose();
         foreach (var s in swaps)
             s.Dispose();
+        TextPages.Release(this);
         return left.Length + swaps.Length;
     }
 
@@ -165,7 +173,9 @@ internal sealed class PluginEntry
 
     // Remote source state. Official means the files match a signed release.
     public bool Downloading => PluginManager.IsDownloading(InternalName);
-    public bool InstalledOfficial, AvailableOfficial;
+    public bool InstalledOfficial, AvailableOfficial, InstalledTesting;
+    // Both list entries for this plugin while the GitHub source is on; Remote is the one offered.
+    public RemotePlugin? StableRemote, TestingRemote;
     public string NotifiedRemote = "", TriedRemote = "";
 
     private PluginManifest? Signed => _remote is { Verified: true } r ? r.Manifest : null;
@@ -173,8 +183,8 @@ internal sealed class PluginEntry
     // Newest version the sources offer, accepted or not. A tie goes to the remote copy unless the local one matches it.
     public PluginManifest? Newest => Pick(_available, Signed, _ => true);
 
-    // Newest version this ChaosGate can load.
-    public PluginManifest? Offer => Pick(_available, Signed, m => PluginManager.Accepts(m.ApiLevel));
+    // Newest version this ChaosGate can load that is not revoked or held for this game version.
+    public PluginManifest? Offer => Pick(_available, Signed, m => PluginManager.Offerable(this, m));
 
     public bool OfferIsRemote => Offer is { } o && ReferenceEquals(o, Signed);
     public bool OfferOfficial => OfferIsRemote || (Offer != null && ReferenceEquals(Offer, _available) && AvailableOfficial);
@@ -208,13 +218,13 @@ internal static partial class PluginManager
 
 // Never reuse a level number: an older ChaosGate that accepted it would load a plugin it cannot run.
 #if CHAOSGATE_EXT
-    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10, 11, 12 };
 #else
-    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10, 11, 12 };
 #endif
 
     // First ChaosGate version that accepted each level. 2 and 4 are retired.
-    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5" };
+    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5", [11] = "0.8.6", [12] = "0.8.7" };
 
     public static bool Accepts(int level) => ApiLevels.Contains(level);
 
@@ -236,6 +246,7 @@ internal static partial class PluginManager
         LoadState();
         Directory.CreateDirectory(InstalledRoot);
         LoadOrigins();
+        LoadListCache();
         CleanDownloads();
         Rescan();
         // Versions published while the game was closed never raise a watcher event.
@@ -330,8 +341,12 @@ internal static partial class PluginManager
             Notifications.Add("Plugin update failed", $"{e.Display.Name} {to}: {e.InstallError ?? e.Error}", NotifyKind.Error);
     }
 
+    /// <summary>Grows with every rescan, so views can drop what they cached for folders that went away.</summary>
+    public static int ScanCount { get; private set; }
+
     public static void Rescan()
     {
+        ScanCount++;
         var installed = Scan(InstalledRoot);
         var available = State.LocalSource ? Scan(AvailableRoot) : new List<PluginManifest>();
         foreach (var e in Entries.Values)
@@ -339,14 +354,15 @@ internal static partial class PluginManager
             e.Installed = null;
             e.Available = null;
             e.Remote = null;
+            e.StableRemote = null;
+            e.TestingRemote = null;
         }
         foreach (var m in installed)
             Get(m.InternalName).Installed = m;
         foreach (var m in available)
             Get(m.InternalName).Available = m;
         if (RemoteActive)
-            foreach (var r in RemoteList.Values)
-                Get(r.Manifest.InternalName).Remote = r;
+            AssignRemote();
         foreach (var (key, e) in Entries.Where(kv => kv.Value.Installed == null && kv.Value.Available == null && kv.Value.Remote == null).ToList())
         {
             if (e.Loaded)
@@ -406,10 +422,17 @@ internal static partial class PluginManager
         source ??= e.Available;
         if (source == null)
             return false;
+        if (RevokedBy(source) is { } revoked)
+        {
+            e.InstallError = $"Not installed: version {source.Version} was revoked.";
+            Host.Log($"{source.InternalName} {source.Version}: not installed, revoked: {revoked.Reason}");
+            return false;
+        }
         var wasLoaded = e.Loaded;
         var ok = false;
         Unload(e);
-        // The new version asks again in Initialize if it still swaps textures.
+        // The new version asks again in Initialize if it still swaps textures. Key requests stay, so the overlay
+        // keeps preparing the texture across the update's restart.
         if (State.TextureSwap.RemoveAll(n => n.Equals(source.InternalName, StringComparison.OrdinalIgnoreCase)) > 0)
             SaveState();
         var target = Path.Combine(InstalledRoot, source.InternalName);
@@ -466,6 +489,7 @@ internal static partial class PluginManager
         Unload(e);
         State.Enabled.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         State.TextureSwap.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
+        State.TextureKeys.Remove(e.InternalName);
         SaveState();
         ForgetOrigin(e.InternalName);
         try
@@ -494,6 +518,8 @@ internal static partial class PluginManager
             Host.Log($"{m.InternalName}: not loaded, API level {m.ApiLevel} is not accepted");
             return;
         }
+        if (Held(e))
+            return;
         PluginLoadContext? alc = null;
         PluginContext? ctx = null;
         try
@@ -690,11 +716,17 @@ internal static partial class PluginManager
             var s = JsonSerializer.Deserialize<PluginState>(File.ReadAllText(StatePath), Json.Options) ?? new PluginState();
             s.Enabled = (s.Enabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TextureSwap = (s.TextureSwap ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
+            s.TestingPlugins = (s.TestingPlugins ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             var profiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var (name, list) in s.Profiles ?? new Dictionary<string, List<string>>())
                 if (list != null)
                     profiles[name] = list.Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.Profiles = profiles;
+            var keys = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, list) in s.TextureKeys ?? new Dictionary<string, List<string>>())
+                if (!string.IsNullOrEmpty(name) && list?.Where(t => !string.IsNullOrEmpty(t)).ToList() is { Count: > 0 } clean)
+                    keys[name] = clean;
+            s.TextureKeys = keys;
             State = s;
         }
         catch (Exception ex)

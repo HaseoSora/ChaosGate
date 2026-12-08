@@ -15,6 +15,9 @@ The game itself is updated by the official launcher's code, as before. ChaosGate
 - ChaosGate checks for a new version when it starts (never while the game runs). Open About to update, or turn on "Install automatically" in Settings. "Go back" restores the previous version.
 - Your settings, login and plugins are kept. If a new version does not start, ChaosGate puts the old one back.
 - Official plugins show OFFICIAL on their card. Plugins you add yourself show UNVERIFIED.
+- After a game update, official plugins made for the old game version wait for their update instead of loading. A broken plugin version can be revoked, and the overlay can be switched off for one game version. Both work offline from the last list ChaosGate saw.
+- New plugins and plugin updates can come out as testing versions first. Turn on "Receive testing versions" in Settings, then choose which plugins get them in their details. Testing copies show TESTING on their card.
+- Test versions of ChaosGate itself come only with "ChaosGate test versions" turned on.
 - Builds you make yourself never update themselves.
 
 ## Building

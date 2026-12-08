@@ -155,6 +155,11 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<uint, byte, byte> TexSwapEnable;
     public delegate* unmanaged<uint, TexSwapInfo*, byte> TexSwapInfo;
     public delegate* unmanaged<TexSwapKey*, void*, uint, uint, uint, byte*, uint> TexSwapAddScaled;
+    public delegate* unmanaged<uint, TexSwapShown*, byte> TexSwapShown;
+    public delegate* unmanaged<TexTextFont*, byte> TexTextFont;
+    public delegate* unmanaged<TexTextGlyphs*, byte> TexTextGlyphs;
+    public delegate* unmanaged<uint, uint, byte> TexTextMode;
+    public delegate* unmanaged<TexTextStats*, byte> TexTextStats;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -169,6 +174,12 @@ internal struct TexSwapInfo
 {
     public ulong Hits;
     public uint Enabled, LastFormat;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct TexSwapShown
+{
+    public uint Scale, Loaded, Pending, Flags;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -207,9 +218,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 15;
+    public const uint ApiVersion = 17;
 #else
-    public const uint ApiVersion = 14;
+    public const uint ApiVersion = 16;
 #endif
     public static NativeApi* Api;
     public static string ClientVersion() => new((sbyte*)Api->ClientVersion());

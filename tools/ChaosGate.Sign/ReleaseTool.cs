@@ -20,6 +20,7 @@ internal static class ReleaseTool
         public string Assembly { get; set; } = "";
         public string[] Tags { get; set; } = Array.Empty<string>();
         public int ApiLevel { get; set; } = 1;
+        public string[] Clients { get; set; } = Array.Empty<string>();
     }
 
     // Same bytes for the same files: sorted entries, fixed timestamps.
@@ -56,6 +57,9 @@ internal static class ReleaseTool
             throw new InvalidOperationException($"Version '{m.Version}' must be like 1.2.3");
         if (m.Assembly.Length == 0 || !File.Exists(Path.Combine(pluginDir, m.Assembly)))
             throw new InvalidOperationException($"{m.Assembly} is missing");
+        m.Clients ??= Array.Empty<string>();
+        if (m.Clients.Length > SignedLists.MaxClients || m.Clients.Any(c => c == null || !SignedLists.ValidClient(c)))
+            throw new InvalidOperationException("Clients must hold client versions like \"v0.1.720a\" or 64-hex exe hashes");
         Directory.CreateDirectory(outDir);
         var zipName = $"{m.InternalName}-{m.Version}.zip";
         var zipPath = Path.Combine(outDir, zipName);
@@ -73,10 +77,12 @@ internal static class ReleaseTool
             Description = m.Description ?? "",
             Changelog = m.Changelog ?? "",
             Tags = m.Tags ?? Array.Empty<string>(),
+            Clients = m.Clients,
             DownloadUrl = urlBase.TrimEnd('/') + "/" + zipName,
             Size = size,
             Sha256 = PluginSignature.FileSha256(zipPath),
             TreeSha256 = PluginSignature.TreeHash(pluginDir),
+            Released = SignedLists.Today(),
         };
         PluginSignature.Normalize(entry);
         if (!PluginSignature.AllowedUrl(entry.DownloadUrl))
@@ -90,10 +96,41 @@ internal static class ReleaseTool
             return new PluginRepo();
         var repo = JsonSerializer.Deserialize<PluginRepo>(File.ReadAllText(path), PluginSignature.Json) ?? new PluginRepo();
         repo.Plugins ??= new List<SignedPlugin>();
-        foreach (var p in repo.Plugins)
-            PluginSignature.Normalize(p);
+        repo.Plugins.RemoveAll(p => p == null);
+        if (repo.List != null)
+            SignedLists.Normalize(repo.List);
+        SignedLists.MarkTrack(repo);
         return repo;
     }
+
+    /// <summary>Next serial, current time, signature over the header and every entry. Run once per publish.</summary>
+    public static void Seal(PluginRepo repo, byte[] seed, bool testing = false)
+    {
+        if (repo.List != null && SignedLists.IsTesting(repo.List) != testing)
+            throw new InvalidOperationException(testing ? "this is the main plugin list, not the testing list" : "this is the testing plugin list; pass --track testing");
+        repo.List ??= new ListHeader { Track = testing ? SignedLists.Testing : null };
+        repo.List.Serial++;
+        repo.List.Generated = SignedLists.Now();
+        SignedLists.SignList(repo, seed);
+    }
+
+    /// <summary>Records a revocation (replacing an earlier one for the plugin) and drops the revoked entries, so older
+    /// ChaosGate versions stop offering them. Returns the dropped entries. Seal afterwards.</summary>
+    public static List<SignedPlugin> Revoke(PluginRepo repo, string name, string upTo, string reason)
+    {
+        var r = new Revocation { InternalName = name, UpTo = upTo.Equals(SignedLists.All, StringComparison.OrdinalIgnoreCase) ? SignedLists.All : upTo, Reason = reason.Trim() };
+        if (!SignedLists.ValidRevocation(r))
+            throw new ArgumentException($"revoke needs a plugin name, --upto with a version or \"all\", and a reason of 1 to {SignedLists.MaxReason} characters");
+        repo.List ??= new ListHeader();
+        repo.List.Revoked.RemoveAll(x => x.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase));
+        repo.List.Revoked.Add(r);
+        var dropped = repo.Plugins.Where(p => SignedLists.RevokedBy(repo.List, p.InternalName, p.Version) != null).ToList();
+        repo.Plugins.RemoveAll(dropped.Contains);
+        return dropped;
+    }
+
+    public static int Unrevoke(PluginRepo repo, string name) =>
+        repo.List?.Revoked.RemoveAll(x => x.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? 0;
 
     public static void SaveRepo(PluginRepo repo, string path)
     {
@@ -102,10 +139,112 @@ internal static class ReleaseTool
         File.Move(path + ".tmp", path, overwrite: true);
     }
 
+    /// <summary>Replaces the plugin's entry; the replaced entry and its history become the new entry's history.</summary>
     public static void Merge(PluginRepo repo, SignedPlugin entry)
     {
+        var prev = repo.Plugins.FirstOrDefault(p => p.InternalName.Equals(entry.InternalName, StringComparison.OrdinalIgnoreCase));
+        entry.History = CarryHistory(prev, entry);
         repo.Plugins.RemoveAll(p => p.InternalName.Equals(entry.InternalName, StringComparison.OrdinalIgnoreCase));
         repo.Plugins.Add(entry);
+    }
+
+    /// <summary>Earlier versions for entry: the previous entry (when lower) and its history, newest first, one per version.</summary>
+    public static List<PluginHistory>? CarryHistory(SignedPlugin? prev, SignedPlugin entry)
+    {
+        var all = new List<PluginHistory>();
+        if (prev != null)
+        {
+            all.Add(new PluginHistory { Version = prev.Version, Released = prev.Released ?? "", Changelog = ChangelogLine(prev.Changelog, prev.Version) });
+            all.AddRange(prev.History ?? new List<PluginHistory>());
+        }
+        all.AddRange(entry.History ?? new List<PluginHistory>());
+        var kept = new List<PluginHistory>();
+        foreach (var h in all.Where(h => PluginSignature.ValidVersion(h.Version) && SignedLists.CompareVersions(h.Version, entry.Version) < 0)
+                     .OrderByDescending(h => h.Version, Comparer<string>.Create(SignedLists.CompareVersions)))
+        {
+            if (kept.Count == SignedLists.MaxHistory)
+                break;
+            if (kept.Any(k => SignedLists.CompareVersions(k.Version, h.Version) == 0))
+                continue;
+            kept.Add(new PluginHistory
+            {
+                Version = h.Version,
+                Released = SignedLists.ValidDate(h.Released ?? "") ? h.Released! : "",
+                Changelog = Clip(h.Changelog ?? ""),
+            });
+        }
+        return kept.Count == 0 ? null : kept;
+    }
+
+    /// <summary>The changelog line for version ("0.13.5: text" gives "text"), else the first line.</summary>
+    public static string ChangelogLine(string changelog, string version)
+    {
+        var lines = changelog.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
+        var mine = lines.FirstOrDefault(l => l.StartsWith(version + ":", StringComparison.Ordinal));
+        return Clip(mine != null ? mine[(version.Length + 1)..].Trim() : lines.FirstOrDefault() ?? "");
+    }
+
+    private static string Clip(string s)
+    {
+        s = new string(s.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        return s.Length <= SignedLists.MaxHistoryLine ? s : s[..(SignedLists.MaxHistoryLine - 3)] + "...";
+    }
+
+    public static SignedPlugin? Find(PluginRepo repo, string name) =>
+        repo.Plugins.FirstOrDefault(p => p.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Refuses a testing entry that is not above the plugin's stable version.</summary>
+    public static void RequireAboveStable(PluginRepo stable, SignedPlugin entry)
+    {
+        if (Find(stable, entry.InternalName) is { } s && SignedLists.CompareVersions(entry.Version, s.Version) <= 0)
+            throw new InvalidOperationException($"{entry.InternalName} {entry.Version} is not above the stable version {s.Version}; testing versions must be higher");
+    }
+
+    /// <summary>Drops testing entries that a stable entry has caught up with. Returns them.</summary>
+    public static List<SignedPlugin> PruneBelowStable(PluginRepo testing, PluginRepo stable)
+    {
+        var dropped = testing.Plugins.Where(t => Find(stable, t.InternalName) is { } s && SignedLists.CompareVersions(t.Version, s.Version) <= 0).ToList();
+        testing.Plugins.RemoveAll(dropped.Contains);
+        return dropped;
+    }
+
+    /// <summary>Copies a tested entry into the stable list as it is (same zip and signature), dated today, with the stable history.
+    /// The testing list must be checked by the caller. Seal the stable list afterwards.</summary>
+    /// <summary>Moves a tested version into the main list: same zip and hashes, signed again under the main domain.</summary>
+    public static SignedPlugin Promote(PluginRepo stable, PluginRepo testing, string name, string version, byte[] seed)
+    {
+        var t = testing.Plugins.FirstOrDefault(p => p.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase) && p.Version == version)
+                ?? throw new InvalidOperationException($"{name} {version} is not in the testing list");
+        if (SignedLists.RevokedFor(t.InternalName, t.Version, stable.List, SignedLists.ReleasedIn(stable, name), testing.List) != null)
+            throw new InvalidOperationException($"{name} {version} is revoked");
+        if (Find(stable, name) is { } s && SignedLists.CompareVersions(version, s.Version) <= 0)
+            throw new InvalidOperationException($"{name} {version} is not above the stable version {s.Version}");
+        var entry = JsonSerializer.Deserialize<SignedPlugin>(JsonSerializer.Serialize(t, PluginSignature.Json), PluginSignature.Json)!;
+        PluginSignature.Normalize(entry);
+        entry.Track = null;
+        entry.History = null;
+        entry.Released = SignedLists.Today();
+        PluginSignature.Sign(entry, seed);
+        Merge(stable, entry);
+        return entry;
+    }
+
+    public static void RequireNotRevoked(PluginRepo? list, SignedPlugin entry, string what)
+    {
+        if (SignedLists.RevokedBy(list?.List, entry.InternalName, entry.Version) != null)
+            throw new InvalidOperationException($"{entry.InternalName} {entry.Version} is revoked in {what}; release a higher version");
+    }
+
+    /// <summary>Refuses a testing-list revocation aimed at a version the main list released, or at all versions of a plugin
+    /// the main list has, unless forced. Clients never apply a testing revocation to a released version.</summary>
+    public static void RequireTestingScope(PluginRepo? stable, string name, string upTo, bool force)
+    {
+        if (force || SignedLists.ReleasedIn(stable, name) is not { } released)
+            return;
+        if (upTo.Equals(SignedLists.All, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException($"{name} is in the main list; a testing revocation of all versions would also block every later testing version. Revoke up to a testing version, or pass --force yes");
+        if (released.Any(v => SignedLists.CompareVersions(v, upTo) == 0))
+            throw new InvalidOperationException($"{name} {upTo} was released in the main list; revoke it there, or pass --force yes");
     }
 
     /// <summary>Every problem found; empty when each entry is signed by a trusted key and its zip (when present) checks out.</summary>
@@ -114,6 +253,8 @@ internal static class ReleaseTool
         var problems = new List<string>();
         if (keys.Count == 0)
             problems.Add("no official keys are built in (run keygen with --keys-file, then rebuild)");
+        if (SignedLists.CheckList(repo, keys) is { } listBad)
+            problems.Add(listBad + (repo.List == null ? " (run seal)" : ""));
         foreach (var p in repo.Plugins)
         {
             var what = $"{p.InternalName} {p.Version}";

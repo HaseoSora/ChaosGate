@@ -11,10 +11,16 @@ internal static class Cli
     private const string Usage = """
         chaosgate-sign keygen [--key <file>] [--keys-file <OfficialKeys.cs>]
         chaosgate-sign pubkey [--key <file>]
-        chaosgate-sign pack --dir <plugin folder> --out <release folder> --url <download base> --manifest <pluginmaster.json> [--key <file>]
-        chaosgate-sign verify --manifest <pluginmaster.json> [--zips <release folder>]
-        chaosgate-sign app-pack --dir <package folder> --out <release folder> --url <download base> --notes-file <file> [--min-version <v>] [--key <file>]
+        chaosgate-sign pack --dir <plugin folder> --out <release folder> --url <download base> --manifest <list> [--track testing --stable <published pluginmaster.json>] [--testing <published pluginmaster-testing.json>] [--key <file>]
+        chaosgate-sign promote --manifest <pluginmaster.json> --from <published pluginmaster-testing.json> --name <plugin> --version <v> [--key <file>]
+        chaosgate-sign seal --manifest <list> [--track testing] [--key <file>]
+        chaosgate-sign revoke --manifest <list> --name <plugin> --upto <version|all> --reason <text> [--track testing --stable <published pluginmaster.json> [--force yes]] [--key <file>]
+        chaosgate-sign unrevoke --manifest <list> --name <plugin> [--track testing] [--key <file>]
+        chaosgate-sign verify --manifest <list> [--zips <release folder>]
+        chaosgate-sign app-pack --dir <package folder> --out <release folder> --url <download base> --notes-file <file> [--min-version <v>] [--safety-from <published chaosgate-release.json>] [--channel beta] [--stable-from <published chaosgate-release.json>] [--beta-from <published beta chaosgate-release.json>] [--key <file>]
         chaosgate-sign app-verify --manifest <chaosgate-release.json> [--zip <package zip>]
+        chaosgate-sign overlay-off --manifest <chaosgate-release.json> --client <version|exe sha256> --reason <text> [--key <file>]
+        chaosgate-sign overlay-on --manifest <chaosgate-release.json> --client <version|exe sha256> [--key <file>]
         chaosgate-sign backup --out <file> [--key <file>]
         chaosgate-sign restore --in <file> [--key <file>]
         """;
@@ -53,11 +59,34 @@ internal static class Cli
                     Console.WriteLine($"{Convert.ToBase64String(pub)}  key id {PluginSignature.KeyId(pub)}");
                     return 0;
                 case "pack":
-                    return Pack(Need(opt, "dir"), Need(opt, "out"), Need(opt, "url"), Need(opt, "manifest"), keyFile);
+                    return Pack(Need(opt, "dir"), Need(opt, "out"), Need(opt, "url"), Need(opt, "manifest"), Track(opt), opt.GetValueOrDefault("stable"),
+                        opt.GetValueOrDefault("testing"), keyFile);
+                case "promote":
+                    return Promote(Need(opt, "manifest"), Need(opt, "from"), Need(opt, "name"), Need(opt, "version"), keyFile);
+                case "seal":
+                    return EditList(Need(opt, "manifest"), keyFile, Track(opt), _ => { });
+                case "revoke":
+                    if (Track(opt))
+                        ReleaseTool.RequireTestingScope(CheckedList(Need(opt, "stable"), testing: false), Need(opt, "name"), Need(opt, "upto"), Force(opt));
+                    return EditList(Need(opt, "manifest"), keyFile, Track(opt), repo =>
+                    {
+                        foreach (var d in ReleaseTool.Revoke(repo, Need(opt, "name"), Need(opt, "upto"), Need(opt, "reason")))
+                            Console.WriteLine($"dropped {d.InternalName} {d.Version} from the list");
+                    });
+                case "unrevoke":
+                    return EditList(Need(opt, "manifest"), keyFile, Track(opt), repo =>
+                    {
+                        if (ReleaseTool.Unrevoke(repo, Need(opt, "name")) == 0)
+                            throw new InvalidOperationException(Need(opt, "name") + " is not revoked in this list");
+                    });
                 case "verify":
                     return Verify(Need(opt, "manifest"), opt.GetValueOrDefault("zips"));
                 case "app-pack":
-                    return AppPack(Need(opt, "dir"), Need(opt, "out"), Need(opt, "url"), Need(opt, "notes-file"), opt.GetValueOrDefault("min-version") ?? "", keyFile);
+                    return AppPack(Need(opt, "dir"), Need(opt, "out"), Need(opt, "url"), Need(opt, "notes-file"), opt.GetValueOrDefault("min-version") ?? "",
+                        opt.GetValueOrDefault("safety-from"), Channel(opt), opt.GetValueOrDefault("stable-from"), opt.GetValueOrDefault("beta-from"), keyFile);
+                case "overlay-off":
+                case "overlay-on":
+                    return OverlaySwitch(Need(opt, "manifest"), Need(opt, "client"), args[0] == "overlay-off", args[0] == "overlay-off" ? Need(opt, "reason") : "", keyFile);
                 case "app-verify":
                     return AppVerify(Need(opt, "manifest"), opt.GetValueOrDefault("zip"));
                 case "backup":
@@ -82,6 +111,30 @@ internal static class Cli
 
     private static string Need(Dictionary<string, string> opt, string name) =>
         opt.TryGetValue(name, out var v) ? v : throw new ArgumentException($"--{name} is required");
+
+    private static bool Track(Dictionary<string, string> opt) =>
+        opt.GetValueOrDefault("track") switch
+        {
+            null => false,
+            SignedLists.Testing => true,
+            var t => throw new ArgumentException($"--track must be {SignedLists.Testing}, not '{t}'"),
+        };
+
+    private static bool Force(Dictionary<string, string> opt) =>
+        opt.GetValueOrDefault("force") switch
+        {
+            null => false,
+            "yes" => true,
+            var f => throw new ArgumentException($"--force must be yes, not '{f}'"),
+        };
+
+    private static string? Channel(Dictionary<string, string> opt) =>
+        opt.GetValueOrDefault("channel") switch
+        {
+            null => null,
+            AppReleases.Beta => AppReleases.Beta,
+            var c => throw new ArgumentException($"--channel must be {AppReleases.Beta}, not '{c}'"),
+        };
 
     private static int Keygen(string keyFile, string? keysFile)
     {
@@ -110,8 +163,12 @@ internal static class Cli
         return 0;
     }
 
-    private static int Pack(string dir, string outDir, string url, string manifest, string keyFile)
+    private static int Pack(string dir, string outDir, string url, string manifest, bool testing, string? stableList, string? testingList, string keyFile)
     {
+        if (!testing && stableList != null)
+            throw new ArgumentException("--stable goes with --track testing");
+        if (testing && testingList != null)
+            throw new ArgumentException("--testing goes with a main-list pack");
         var seed = KeyStore.Load(keyFile);
         try
         {
@@ -119,11 +176,30 @@ internal static class Cli
             if (!OfficialKeys.Ed25519.Contains(pub))
                 throw new InvalidOperationException("this key is not in OfficialKeys.cs, so ChaosGate would refuse its signatures. Add it and rebuild.");
             var entry = ReleaseTool.Pack(dir, outDir, url);
+            entry.Track = testing ? SignedLists.Testing : null;
             PluginSignature.Sign(entry, seed);
             if (PluginSignature.Check(entry, OfficialKeys.Ed25519) is { } bad)
                 throw new InvalidOperationException("the new signature does not verify: " + bad);
             var repo = ReleaseTool.LoadRepo(manifest);
+            if (repo.List != null && SignedLists.IsTesting(repo.List) != testing)
+                throw new InvalidOperationException(testing ? manifest + " is the main list, not the testing list" : manifest + " is the testing list; pass --track testing");
+            if (testingList != null)
+                ReleaseTool.RequireNotRevoked(CheckedList(testingList, testing: true), entry, "the testing list");
+            if (SignedLists.RevokedBy(repo.List, entry.InternalName, entry.Version) != null)
+                throw new InvalidOperationException($"{entry.InternalName} {entry.Version} is revoked in this list; release a higher version");
+            PluginRepo? stable = null;
+            if (stableList != null)
+            {
+                stable = CheckedList(stableList, testing: false);
+                if (SignedLists.RevokedBy(stable?.List, entry.InternalName, entry.Version) != null)
+                    throw new InvalidOperationException($"{entry.InternalName} {entry.Version} is revoked in the main list; release a higher version");
+                if (stable != null)
+                    ReleaseTool.RequireAboveStable(stable, entry);
+            }
             ReleaseTool.Merge(repo, entry);
+            if (stable != null)
+                foreach (var d in ReleaseTool.PruneBelowStable(repo, stable))
+                    Console.WriteLine($"dropped {d.InternalName} {d.Version} from the testing list (the main list has it or a higher version)");
             ReleaseTool.SaveRepo(repo, manifest);
             Console.WriteLine($"{entry.InternalName} {entry.Version}: {Path.GetFileName(new Uri(entry.DownloadUrl).AbsolutePath)} {entry.Size} bytes sha256 {entry.Sha256}");
             return 0;
@@ -134,8 +210,113 @@ internal static class Cli
         }
     }
 
-    private static int AppPack(string dir, string outDir, string url, string notesFile, string minVersion, string keyFile)
+    // A published list given to the tool: null when the file is absent (nothing published yet), else it must verify.
+    private static PluginRepo? CheckedList(string path, bool testing)
     {
+        if (!File.Exists(path))
+            return null;
+        var repo = ReleaseTool.LoadRepo(path);
+        if (repo.List == null && !testing)
+        {
+            if (repo.Plugins.FirstOrDefault(p => PluginSignature.Check(p, OfficialKeys.Ed25519) != null) is { } bad)
+                throw new InvalidOperationException($"{path}: {bad.InternalName} {bad.Version} does not verify");
+            return repo;
+        }
+        if (SignedLists.CheckList(repo, OfficialKeys.Ed25519, testing) is { } listBad)
+            throw new InvalidOperationException($"{path}: {listBad}");
+        return repo;
+    }
+
+    private static int Promote(string manifest, string from, string name, string version, string keyFile)
+    {
+        var testing = CheckedList(from, testing: true) ?? throw new InvalidOperationException(from + " does not exist");
+        if (testing.Plugins.FirstOrDefault(p => p.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase) && p.Version == version) is { } t
+            && (PluginSignature.Check(t, OfficialKeys.Ed25519) ?? (PluginSignature.AllowedUrl(t.DownloadUrl) ? null : "download address is not allowed")) is { } bad)
+            throw new InvalidOperationException($"{name} {version} in the testing list: {bad}");
+        var repo = ReleaseTool.LoadRepo(manifest);
+        if (SignedLists.IsTesting(repo.List))
+            throw new InvalidOperationException(manifest + " is the testing list; promote writes into the main list");
+        var seed = OfficialSeed(keyFile);
+        SignedPlugin entry;
+        try
+        {
+            entry = ReleaseTool.Promote(repo, testing, name, version, seed);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+        }
+        if (PluginSignature.Check(entry, OfficialKeys.Ed25519) is { } sigBad)
+            throw new InvalidOperationException("the new signature does not verify: " + sigBad);
+        ReleaseTool.SaveRepo(repo, manifest);
+        Console.WriteLine($"{entry.InternalName} {entry.Version}: promoted from testing ({Path.GetFileName(new Uri(entry.DownloadUrl).AbsolutePath)}, already uploaded)");
+        return 0;
+    }
+
+    private static byte[] OfficialSeed(string keyFile)
+    {
+        if (OfficialKeys.Ed25519.Length == 0)
+            throw new InvalidOperationException("OfficialKeys.cs has no key. Run keygen first.");
+        var seed = KeyStore.Load(keyFile);
+        if (!OfficialKeys.Ed25519.Contains(Convert.ToBase64String(Ed25519.PublicKey(seed))))
+        {
+            CryptographicOperations.ZeroMemory(seed);
+            throw new InvalidOperationException("this key is not in OfficialKeys.cs, so ChaosGate would refuse its signatures. Add it and rebuild.");
+        }
+        return seed;
+    }
+
+    // Loads the list, applies the change, then bumps the serial and signs the header over every entry.
+    private static int EditList(string manifest, string keyFile, bool testing, Action<PluginRepo> change)
+    {
+        var seed = OfficialSeed(keyFile);
+        try
+        {
+            var repo = ReleaseTool.LoadRepo(manifest);
+            if (repo.List != null && SignedLists.IsTesting(repo.List) != testing)
+                throw new InvalidOperationException(testing ? "this is the main plugin list, not the testing list" : "this is the testing plugin list; pass --track testing");
+            change(repo);
+            ReleaseTool.Seal(repo, seed, testing);
+            if (SignedLists.CheckList(repo, OfficialKeys.Ed25519) is { } bad)
+                throw new InvalidOperationException("the list does not verify after signing: " + bad);
+            ReleaseTool.SaveRepo(repo, manifest);
+            Console.WriteLine($"{(testing ? "testing" : "plugin")} list serial {repo.List!.Serial}, {repo.Plugins.Count} plugin(s), {repo.List.Revoked.Count} revocation(s)");
+            return 0;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+        }
+    }
+
+    private static int OverlaySwitch(string manifest, string client, bool off, string reason, string keyFile)
+    {
+        var seed = OfficialSeed(keyFile);
+        try
+        {
+            var r = AppReleases.Parse(File.ReadAllBytes(manifest));
+            if (AppReleases.Check(r, OfficialKeys.Ed25519) is { } appBad)
+                throw new InvalidOperationException("the release file does not verify: " + appBad);
+            AppReleaseTool.PublishedSafety(manifest, OfficialKeys.Ed25519);
+            if (!AppReleaseTool.SetOverlayOff(r, client, off, reason))
+                throw new InvalidOperationException(off ? "nothing changed" : SignedLists.NormalizeClient(client) + " is not in the kill list");
+            AppReleaseTool.SealSafety(r.Safety!, seed);
+            File.WriteAllText(manifest + ".tmp", AppReleases.Serialize(r));
+            File.Move(manifest + ".tmp", manifest, overwrite: true);
+            Console.WriteLine($"overlay kill list serial {r.Safety!.Serial}: " + (r.Safety.OverlayOffForClients.Count == 0 ? "empty" : string.Join(", ", r.Safety.OverlayOffForClients.Select(b => b.Client))));
+            return 0;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+        }
+    }
+
+    private static int AppPack(string dir, string outDir, string url, string notesFile, string minVersion, string? safetyFrom, string? channel,
+        string? stableFrom, string? betaFrom, string keyFile)
+    {
+        if (channel != null && safetyFrom != null)
+            throw new ArgumentException("the overlay kill list is read from the main release only; leave out --safety-from for a test version");
         if (OfficialKeys.Ed25519.Length == 0)
             throw new InvalidOperationException("OfficialKeys.cs has no key, so no ChaosGate could check this release. Run keygen first.");
         var seed = KeyStore.Load(keyFile);
@@ -144,14 +325,17 @@ internal static class Cli
             var pub = Convert.ToBase64String(Ed25519.PublicKey(seed));
             if (!OfficialKeys.Ed25519.Contains(pub))
                 throw new InvalidOperationException("this key is not in OfficialKeys.cs, so ChaosGate would refuse its signatures. Add it and rebuild.");
-            var release = AppReleaseTool.Pack(dir, outDir, url, File.ReadAllText(notesFile).Trim(), minVersion);
+            var release = AppReleaseTool.Pack(dir, outDir, url, File.ReadAllText(notesFile).Trim(), minVersion, channel);
+            AppReleaseTool.RequireAbove(release, stableFrom, null, OfficialKeys.Ed25519);
+            AppReleaseTool.RequireAbove(release, betaFrom, AppReleases.Beta, OfficialKeys.Ed25519);
+            release.Safety = AppReleaseTool.PublishedSafety(safetyFrom, OfficialKeys.Ed25519);
             AppReleases.Sign(release, seed);
             if (AppReleases.Check(release, OfficialKeys.Ed25519) is { } bad)
                 throw new InvalidOperationException("the new signature does not verify: " + bad);
             var manifest = Path.Combine(outDir, AppReleases.ManifestName);
             File.WriteAllText(manifest + ".tmp", AppReleases.Serialize(release));
             File.Move(manifest + ".tmp", manifest, overwrite: true);
-            Console.WriteLine($"ChaosGate {release.Version}: {Path.GetFileName(new Uri(release.DownloadUrl).AbsolutePath)} {release.Size} bytes sha256 {release.Sha256}, {release.Files.Count} files");
+            Console.WriteLine($"ChaosGate {release.Version}{(release.Channel != null ? " (" + release.Channel + ")" : "")}: {Path.GetFileName(new Uri(release.DownloadUrl).AbsolutePath)} {release.Size} bytes sha256 {release.Sha256}, {release.Files.Count} files");
             return 0;
         }
         finally
@@ -177,7 +361,7 @@ internal static class Cli
         foreach (var p in problems)
             Console.Error.WriteLine("FAIL " + p);
         if (problems.Count == 0)
-            Console.WriteLine($"OK {repo.Plugins.Count} plugin(s) verified");
+            Console.WriteLine($"OK {(SignedLists.IsTesting(repo.List) ? "testing list" : "list")} serial {repo.List?.Serial}, {repo.Plugins.Count} plugin(s) verified");
         return problems.Count == 0 ? 0 : 1;
     }
 }

@@ -50,6 +50,7 @@ public sealed class MainForm : Form
     private readonly GateButton _loginForgetButton = new() { Text = "Forget" };
 
     private readonly AppUpdater _updater = LauncherUpdate.Create();
+    private readonly SafetyStore _safety = new(Path.Combine(LauncherSettings.HomeDir, "overlay-safety.json"), OfficialKeys.Ed25519);
     private readonly Label _updateLabel = new();
     private readonly GateButton _checkUpdateButton = new() { Text = "Check for updates" };
     private readonly GateButton _applyUpdateButton = new() { Text = "Update" };
@@ -58,6 +59,7 @@ public sealed class MainForm : Form
     private readonly GateButton _repairButton = new() { Text = "Repair" };
     private readonly GateCheck _updateCheckBox = new() { Text = "Check when ChaosGate starts" };
     private readonly GateCheck _updateAutoBox = new() { Text = "Install automatically" };
+    private readonly GateCheck _updateBetaBox = new() { Text = "ChaosGate test versions" };
     private AppRelease? _offer;
     private bool _checking;
     private bool _restarting;
@@ -91,14 +93,25 @@ public sealed class MainForm : Form
 
         BuildLayout();
         _needsRepair = _updater.NeedsRepair;
+        if (_safety.Load() is { } safetyProblem)
+            Program.Log("overlay kill list cache ignored: " + safetyProblem);
 
         _overlayCheck.Checked = _settings.OverlayEnabled;
         _closeCheck.Checked = _settings.CloseAfterLaunch;
         _autoLoginCheck.Checked = _settings.AutoLogin;
         _updateCheckBox.Checked = _settings.UpdateCheck;
         _updateAutoBox.Checked = _settings.UpdateAuto;
+        _updateBetaBox.Checked = _updater.Beta = _settings.UpdateBeta;
         _updateCheckBox.CheckedChanged += (_, _) => { _settings.UpdateCheck = _updateCheckBox.Checked; SaveSettings(); };
         _updateAutoBox.CheckedChanged += (_, _) => { _settings.UpdateAuto = _updateAutoBox.Checked; SaveSettings(); };
+        _updateBetaBox.CheckedChanged += async (_, _) =>
+        {
+            _settings.UpdateBeta = _updater.Beta = _updateBetaBox.Checked;
+            SaveSettings();
+            _offer = null;
+            UpdateUpdateRow($"Version {LauncherUpdate.Version}.");
+            await CheckUpdateAsync(startup: false);
+        };
         _overlayCheck.CheckedChanged += (_, _) => { _settings.OverlayEnabled = _overlayCheck.Checked; SaveSettings(); UpdateAll(); };
         _closeCheck.CheckedChanged += (_, _) => { _settings.CloseAfterLaunch = _closeCheck.Checked; SaveSettings(); };
         _autoLoginCheck.CheckedChanged += (_, _) => { _settings.AutoLogin = _autoLoginCheck.Checked; SaveSettings(); UpdateLoginLine(); };
@@ -146,6 +159,11 @@ public sealed class MainForm : Form
 #endif
             if (_updater.Enabled && _settings.UpdateCheck && !_running)
                 await CheckUpdateAsync(startup: true);
+            else if (!_updater.Enabled && _updater.CanFetch && _settings.UpdateCheck)
+            {
+                await _updater.CheckAsync();
+                ApplySafety();
+            }
         };
         Resize += (_, _) => UpdateAnimation();
         Activated += (_, _) => UpdateAnimation();
@@ -314,7 +332,7 @@ public sealed class MainForm : Form
         _loginForgetButton.Bounds = R(width - 88, 202, 88, 28);
         _loginForgetButton.Click += (_, _) => ForgetLogin();
 
-        page.Controls.Add(new SectionLabel("Folders") { Bounds = R(0, 240, width, 18) });
+        page.Controls.Add(new SectionLabel("Folders") { Bounds = R(0, 236, width, 18) });
         var fw = (width - 24) / 4;
         var folders = new (string Text, Func<string> Path, bool Create)[]
         {
@@ -326,18 +344,21 @@ public sealed class MainForm : Form
         for (var i = 0; i < folders.Length; i++)
         {
             var f = folders[i];
-            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 264, fw, 28) };
+            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 258, fw, 28) };
             b.Click += (_, _) => OpenFolder(f.Path(), f.Create);
             page.Controls.Add(b);
         }
 
-        page.Controls.Add(new SectionLabel("ChaosGate updates") { Bounds = R(0, 304, width, 18) });
-        _updateCheckBox.Bounds = R(0, 326, width / 2 + 20, 26);
-        _updateAutoBox.Bounds = R(width / 2 + 28, 326, width / 2 - 28, 26);
-        _updateCheckBox.Enabled = _updateAutoBox.Enabled = _updater.Enabled;
+        page.Controls.Add(new SectionLabel("ChaosGate updates") { Bounds = R(0, 296, width, 18) });
+        _updateCheckBox.Bounds = R(0, 316, width / 2 + 20, 26);
+        _updateAutoBox.Bounds = R(width / 2 + 28, 316, width / 2 - 28, 26);
+        _updateBetaBox.Bounds = R(0, 342, width / 2 + 20, 26);
+        _updateCheckBox.Enabled = _updateAutoBox.Enabled = _updateBetaBox.Enabled = _updater.Enabled;
+        _tips.SetToolTip(_updateBetaBox, "Also offers test versions of ChaosGate before they are released. They may have bugs. "
+                                         + "Turning this off keeps your version until a higher normal one comes out, or use Go back on the About page.");
 
         page.Controls.AddRange(new Control[] { _rootBox, _detectButton, _browseButton, _overlayCheck, _autoLoginCheck, _closeCheck,
-            _loginValue, _loginSetButton, _loginForgetButton, _updateCheckBox, _updateAutoBox });
+            _loginValue, _loginSetButton, _loginForgetButton, _updateCheckBox, _updateAutoBox, _updateBetaBox });
     }
 
     private void BuildAboutPage(Panel page)
@@ -443,7 +464,7 @@ public sealed class MainForm : Form
             using var bar = new SolidBrush(t.Accent);
             g.FillRectangle(bar, 1, h - foot + 1, (int)((w - 2) * Math.Clamp(_progress, 0, 100) / 100f), S(3));
         }
-        var version = "v" + (typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "");
+        var version = "v" + LauncherUpdate.Version;
         var vs = TextRenderer.MeasureText(version, Fonts.Mono);
         TextRenderer.DrawText(g, version, Fonts.Mono, new Point(w - vs.Width - S(12), h - foot + (foot - vs.Height) / 2), t.Dim);
         TextRenderer.DrawText(g, "> " + _status, Fonts.Mono, new Rectangle(S(12), h - foot, w - vs.Width - S(36), foot), _busy ? t.Accent2 : t.Fore,
@@ -748,8 +769,24 @@ public sealed class MainForm : Form
             _overlayRow.Set("Overlay files are missing next to ChaosGate.exe", Level.Bad);
         else if (!_install.BackendSupportsOverlay)
             _overlayRow.Set("Won't load with this renderer", Level.Warn);
+        else if (OverlayBlock() is { } block)
+            _overlayRow.Set(OverlayOffText(block), Level.Warn);
         else
             _overlayRow.Set($"Ready. {ToggleKeyName()} opens ChaosGate in game.", Level.Good);
+    }
+
+    // The signed kill list names game versions the overlay must not load on.
+    private ClientBlock? OverlayBlock() => SignedLists.OverlayOffFor(_safety.Current, _install.ClientVersion, () => _install.ClientSha256);
+
+    private string OverlayOffText(ClientBlock b) =>
+        _install.ClientVersion.Length > 0 ? $"Off for game version {_install.ClientVersion}: {b.Reason}" : "Off: " + b.Reason;
+
+    private void ApplySafety()
+    {
+        if (_safety.Accept(_updater.FetchedSafety) is { } problem)
+            Program.Log("overlay kill list: " + problem);
+        if (!IsDisposed)
+            UpdateOverlayLine();
     }
 
     private void UpdatePluginsLine()
@@ -831,14 +868,19 @@ public sealed class MainForm : Form
 
     private void Launch(bool direct)
     {
-        var overlay = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && _install.BackendSupportsOverlay;
+        var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && _install.BackendSupportsOverlay;
+        var block = wanted ? OverlayBlock() : null;
+        var overlay = wanted && block == null;
         var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists;
         try
         {
             using var p = direct
                 ? GameLauncher.StartDirect(_install, overlay, autoLogin)
                 : GameLauncher.StartThroughOfficialLauncher(_install, overlay, autoLogin);
-            SetStatus((direct ? "Game started" : "Official launcher started") + (overlay ? " with the overlay." : " without the overlay."));
+            SetStatus((direct ? "Game started" : "Official launcher started") + (overlay ? " with the overlay." : " without the overlay.")
+                      + (block != null ? " " + OverlayOffText(block) : ""));
+            if (block != null)
+                Program.Log($"overlay off for client {_install.ClientVersion}: {block.Reason}");
             if (_closeCheck.Checked)
             {
                 Close();
@@ -874,7 +916,7 @@ public sealed class MainForm : Form
         if (text != null)
             _updateLabel.Text = text;
         else if (_offer != null)
-            _updateLabel.Text = $"ChaosGate {_offer.Version} is available.";
+            _updateLabel.Text = AppUpdater.OfferText(_offer);
         else if (_updateLabel.Text.Length == 0)
             _updateLabel.Text = $"Version {LauncherUpdate.Version}. " + (_updater.DisabledReason ?? "");
         _updateLabel.ForeColor = _offer != null ? Accent : Dim;
@@ -889,6 +931,7 @@ public sealed class MainForm : Form
             return;
         _checking = true;
         UpdateUpdateRow("Checking for updates...");
+        var betaAtStart = _settings.UpdateBeta;
         CheckResult r;
         try
         {
@@ -900,6 +943,14 @@ public sealed class MainForm : Form
         }
         if (IsDisposed)
             return;
+        ApplySafety();
+        // The test-version setting changed while the check ran: its toggle could not start a check, so run it now.
+        if (_settings.UpdateBeta != betaAtStart)
+        {
+            await CheckUpdateAsync(startup);
+            return;
+        }
+        r = AppUpdater.ForSetting(r, _settings.UpdateBeta);
         _offer = r.Kind == CheckKind.Available ? r.Release : null;
         switch (r.Kind)
         {
@@ -931,7 +982,7 @@ public sealed class MainForm : Form
     {
         if (_offer == null)
             return;
-        using var dlg = new NotesForm($"ChaosGate {_offer.Version}\n\n{(_offer.Notes.Length > 0 ? _offer.Notes : "No notes.")}") { Text = "What's new" };
+        using var dlg = new NotesForm($"ChaosGate {_offer.Version}{(AppReleases.IsBeta(_offer) ? " (test version)" : "")}\n\n{(_offer.Notes.Length > 0 ? _offer.Notes : "No notes.")}") { Text = "What's new" };
         dlg.ShowDialog(this);
     }
 
@@ -948,6 +999,12 @@ public sealed class MainForm : Form
         var offer = _offer;
         if (offer == null || _busy || _checking)
             return;
+        if (AppReleases.IsBeta(offer) && !_settings.UpdateBeta)
+        {
+            _offer = null;
+            UpdateUpdateRow($"Version {LauncherUpdate.Version}.");
+            return;
+        }
         if (_running || GameRunning())
         {
             SetStatus("Close the game before updating ChaosGate.");

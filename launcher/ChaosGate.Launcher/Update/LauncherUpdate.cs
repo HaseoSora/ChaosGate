@@ -12,7 +12,7 @@ internal static class LauncherUpdate
     // Set when start-up recovery could not put the files back; updating stays blocked until Repair succeeds.
     public static string? RecoveryError { get; set; }
 
-    public static string Version { get; }= typeof(LauncherUpdate).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+    public static string Version { get; } = AppReleases.VersionText(typeof(LauncherUpdate).Assembly.GetName().Version);
 
     // Only packages made by publish.ps1 -Package/-ReleaseApp carry this mark; local builds never update themselves.
     public static bool OfficialBuild { get; } = typeof(LauncherUpdate).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
@@ -34,8 +34,8 @@ internal static class LauncherUpdate
     {
         try
         {
-            var disk = AssemblyName.GetAssemblyName(Path.Combine(LauncherSettings.AppDir, "ChaosGate.dll")).Version?.ToString(3);
-            return disk != null && disk != Version;
+            var disk = AssemblyName.GetAssemblyName(Path.Combine(LauncherSettings.AppDir, "ChaosGate.dll")).Version;
+            return disk != null && AppReleases.VersionText(disk) != Version;
         }
         catch (Exception ex)
         {

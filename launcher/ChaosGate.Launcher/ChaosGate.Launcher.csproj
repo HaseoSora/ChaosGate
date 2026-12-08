@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ChaosGate</AssemblyName>
     <RootNamespace>ChaosGate.Launcher</RootNamespace>
-    <Version>0.8.5</Version>
+    <Version>0.8.7</Version>
     <Product>ChaosGate</Product>
     <Description>Plugin launcher for the Re-Fragmented client</Description>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
@@ -22,6 +22,7 @@
   <ItemGroup>
     <Compile Include="..\..\framework\ChaosGate.Framework\Ed25519.cs" Link="Shared\Ed25519.cs" />
     <Compile Include="..\..\framework\ChaosGate.Framework\PluginSignature.cs" Link="Shared\PluginSignature.cs" />
+    <Compile Include="..\..\framework\ChaosGate.Framework\SignedLists.cs" Link="Shared\SignedLists.cs" />
     <Compile Include="..\..\framework\ChaosGate.Framework\RemoteHttp.cs" Link="Shared\RemoteHttp.cs" />
     <Compile Include="..\..\framework\ChaosGate.Framework\OfficialKeys.cs" Link="Shared\OfficialKeys.cs" />
   </ItemGroup>

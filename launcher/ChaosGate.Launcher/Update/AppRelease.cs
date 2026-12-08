@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace ChaosGate;
@@ -26,6 +27,12 @@ internal sealed class AppRelease
     public List<AppFile> Files { get; set; } = new();
     public string KeyId { get; set; } = "";
     public string Signature { get; set; } = "";
+    // Signed on its own, so it can change without a new release; older ChaosGate versions ignore it.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public SafetyList? Safety { get; set; }
+    // "beta" for a test version on the rolling beta release, absent for a normal release; it selects the signing domain.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Channel { get; set; }
 }
 
 // Signing and checking of ChaosGate releases. No launcher state, so the release tool and the tests share it.
@@ -38,8 +45,19 @@ internal static partial class AppReleases
     public const int MaxFiles = 512;
     public const int MaxNotes = 2000;
     public const string ManifestName = "chaosgate-release.json";
+    public const string Beta = "beta";
 
     private const string Domain = "chaosgate-app-1";
+    private const string BetaDomain = "chaosgate-app-beta-1";
+
+    public static bool IsBeta(AppRelease r) => r.Channel == Beta;
+
+    /// <summary>"0.8.7" for 0.8.7.0, "0.8.7.1" for a test version with a fourth part.</summary>
+    public static string VersionText(Version? v) => v == null ? "0.0.0" : v.Revision > 0 ? v.ToString(4) : v.ToString(3);
+
+    /// <summary>A test version downloads from the beta release only, and a normal release never from it.</summary>
+    public static bool DownloadFitsChannel(AppRelease r) =>
+        PluginSignature.TestAddress(r.DownloadUrl) || IsBeta(r) == PluginSignature.UnderTag(r.DownloadUrl, Beta);
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.\- ]{0,99}$")]
     private static partial Regex SegmentPattern();
@@ -84,7 +102,7 @@ internal static partial class AppReleases
         var inv = CultureInfo.InvariantCulture;
         var fields = new List<string>
         {
-            Domain, r.Format.ToString(inv), r.Version, r.MinVersion, r.Size.ToString(inv), r.Sha256, r.TreeSha256, r.Notes,
+            IsBeta(r) ? BetaDomain : Domain, r.Format.ToString(inv), r.Version, r.MinVersion, r.Size.ToString(inv), r.Sha256, r.TreeSha256, r.Notes,
             r.Files.Count.ToString(inv),
         };
         foreach (var f in r.Files)
@@ -109,6 +127,8 @@ internal static partial class AppReleases
         r.TreeSha256 ??= "";
         r.KeyId ??= "";
         r.Signature ??= "";
+        if (r.Channel == "")
+            r.Channel = null;
         r.Files = (r.Files ?? new List<AppFile>()).Where(f => f != null).ToList();
         foreach (var f in r.Files)
         {
@@ -138,6 +158,8 @@ internal static partial class AppReleases
     {
         if (r.Format != Format)
             return "unknown release format";
+        if (r.Channel is not (null or Beta))
+            return "unknown release channel";
         if (!PluginSignature.ValidVersion(r.Version))
             return "invalid version";
         if (r.MinVersion.Length > 0 && !PluginSignature.ValidVersion(r.MinVersion))

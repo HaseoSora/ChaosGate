@@ -11,6 +11,7 @@ public sealed class LauncherSettings
     public bool NoticeSeen { get; set; }
     public bool UpdateCheck { get; set; } = true;
     public bool UpdateAuto { get; set; }
+    public bool UpdateBeta { get; set; }
 
     public static string AppDir => AppContext.BaseDirectory;
     public static string HomeDir { get; } = ResolveHome();

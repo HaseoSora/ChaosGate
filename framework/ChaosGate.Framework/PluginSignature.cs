@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
 namespace ChaosGate;
@@ -21,13 +22,33 @@ internal sealed class SignedPlugin
     public long Size { get; set; }
     public string Sha256 { get; set; } = "";
     public string TreeSha256 { get; set; } = "";
+    // Covered by the list header's signature, not by Signature; plugin.json carries the same list.
+    public string[] Clients { get; set; } = Array.Empty<string>();
     public string KeyId { get; set; } = "";
     public string Signature { get; set; } = "";
+    // Released and History are covered by the list header's signature only, so an older ChaosGate still verifies the entry.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Released { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<PluginHistory>? History { get; set; }
+    // The list the entry belongs to; set from the list header when a list is read, kept in origin records. Picks the signing domain.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Track { get; set; }
+}
+
+/// <summary>An earlier version of a plugin, as kept in the list.</summary>
+internal sealed class PluginHistory
+{
+    public string Version { get; set; } = "";
+    public string Released { get; set; } = "";
+    public string Changelog { get; set; } = "";
 }
 
 internal sealed class PluginRepo
 {
     public int Format { get; set; } = 1;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ListHeader? List { get; set; }
     public List<SignedPlugin> Plugins { get; set; } = new();
 }
 
@@ -40,9 +61,12 @@ internal static partial class PluginSignature
     public const int MaxFiles = 256;
 
     private const string Domain = "chaosgate-plugin-1";
+    // Testing entries have their own domain, so one cannot be moved into the main list or back.
+    private const string TestingDomain = "chaosgate-plugin-testing-1";
 
     // Releases of this repository are the only start address; the asset hosts are allowed only as redirect targets.
-    public const string ReleaseHome = "github.com/marcovdss/ChaosGate/releases/";
+    public const string RepoHome = "github.com/marcovdss/ChaosGate/";
+    public const string ReleaseHome = RepoHome + "releases/";
 
     public static readonly string[] AssetHosts = { "objects.githubusercontent.com", "release-assets.githubusercontent.com" };
 
@@ -57,7 +81,7 @@ internal static partial class PluginSignature
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")]
     private static partial Regex NamePattern();
 
-    [GeneratedRegex(@"^\d{1,9}(\.\d{1,9}){1,3}$")]
+    [GeneratedRegex(@"^[0-9]{1,9}(\.[0-9]{1,9}){1,3}$")]
     private static partial Regex VersionPattern();
 
     [GeneratedRegex(@"^[0-9a-f]{64}$")]
@@ -94,6 +118,25 @@ internal static partial class PluginSignature
     public static bool AllowedHop(Uri u) =>
         AllowedUrl(u) || (PlainHttps(u) && AssetHosts.Contains(u.IdnHost, StringComparer.OrdinalIgnoreCase));
 
+    /// <summary>True when u is a start address under releases/download/tag/ of this repository. No test seam.</summary>
+    public static bool UnderTag(Uri u, string tag)
+    {
+        var prefix = ReleaseHome[ReleaseHome.IndexOf('/')..] + "download/" + tag + "/";
+        return AllowedUrl(u) && u.AbsolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && u.AbsolutePath.Length > prefix.Length;
+    }
+
+    public static bool UnderTag(string url, string tag) => Uri.TryCreate(url, UriKind.Absolute, out var u) && UnderTag(u, tag);
+
+    /// <summary>The local test server address; always false outside test builds.</summary>
+    public static bool TestAddress(string url)
+    {
+#if CHAOSGATE_TEST
+        return Uri.TryCreate(url, UriKind.Absolute, out var u) && TestAuthority(u);
+#else
+        return false;
+#endif
+    }
+
     private static bool PlainHttps(Uri u) => u.Scheme == Uri.UriSchemeHttps && u.IsDefaultPort && u.UserInfo.Length == 0;
 
 #if CHAOSGATE_TEST
@@ -115,7 +158,7 @@ internal static partial class PluginSignature
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         return LengthPrefixed(new[]
         {
-            Domain, p.InternalName, p.Name, p.Author, p.Version, p.ApiLevel.ToString(inv),
+            p.Track == SignedLists.Testing ? TestingDomain : Domain, p.InternalName, p.Name, p.Author, p.Version, p.ApiLevel.ToString(inv),
             p.Size.ToString(inv), p.Sha256, p.TreeSha256, p.Description, p.Changelog, p.Tags.Length.ToString(inv),
         }.Concat(p.Tags));
     }
@@ -144,11 +187,22 @@ internal static partial class PluginSignature
         p.Description ??= "";
         p.Changelog ??= "";
         p.Tags = (p.Tags ?? Array.Empty<string>()).Where(t => t != null).ToArray();
+        p.Clients = (p.Clients ?? Array.Empty<string>()).Where(c => c != null).ToArray();
         p.DownloadUrl ??= "";
         p.Sha256 ??= "";
         p.TreeSha256 ??= "";
         p.KeyId ??= "";
         p.Signature ??= "";
+        if (p.History != null)
+        {
+            p.History = p.History.Where(h => h != null).ToList();
+            foreach (var h in p.History)
+            {
+                h.Version ??= "";
+                h.Released ??= "";
+                h.Changelog ??= "";
+            }
+        }
     }
 
     public static void Sign(SignedPlugin p, byte[] seed)
@@ -321,11 +375,19 @@ internal static partial class PluginSignature
         var level = Prop(doc.RootElement, "ApiLevel") is { ValueKind: JsonValueKind.Number } l && l.TryGetInt32(out var lv) ? lv : 1;
         if (Str("InternalName") != p.InternalName || Str("Version") != p.Version || Str("Author") != p.Author || level != p.ApiLevel)
             return "plugin.json does not match the signed entry";
+        var clients = Prop(doc.RootElement, "Clients") is { ValueKind: JsonValueKind.Array } arr
+            ? arr.EnumerateArray().Select(c => c.ValueKind == JsonValueKind.String ? c.GetString() ?? "" : "?").ToArray()
+            : Array.Empty<string>();
+        if (!SameClients(clients, p.Clients))
+            return "plugin.json does not match the signed entry";
         var asm = Str("Assembly");
         if (asm.Length == 0 || asm.IndexOfAny(new[] { '/', '\\', ':' }) >= 0 || !File.Exists(Path.Combine(dir, asm)))
             return "the plugin assembly is missing";
         return null;
     }
+
+    public static bool SameClients(IEnumerable<string> a, IEnumerable<string> b) =>
+        a.Select(SignedLists.NormalizeClient).Order(StringComparer.Ordinal).SequenceEqual(b.Select(SignedLists.NormalizeClient).Order(StringComparer.Ordinal));
 
     private static JsonElement? Prop(JsonElement obj, string name)
     {

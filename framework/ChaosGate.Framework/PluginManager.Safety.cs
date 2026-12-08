@@ -1,0 +1,172 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+
+namespace ChaosGate;
+
+/// <summary>Why an installed plugin is not loaded.</summary>
+internal sealed record PluginHold(string Badge, bool Bad, string Text);
+
+// Revocations from the signed plugin list and the per-plugin game version gate.
+internal static partial class PluginManager
+{
+    public const string WaitingText = "Waiting for an update for this game version.";
+
+    private static ListStore? _listStore, _testingStore;
+    private static ClientBlock? _overlayOff;
+    private static string? _clientVersion, _clientSha;
+    private static readonly HashSet<string> HoldLogged = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> HeldNames = new(StringComparer.OrdinalIgnoreCase);
+
+    private static ListStore Lists => _listStore ??= new ListStore(Path.Combine(Host.HomeDir, "plugin-list.json"), OfficialKeys.Ed25519);
+    private static ListStore TestingLists => _testingStore ??= new ListStore(Path.Combine(Host.HomeDir, "plugin-list-testing.json"), OfficialKeys.Ed25519, testing: true);
+
+    public static ListHeader? ListHeader => Lists.Header;
+    public static ListHeader? TestingHeader => TestingLists.Header;
+
+    // The cached list is read in every build, so revocations hold offline and with the GitHub source off.
+    private static void LoadListCache()
+    {
+        foreach (var (store, what) in new[] { (Lists, "plugin list"), (TestingLists, "testing list") })
+        {
+            if (store.Load() is { } bad)
+                Host.Log($"cached {what} ignored: {bad}");
+            else if (store.Header is { } h && h.Revoked.Count > 0)
+                Host.Log($"{what} {h.Serial}: {h.Revoked.Count} revocation(s)");
+        }
+        LoadOverlaySafety();
+    }
+
+    // The launcher's saved kill list. Checked here too, because a game started from the official launcher skips the launcher's check.
+    private static void LoadOverlaySafety()
+    {
+        var store = new SafetyStore(Path.Combine(Host.HomeDir, "overlay-safety.json"), OfficialKeys.Ed25519);
+        if (store.Load() is { } bad)
+        {
+            Host.Log("overlay kill list ignored: " + bad);
+            return;
+        }
+        _overlayOff = SignedLists.OverlayOffFor(store.Current, ClientVersionText, ClientSha);
+        if (_overlayOff == null)
+            return;
+        Host.Log($"plugins off for client '{ClientVersionText}': {_overlayOff.Reason}");
+        Notifications.Add("Plugins are off", OverlayOffText, NotifyKind.Warning);
+    }
+
+    private static string OverlayOffText =>
+        (_overlayOff!.Client.Length == 0 ? "Plugins are off. " : "Plugins are off for this game version. ") + Sentence(_overlayOff.Reason);
+
+    /// <summary>The running client's file version, for example "v0.1.720a"; empty when unknown.</summary>
+    public static string ClientVersionText => _clientVersion ??= ReadClientVersion();
+
+    private static string ReadClientVersion()
+    {
+        try
+        {
+            return Environment.ProcessPath is { } exe ? FileVersionInfo.GetVersionInfo(exe).FileVersion?.Trim() ?? "" : "";
+        }
+        catch (Exception)
+        {
+            return "";
+        }
+    }
+
+    // Hashed only when a plugin names a client by hash.
+    private static string ClientSha()
+    {
+        if (_clientSha != null)
+            return _clientSha;
+        try
+        {
+            using var f = new FileStream(Environment.ProcessPath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            _clientSha = Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
+        }
+        catch (Exception)
+        {
+            _clientSha = "";
+        }
+        return _clientSha;
+    }
+
+    // Revocations apply to every copy; testing-list ones spare versions the main list released.
+    public static Revocation? RevokedBy(PluginManifest m) =>
+        SignedLists.RevokedFor(m.InternalName, m.Version, Lists.Header, SignedLists.ReleasedIn(Lists.Repo, m.InternalName), TestingLists.Header);
+
+    public static bool ForThisGame(PluginManifest m) => SignedLists.ClientMatches(m.Clients, ClientVersionText, ClientSha);
+
+    // Revoked copies are held whatever their source; the game version gate holds official copies only, so local work still loads.
+    public static PluginHold? HoldOf(PluginEntry e)
+    {
+        var m = e.Installed;
+        if (m == null)
+            return null;
+        if (_overlayOff != null)
+            return new PluginHold("PAUSED", false, OverlayOffText);
+        if (RevokedBy(m) is { } r)
+            return new PluginHold("REVOKED", true, "Revoked: " + Sentence(r.Reason));
+        return e.InstalledOfficial && !ForThisGame(m) ? new PluginHold("WAITING", false, WaitingText) : null;
+    }
+
+    public static bool Offerable(PluginEntry e, PluginManifest m) =>
+        Accepts(m.ApiLevel) && RevokedBy(m) == null && (ForThisGame(m) || !IsSignedCopy(e, m));
+
+    private static bool IsSignedCopy(PluginEntry e, PluginManifest m) =>
+        (e.Remote is { Verified: true } r && ReferenceEquals(r.Manifest, m)) || (ReferenceEquals(m, e.Available) && e.AvailableOfficial);
+
+    /// <summary>Completes a sentence that starts with "Version X" or "This plugin", without the final period.</summary>
+    public static string NotOffered(PluginEntry e, PluginManifest m) =>
+        RevokedBy(m) is { } r ? "was revoked: " + Sentence(r.Reason).TrimEnd('.')
+        : !Accepts(m.ApiLevel) ? Refusal(m.ApiLevel)
+        : "is waiting for an update for this game version";
+
+    private static string Sentence(string s) => s.TrimEnd().EndsWith('.') ? s.TrimEnd() : s.TrimEnd() + ".";
+
+    // Load refuses a held plugin; logged once per plugin, version and reason.
+    private static bool Held(PluginEntry e)
+    {
+        if (HoldOf(e) is not { } h)
+            return false;
+        if (HoldLogged.Add($"{e.InternalName} {e.Installed!.Version} {h.Text}"))
+            Host.Log($"{e.InternalName} {e.Installed.Version}: not loaded: {h.Text}");
+        return true;
+    }
+
+    // After every rescan: a plugin that became held (new revocation, or found to be official for another game version) stops;
+    // one whose hold was lifted loads again if it is switched on.
+    private static void SyncHolds()
+    {
+        foreach (var e in Entries.Values.ToList())
+        {
+            if (HoldOf(e) is not { } h)
+            {
+                if (HeldNames.Remove(e.InternalName) && !e.Loaded && e.Error == null && e.Installed != null && IsEnabled(e))
+                {
+                    Host.Log($"{e.InternalName} {e.Installed.Version}: no longer held, loading");
+                    Load(e);
+                }
+                continue;
+            }
+            HeldNames.Add(e.InternalName);
+            if (!e.Loaded)
+                continue;
+            Host.Log($"{e.InternalName} {e.Installed!.Version}: stopped: {h.Text}");
+            Unload(e);
+            Notifications.Add(h.Bad ? "Plugin revoked" : "Plugin paused", $"{e.Display.Name}: {h.Text}", NotifyKind.Error);
+        }
+    }
+
+    // Render thread. Null when taken, else why the fetched list was refused (older, or a different list with the same serial).
+    private static string? AcceptList(PluginRepo verified, byte[] raw, bool testing)
+    {
+        if ((testing ? TestingLists : Lists).Accept(verified, raw, out var saveError) is { } refused)
+            return refused;
+        if (saveError != null)
+            Host.Log((testing ? "testing" : "plugin") + " list cache not saved: " + saveError);
+        return null;
+    }
+
+    /// <summary>The signed entry for this name and version from the accepted lists (current or cached), for Released and History.</summary>
+    public static SignedPlugin? ListedEntry(PluginManifest m) =>
+        new[] { Lists.Repo, TestingLists.Repo }.Where(r => r != null)
+            .SelectMany(r => r!.Plugins)
+            .FirstOrDefault(p => p.InternalName.Equals(m.InternalName, StringComparison.OrdinalIgnoreCase) && p.Version == m.Version);
+}
