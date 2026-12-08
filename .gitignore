@@ -5,6 +5,7 @@ obj/
 dist/
 overlay/build/
 overlay/build-public/
+overlay/build-test/
 launcher/ChaosGate.Launcher/overlay/*.dll
 plugins/
 tests/

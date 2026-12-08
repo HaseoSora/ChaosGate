@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>ChaosGate</RootNamespace>
+    <AssemblyName>chaosgate-sign</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\framework\ChaosGate.Framework\Ed25519.cs" Link="Shared\Ed25519.cs" />
+    <Compile Include="..\..\framework\ChaosGate.Framework\PluginSignature.cs" Link="Shared\PluginSignature.cs" />
+    <Compile Include="..\..\framework\ChaosGate.Framework\OfficialKeys.cs" Link="Shared\OfficialKeys.cs" />
+    <Compile Include="..\..\launcher\ChaosGate.Launcher\Update\AppRelease.cs" Link="Shared\AppRelease.cs" />
+  </ItemGroup>
+
+</Project>

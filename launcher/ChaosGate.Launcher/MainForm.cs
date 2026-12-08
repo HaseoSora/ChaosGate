@@ -49,6 +49,22 @@ public sealed class MainForm : Form
     private readonly GateButton _loginSetButton = new() { Text = "Set..." };
     private readonly GateButton _loginForgetButton = new() { Text = "Forget" };
 
+    private readonly AppUpdater _updater = LauncherUpdate.Create();
+    private readonly Label _updateLabel = new();
+    private readonly GateButton _checkUpdateButton = new() { Text = "Check for updates" };
+    private readonly GateButton _applyUpdateButton = new() { Text = "Update" };
+    private readonly GateButton _updateNotesButton = new() { Text = "What's new" };
+    private readonly GateButton _goBackButton = new();
+    private readonly GateButton _repairButton = new() { Text = "Repair" };
+    private readonly GateCheck _updateCheckBox = new() { Text = "Check when ChaosGate starts" };
+    private readonly GateCheck _updateAutoBox = new() { Text = "Install automatically" };
+    private AppRelease? _offer;
+    private bool _checking;
+    private bool _restarting;
+    private bool _moving;
+    private bool _confirmFailed;
+    private bool _needsRepair;
+
     private readonly ToolTip _tips = new();
     private readonly System.Windows.Forms.Timer _watch = new() { Interval = 2000 };
     private string _status = "";
@@ -74,10 +90,15 @@ public sealed class MainForm : Form
         KeyPreview = true;
 
         BuildLayout();
+        _needsRepair = _updater.NeedsRepair;
 
         _overlayCheck.Checked = _settings.OverlayEnabled;
         _closeCheck.Checked = _settings.CloseAfterLaunch;
         _autoLoginCheck.Checked = _settings.AutoLogin;
+        _updateCheckBox.Checked = _settings.UpdateCheck;
+        _updateAutoBox.Checked = _settings.UpdateAuto;
+        _updateCheckBox.CheckedChanged += (_, _) => { _settings.UpdateCheck = _updateCheckBox.Checked; SaveSettings(); };
+        _updateAutoBox.CheckedChanged += (_, _) => { _settings.UpdateAuto = _updateAutoBox.Checked; SaveSettings(); };
         _overlayCheck.CheckedChanged += (_, _) => { _settings.OverlayEnabled = _overlayCheck.Checked; SaveSettings(); UpdateAll(); };
         _closeCheck.CheckedChanged += (_, _) => { _settings.CloseAfterLaunch = _closeCheck.Checked; SaveSettings(); };
         _autoLoginCheck.CheckedChanged += (_, _) => { _settings.AutoLogin = _autoLoginCheck.Checked; SaveSettings(); UpdateLoginLine(); };
@@ -85,6 +106,18 @@ public sealed class MainForm : Form
 
         Shown += async (_, _) =>
         {
+            // First thing: the previous launcher is waiting for this to keep the new version.
+            string? updateNote = null;
+            try { updateNote = _updater.ConfirmStarted(); }
+            catch (Exception ex)
+            {
+                Program.Log("update confirm: " + ex);
+                // Unconfirmed, the previous launcher will put the old files back: no game may start from here meanwhile.
+                var st = _updater.LoadState();
+                _confirmFailed = st.Phase == AppUpdater.Trial && AppReleases.Compare(st.To, LauncherUpdate.Version) == 0;
+                if (_confirmFailed)
+                    updateNote = "Could not record the update. Close ChaosGate and start it again.";
+            }
             UpdateAnimation();
             if (!InstallLocator.LooksValid(_settings.InstallRoot))
                 await DetectAsync(quiet: true);
@@ -96,11 +129,23 @@ public sealed class MainForm : Form
             await RefreshAsync();
             if (!_install.HasOfficialLauncher)
                 SetStatus("Choose your Re-Fragmented folder: the one that holds Re-Fragment Launcher.exe.");
+            else if (updateNote != null)
+                SetStatus(updateNote);
             if (!_settings.NoticeSeen)
             {
                 _settings.NoticeSeen = true;
                 SaveSettings();
             }
+            UpdateUpdateRow(updateNote);
+#if CHAOSGATE_TEST
+            if (Environment.GetEnvironmentVariable("CHAOSGATE_TEST_GOBACK") == "1" && _updater.HasPrevious)
+            {
+                await GoBackAsync(ask: false);
+                return;
+            }
+#endif
+            if (_updater.Enabled && _settings.UpdateCheck && !_running)
+                await CheckUpdateAsync(startup: true);
         };
         Resize += (_, _) => UpdateAnimation();
         Activated += (_, _) => UpdateAnimation();
@@ -108,6 +153,14 @@ public sealed class MainForm : Form
         _watch.Start();
         FormClosing += (_, e) =>
         {
+            if (_restarting)
+                return;
+            if (_moving)
+            {
+                e.Cancel = true;
+                SetStatus("ChaosGate is moving its files. Wait a moment.");
+                return;
+            }
             if (_busy && MessageBox.Show(this, "ChaosGate is still working (update or settings). Close anyway?", "ChaosGate",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                 e.Cancel = true;
@@ -278,8 +331,13 @@ public sealed class MainForm : Form
             page.Controls.Add(b);
         }
 
+        page.Controls.Add(new SectionLabel("ChaosGate updates") { Bounds = R(0, 304, width, 18) });
+        _updateCheckBox.Bounds = R(0, 326, width / 2 + 20, 26);
+        _updateAutoBox.Bounds = R(width / 2 + 28, 326, width / 2 - 28, 26);
+        _updateCheckBox.Enabled = _updateAutoBox.Enabled = _updater.Enabled;
+
         page.Controls.AddRange(new Control[] { _rootBox, _detectButton, _browseButton, _overlayCheck, _autoLoginCheck, _closeCheck,
-            _loginValue, _loginSetButton, _loginForgetButton });
+            _loginValue, _loginSetButton, _loginForgetButton, _updateCheckBox, _updateAutoBox });
     }
 
     private void BuildAboutPage(Panel page)
@@ -288,23 +346,40 @@ public sealed class MainForm : Form
         page.Controls.Add(new SectionLabel("ChaosGate") { Bounds = R(0, 0, width, 18) });
         page.Controls.Add(new Label
         {
-            Bounds = R(0, 24, width, 108),
+            Bounds = R(0, 24, width, 72),
             ForeColor = Fore,
             Text = "An unofficial, community-made launcher and plugin host for Re-Fragmented. It is not made by or affiliated with "
                  + "the Re-Fragmented team or the owners of .hack. Use it at your own risk, and follow the server's rules.",
         });
-        page.Controls.Add(new SectionLabel("What it does and doesn't do") { Bounds = R(0, 128, width, 18) });
+        page.Controls.Add(new SectionLabel("What it does and doesn't do") { Bounds = R(0, 100, width, 18) });
         page.Controls.Add(new Label
         {
-            Bounds = R(0, 152, width, 140),
+            Bounds = R(0, 124, width, 176),
             ForeColor = Dim,
             Text = "- Game files are never changed. The overlay is a Vulkan layer that only games started by ChaosGate load.\n"
-                 + "- Updates, settings and patch notes run the official launcher's own code, and only for launcher versions ChaosGate has checked.\n"
+                 + "- Game updates run the official launcher's own code, only for launcher versions ChaosGate has checked.\n"
+                 + "- ChaosGate and its official plugins update from GitHub. Your settings and login are kept.\n"
                  + "- Your login stays on this PC, encrypted for your Windows account, and is only typed into the game's login box.\n"
                  + "- Plugins follow the server's wishes: no automation, no hidden game information, nothing that replaces a game mechanic.",
         });
-        var version = typeof(MainForm).Assembly.GetName().Version?.ToString(3) ?? "";
-        page.Controls.Add(new Label { Bounds = R(0, 330, width, 20), ForeColor = Dim, Font = Fonts.Mono, Text = $"Version {version}" });
+        _updateLabel.Bounds = R(0, 304, width - 160, 28);
+        _updateLabel.AutoEllipsis = true;
+        _updateLabel.TextAlign = ContentAlignment.MiddleLeft;
+        _updateLabel.ForeColor = Dim;
+        _checkUpdateButton.Bounds = R(width - 150, 304, 150, 28);
+        _checkUpdateButton.Click += async (_, _) => await CheckUpdateAsync(startup: false);
+        _applyUpdateButton.Bounds = R(0, 338, 120, 28);
+        _applyUpdateButton.Click += async (_, _) => await ApplyUpdateAsync();
+        _updateNotesButton.Bounds = R(128, 338, 120, 28);
+        _updateNotesButton.Click += (_, _) => ShowUpdateNotes();
+        _goBackButton.Bounds = R(0, 338, 200, 28);
+        _goBackButton.Click += async (_, _) => await GoBackAsync();
+        _repairButton.Bounds = R(0, 338, 120, 28);
+        _repairButton.Click += async (_, _) => await RepairAsync();
+        _tips.SetToolTip(_repairButton, "Finishes putting back the files of an update that was cut short. ChaosGate may restart.");
+        _tips.SetToolTip(_checkUpdateButton, "Looks for a newer ChaosGate on GitHub. Your settings, login and plugins are kept.");
+        _tips.SetToolTip(_goBackButton, "Puts the version you had before the last update back. ChaosGate restarts.");
+        page.Controls.AddRange(new Control[] { _updateLabel, _checkUpdateButton, _applyUpdateButton, _updateNotesButton, _goBackButton, _repairButton });
     }
 
     private void SelectPage(int index)
@@ -739,13 +814,18 @@ public sealed class MainForm : Form
         var idle = !_busy && !_running;
         var ready = _install.HasOfficialLauncher;
         _browseButton.Enabled = _detectButton.Enabled = !_busy;
-        _playButton.Enabled = idle && ready;
+        // An unconfirmed or half-restored update may still move files: no game starts until it is settled.
+        var settled = !_confirmFailed && LauncherUpdate.RecoveryError == null && !_needsRepair;
+        _playButton.Enabled = idle && ready && settled;
         _playButton.Text = _running ? "IN GAME" : "PLAY";
-        _officialButton.Enabled = idle && ready;
+        _officialButton.Enabled = idle && ready && settled;
         _updateButton.Enabled = idle && ready && BridgeClient.Available;
         _settingsButton.Enabled = idle && ready && BridgeClient.Available;
         _notesButton.Enabled = !_busy && ready && BridgeClient.Available;
         _refreshButton.Enabled = !_busy;
+        _checkUpdateButton.Enabled = _updater.Enabled && !_busy && !_running && !_checking;
+        _applyUpdateButton.Enabled = _goBackButton.Enabled = idle && !_checking && !_confirmFailed;
+        _repairButton.Enabled = idle;
         _emblem.Mode = _busy ? GateMode.Busy : _running ? GateMode.Running : ready ? GateMode.Idle : GateMode.Offline;
     }
 
@@ -772,6 +852,250 @@ public sealed class MainForm : Form
             MessageBox.Show(this, ex.Message, "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         UpdateGameLine();
+    }
+
+    private void UpdateUpdateRow(string? text = null)
+    {
+        _needsRepair = _updater.NeedsRepair;
+        var repair = LauncherUpdate.RecoveryError != null || _needsRepair;
+        _repairButton.Visible = repair;
+        if (repair)
+        {
+            _applyUpdateButton.Visible = _updateNotesButton.Visible = _goBackButton.Visible = false;
+            _updateLabel.Text = "An update was not finished" + (LauncherUpdate.RecoveryError is { } why ? ": " + why : ".");
+            _updateLabel.ForeColor = T.Warn;
+            SetButtons();
+            return;
+        }
+        _applyUpdateButton.Visible = _updateNotesButton.Visible = _offer != null;
+        var back = _offer == null && _updater.Enabled && _updater.HasPrevious ? _updater.LoadState().Previous : "";
+        _goBackButton.Visible = back.Length > 0;
+        _goBackButton.Text = "Go back to " + back;
+        if (text != null)
+            _updateLabel.Text = text;
+        else if (_offer != null)
+            _updateLabel.Text = $"ChaosGate {_offer.Version} is available.";
+        else if (_updateLabel.Text.Length == 0)
+            _updateLabel.Text = $"Version {LauncherUpdate.Version}. " + (_updater.DisabledReason ?? "");
+        _updateLabel.ForeColor = _offer != null ? Accent : Dim;
+        if (!_updater.Enabled)
+            _tips.SetToolTip(_checkUpdateButton, _updater.DisabledReason);
+        SetButtons();
+    }
+
+    private async Task CheckUpdateAsync(bool startup)
+    {
+        if (_checking || !_updater.Enabled || _running || _confirmFailed || LauncherUpdate.RecoveryError != null || _needsRepair)
+            return;
+        _checking = true;
+        UpdateUpdateRow("Checking for updates...");
+        CheckResult r;
+        try
+        {
+            r = await _updater.CheckAsync();
+        }
+        finally
+        {
+            _checking = false;
+        }
+        if (IsDisposed)
+            return;
+        _offer = r.Kind == CheckKind.Available ? r.Release : null;
+        switch (r.Kind)
+        {
+            case CheckKind.UpToDate:
+                UpdateUpdateRow($"Version {LauncherUpdate.Version}. Up to date.");
+                break;
+            case CheckKind.Available:
+                UpdateUpdateRow();
+                var auto = startup && _settings.UpdateAuto && r.Release!.Version != _updater.LoadState().SkipAuto;
+                if (auto && !_busy && !_running)
+                {
+                    await ApplyUpdateAsync();
+                    return;
+                }
+                if (startup && !_busy)
+                    SetStatus($"ChaosGate {r.Release!.Version} is available. Open About to update.");
+                break;
+            case CheckKind.Manual:
+                UpdateUpdateRow(r.Message);
+                break;
+            default:
+                Program.Log($"update check: {r.Kind} {r.Message}");
+                UpdateUpdateRow((r.Kind == CheckKind.Refused ? "Update refused: " : "Update check failed: ") + r.Message);
+                break;
+        }
+    }
+
+    private void ShowUpdateNotes()
+    {
+        if (_offer == null)
+            return;
+        using var dlg = new NotesForm($"ChaosGate {_offer.Version}\n\n{(_offer.Notes.Length > 0 ? _offer.Notes : "No notes.")}") { Text = "What's new" };
+        dlg.ShowDialog(this);
+    }
+
+    private bool GameRunning()
+    {
+        var running = GameLauncher.FindRunningClients(_install);
+        foreach (var p in running)
+            p.Dispose();
+        return running.Length > 0;
+    }
+
+    private async Task ApplyUpdateAsync()
+    {
+        var offer = _offer;
+        if (offer == null || _busy || _checking)
+            return;
+        if (_running || GameRunning())
+        {
+            SetStatus("Close the game before updating ChaosGate.");
+            return;
+        }
+        SetBusy(true, $"Downloading ChaosGate {offer.Version}...");
+        try
+        {
+            var staging = await _updater.DownloadAsync(offer);
+            SetStatus($"Installing ChaosGate {offer.Version}...");
+            _moving = true;
+            await Task.Run(() => _updater.Apply(offer, staging, GameRunning));
+        }
+        catch (Exception ex)
+        {
+            Program.Log("update: " + ex);
+            SetBusy(false, ex.Message);
+            UpdateUpdateRow("Update failed: " + ex.Message);
+            return;
+        }
+        finally
+        {
+            _moving = false;
+        }
+        await RestartIntoNewVersionAsync(offer.Version);
+    }
+
+    // The new launcher confirms from its Shown handler; if it does not start, this process puts the old files back.
+    private async Task RestartIntoNewVersionAsync(string version)
+    {
+        SetStatus($"Starting ChaosGate {version}...");
+        _watch.Stop();
+        Hide();
+        Program.ReleaseInstance();
+        var ok = false;
+        try
+        {
+            ok = await _updater.RunTrialAsync(() => LauncherUpdate.StartLauncher(LauncherUpdate.UpdatedArg), TimeSpan.FromSeconds(60));
+        }
+        catch (Exception ex)
+        {
+            // The restore did not finish; the next start finishes it or offers Repair.
+            Program.Log("update trial: " + ex);
+        }
+        finally
+        {
+            try
+            {
+                if (!ok)
+                    LauncherUpdate.StartLauncher(LauncherUpdate.RestoredArg)?.Dispose();
+                else if (_updater.TrialStoppedAfterConfirm)
+                    LauncherUpdate.StartLauncher(LauncherUpdate.UpdatedArg)?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Program.Log("restart after update: " + ex);
+            }
+            _restarting = true;
+            Close();
+        }
+    }
+
+    private async Task GoBackAsync(bool ask = true)
+    {
+        var back = _updater.LoadState().Previous;
+        if (_busy || back.Length == 0)
+            return;
+        if (_running || GameRunning())
+        {
+            SetStatus("Close the game first.");
+            return;
+        }
+        if (ask && MessageBox.Show(this, $"Go back to ChaosGate {back}? ChaosGate restarts. Your settings, login and plugins are kept.", "ChaosGate",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+        SetBusy(true, $"Going back to ChaosGate {back}...");
+        _moving = true;
+        try
+        {
+            await Task.Run(() => _updater.RestorePrevious(GameRunning));
+        }
+        catch (Exception ex)
+        {
+            Program.Log("go back: " + ex);
+            SetBusy(false, ex.Message);
+            UpdateUpdateRow();
+            return;
+        }
+        finally
+        {
+            _moving = false;
+        }
+        RestartRestored();
+    }
+
+    private void RestartRestored()
+    {
+        _watch.Stop();
+        Hide();
+        Program.ReleaseInstance();
+        try
+        {
+            LauncherUpdate.StartLauncher(LauncherUpdate.RestoredArg)?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Program.Log("restart: " + ex);
+        }
+        _restarting = true;
+        Close();
+    }
+
+    private async Task RepairAsync()
+    {
+        if (_busy)
+            return;
+        if (_running || GameRunning())
+        {
+            SetStatus("Close the game first.");
+            return;
+        }
+        SetBusy(true, "Putting back the files of the unfinished update...");
+        _moving = true;
+        bool restart;
+        try
+        {
+            restart = await Task.Run(_updater.RecoverAtStartup);
+            LauncherUpdate.RecoveryError = null;
+        }
+        catch (Exception ex)
+        {
+            Program.Log("repair: " + ex);
+            LauncherUpdate.RecoveryError = ex.Message;
+            SetBusy(false, "Repair failed: " + ex.Message);
+            UpdateUpdateRow();
+            return;
+        }
+        finally
+        {
+            _moving = false;
+        }
+        if (restart)
+        {
+            RestartRestored();
+            return;
+        }
+        SetBusy(false, _updater.ConfirmStarted() ?? "Repaired.");
+        UpdateUpdateRow($"Version {LauncherUpdate.Version}.");
     }
 
     private void SaveSettings()

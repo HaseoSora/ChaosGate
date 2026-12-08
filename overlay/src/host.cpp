@@ -169,8 +169,11 @@ void Run()
     g_table.size = sizeof(g_table);
     rc = ((InitializeFn)entry)(api::Table(), &g_table);
     if (rc != 0 || !g_table.draw || !g_table.windowMessage) {
-        char msg[64];
-        snprintf(msg, sizeof(msg), "framework refused to start (%d)", rc);
+        char msg[96];
+        if (rc == 2)
+            snprintf(msg, sizeof(msg), "overlay and framework versions differ; publish both together");
+        else
+            snprintf(msg, sizeof(msg), "framework refused to start (%d)", rc);
         SetStatus(msg);
         return;
     }

@@ -11,6 +11,7 @@
 #include "imgui_impl_vulkan.h"
 #include "log.h"
 #include "overlay.h"
+#include "texswap.h"
 
 namespace {
 
@@ -18,7 +19,7 @@ template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(han
 
 #define CG_INSTANCE_FUNCS(X) \
     X(DestroyInstance) X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) \
-    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties)
+    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties)
 
 #define CG_DEVICE_FUNCS(X) \
     X(DestroyDevice) X(GetDeviceQueue) X(GetDeviceQueue2) X(DeviceWaitIdle) \
@@ -240,6 +241,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateDevice(VkPhysicalDevice physical, const 
     inst->GetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
     d->families.resize(n);
     inst->GetPhysicalDeviceQueueFamilyProperties(physical, &n, d->families.data());
+    VkPhysicalDeviceMemoryProperties memProps{};
+    if (inst->GetPhysicalDeviceMemoryProperties)
+        inst->GetPhysicalDeviceMemoryProperties(physical, &memProps);
+    cg::texswap::OnCreateDevice(Key(*out), *out, gdpa, d->props, memProps);
     {
         std::lock_guard<std::mutex> lk(g_mapLock);
         g_devices[Key(*out)] = d;
@@ -279,6 +284,7 @@ VKAPI_ATTR void VKAPI_CALL CG_DestroyDevice(VkDevice device, const VkAllocationC
         return;
     d->DeviceWaitIdle(device);
     cg::overlay::OnDeviceDestroyed(d);
+    cg::texswap::OnDestroyDevice(Key(device));
     for (SwapchainData* s : orphans) {
         DestroySwapchainResources(s);
         delete s;
@@ -665,6 +671,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetDeviceProcAddr(VkDevice device, c
     if (!strcmp(name, "vkGetDeviceProcAddr"))
         return (PFN_vkVoidFunction)&CG_GetDeviceProcAddr;
     if (PFN_vkVoidFunction f = DeviceHook(name))
+        return f;
+    if (!device)
+        return nullptr;
+    if (PFN_vkVoidFunction f = cg::texswap::DeviceHook(name, Key(device)))
         return f;
     DeviceData* d = FindDevice(Key(device));
     return d ? d->gdpa(device, name) : nullptr;

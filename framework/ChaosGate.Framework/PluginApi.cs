@@ -115,7 +115,7 @@ public sealed unsafe partial class GameInfo
 public enum DisplayState { Idle = 0, Locating = 1, Ready = 2, Unavailable = 3 }
 
 /// <summary>Everything a plugin gets from ChaosGate.</summary>
-public sealed class PluginContext
+public sealed partial class PluginContext
 {
     internal PluginContext(PluginManifest manifest)
     {

@@ -10,6 +10,7 @@
 #include "memory.h"
 #include "overlay.h"
 #include "textures.h"
+#include "texswap.h"
 #include "vkcommon.h"
 #ifdef CG_EXT
 #include "ext/ext.h"
@@ -325,6 +326,18 @@ void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4
         L(l)->AddImage(ImTextureRef((ImTextureID)id), V(a), V(b), V(uv0), V(uv1), U(tint));
 }
 
+static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) == sizeof(texswap::Info));
+int32_t TexSwapState() { return texswap::Current(); }
+uint32_t TexSwapAdd(const TexSwapKey* k, const void* rgba, uint32_t stride, const char* name)
+{
+    return k ? texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, k->width, k->height, stride, name) : 0;
+}
+uint32_t TexSwapAddScaled(const TexSwapKey* k, const void* rgba, uint32_t width, uint32_t height, uint32_t stride, const char* name)
+{
+    return texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, width, height, stride, name);
+}
+uint8_t TexSwapInfo_(uint32_t id, TexSwapInfo* out) { return texswap::GetInfo(id, reinterpret_cast<texswap::Info*>(out)); }
+
 const NativeApi kTable = {
     sizeof(NativeApi), kApiVersion,
     Log_, WindowHandle, ClientVersion, HomeDir_, MenuOpen, SetMenuOpen, DiagnosticsOpen, SetDiagnosticsOpen, GameFocused,
@@ -349,6 +362,8 @@ const NativeApi kTable = {
 #ifdef CG_EXT
     reinterpret_cast<void*>(&ext::CallBuffered),
 #endif
+    TexSwapState, TexSwapAdd, texswap::Remove, texswap::Enable, TexSwapInfo_,
+    TexSwapAddScaled,
 };
 
 } // namespace

@@ -6,14 +6,18 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 12;
+constexpr uint32_t kApiVersion = 15;
 #else
-constexpr uint32_t kApiVersion = 11;
+constexpr uint32_t kApiVersion = 14;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
 
 struct Vec2 { float x, y; };
+
+// Mirrors texswap::Key and texswap::Info.
+struct TexSwapKey { uint32_t width, height, format, match; uint64_t hash; };
+struct TexSwapInfo { uint64_t hits; uint32_t enabled, lastFormat; };
 struct Vec4 { float x, y, z, w; };
 
 struct StyleParams {
@@ -182,6 +186,17 @@ struct NativeApi {
 #ifdef CG_EXT
     void* ext0;
 #endif
+
+    // v13: texture swap at upload (texswap.h). State: 0 off, 1 log only, 2 on, 3 on with log.
+    int32_t (*texSwapState)();
+    uint32_t (*texSwapAdd)(const TexSwapKey* key, const void* rgba, uint32_t stride, const char* name);
+    void (*texSwapRemove)(uint32_t id);
+    uint8_t (*texSwapEnable)(uint32_t id, uint8_t on);
+    uint8_t (*texSwapInfo)(uint32_t id, TexSwapInfo* out);
+
+    // v14: art of width x height, the key's size or 2..8 times it on both sides (HD promotion).
+    uint32_t (*texSwapAddScaled)(const TexSwapKey* key, const void* rgba, uint32_t width, uint32_t height, uint32_t stride,
+                                 const char* name);
 };
 
 // Filled in by the framework's Initialize.

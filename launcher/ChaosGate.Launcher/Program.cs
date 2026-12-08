@@ -11,14 +11,41 @@ static class Program
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(nint hwnd, int cmd);
 
+    private static Mutex? _instance;
+
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
-        using var mutex = new Mutex(true, @"Local\ChaosGate.Launcher", out var first);
-        if (!first)
+        _instance = new Mutex(true, @"Local\ChaosGate.Launcher", out var first);
+        var restored = args.Contains(LauncherUpdate.RestoredArg);
+        var restoredAgain = args.Contains(LauncherUpdate.RestoredAgainArg);
+        var handoff = args.Contains(LauncherUpdate.UpdatedArg) || restored || restoredAgain;
+        if (!first && !(handoff && WaitForInstance()))
         {
             ActivateExisting();
             return;
+        }
+
+        try
+        {
+            var updater = LauncherUpdate.Create();
+            var restart = (updater.Enabled || updater.HasState) && updater.RecoverAtStartup();
+            // The restored launcher may itself be the version that was just moved out; one more start picks up the files on disk.
+            string? next = restoredAgain ? null
+                : !restored && restart ? LauncherUpdate.RestoredArg
+                : restored && LauncherUpdate.DiskVersionDiffers() ? LauncherUpdate.RestoredAgainArg
+                : null;
+            if (next != null)
+            {
+                ReleaseInstance();
+                LauncherUpdate.StartLauncher(next)?.Dispose();
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("update recovery: " + ex);
+            LauncherUpdate.RecoveryError = ex.Message;
         }
 
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
@@ -26,6 +53,33 @@ static class Program
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Crash(e.ExceptionObject as Exception, fatal: true);
         ApplicationConfiguration.Initialize();
         Application.Run(new MainForm());
+    }
+
+    // The previous launcher lets go of the instance lock just before it starts this one.
+    private static bool WaitForInstance()
+    {
+        try
+        {
+            return _instance!.WaitOne(TimeSpan.FromSeconds(15));
+        }
+        catch (AbandonedMutexException)
+        {
+            return true;
+        }
+    }
+
+    /// <summary>Lets another launcher start; call on the UI thread, which owns the lock.</summary>
+    public static void ReleaseInstance()
+    {
+        try
+        {
+            _instance?.ReleaseMutex();
+        }
+        catch (ApplicationException)
+        {
+        }
+        _instance?.Dispose();
+        _instance = null;
     }
 
     private static void ActivateExisting()

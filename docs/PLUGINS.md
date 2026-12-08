@@ -38,9 +38,9 @@ A plugin outside this repo can reference `framework\ChaosGate.Framework.dll` fro
 | `InternalName` | Unique id. Also the folder name and the settings folder name. |
 | `Name` | Name shown in the plugin manager. |
 | `Author`, `Description`, `Tags` | Shown in the plugin manager. |
-| `Version` | `major.minor.patch`. A higher version in `plugins-available` updates installed copies. |
+| `Version` | `major.minor.patch`. A higher version in `plugins-available` or in the official list updates installed copies. |
 | `Assembly` | The plugin's DLL file name. |
-| `ApiLevel` | `1` for the standard API (ChaosGate 0.4.0 or later), `3` when the plugin uses `context.Memory` (0.6.0 or later), `5` when it uses `Game.SetDisplay`, `7` when it uses `GameTexture` (both 0.8.0 or later), `9` when it uses `Draw.Polygon` or `Draw.Polyline` (0.8.4 or later). A ChaosGate that does not offer the level keeps the installed version and says the plugin needs a newer ChaosGate. |
+| `ApiLevel` | `1` for the standard API (ChaosGate 0.4.0 or later), `3` when the plugin uses `context.Memory` (0.6.0 or later), `5` when it uses `Game.SetDisplay`, `7` when it uses `GameTexture` (both 0.8.0 or later), `9` when it uses `Draw.Polygon` or `Draw.Polyline` (0.8.4 or later), `10` when it uses `TextureSwap` or `Png` (0.8.5 or later). A ChaosGate that does not offer the level keeps the installed version and says the plugin needs a newer ChaosGate. |
 | `Changelog` | Shown in the plugin manager. `\n` starts a new line. |
 
 ## Lifecycle and threads
@@ -82,6 +82,9 @@ The plugin class implements `IChaosPlugin`:
 - `Memory` (API level 3): memory access with signature scanning. Signatures can break on any client update.
 - `Game.SetDisplay(command)` (API level 5): changes a display setting live through the game's own console handler. Only these are accepted: `hdr on|off`, `exposure 0.5-2`, `ssao 0-1`, `shadow_distance 0-24000`, `distant_lod on|off`, `presentation_filter linear|nearest`, `deflicker on|off`. `Game.DisplayState` shows whether it is ready.
 - `GameTexture` (API level 7): `GameTexture.Create(width, height, rgba)` uploads 8-bit RGBA pixels (sRGB, straight alpha, up to 2048x2048) and `Draw.Image(texture, min, max, uv0, uv1, tint)` draws them. Create, `Update` and `Dispose` work from any thread; the image shows from the next frame. Textures a plugin does not dispose are freed when it unloads.
+- `TextureSwap` (API level 10): replaces one of the game's textures with plugin art when the game uploads it. `TextureSwap.RegisterPng(TextureKey.Parse("256x256 exact 31436ad0f1f1e4e3"), path)` takes the size and hash the overlay log prints with `[texswap] log=1`. The art shows from the texture's next upload; many textures upload once per session, so a change may need a game restart. Swaps must be on when the game starts; otherwise `Register` returns null. `Png.Decode` reads 8-bit PNGs into RGBA.
+- `RequestTextureSwap(true)` (API level 10) turns swaps on from the next game start, and `false` withdraws the request. Swaps stay on while any enabled plugin asks for them; disabling, updating or uninstalling the plugin withdraws its request, so ask again in `Initialize`. Call it on the render thread. It returns whether swaps will be on at the next start. Tell players that changes apply after restarting the game.
+- HD art for `TextureSwap`: art 2 to 8 times the texture's size on both sides (same layout scaled, at most 2048, e.g. 1024x1024 for a 256x256 atlas) is drawn from a larger GPU image of the overlay's own, so the game's UVs still land on the same cells. Pass it to `RegisterPng`, or to `Register(key, width, height, rgba)`. If the overlay cannot use it, the texture stays vanilla and the log says why.
 
 `IChaosPlugin.HasSettings`: return `true` to get a Settings button on the plugin's card. The button opens a window whose body is `DrawSettings()`.
 
@@ -93,4 +96,18 @@ The plugin class implements `IChaosPlugin`:
 
 ## Sharing a plugin
 
-Put the plugin folder (DLL plus `plugin.json`) in `plugins-available` of a ChaosGate install, and install it from the All plugins page. A plugin in its own files can use any license. See [LICENSE](../LICENSE).
+Put the plugin folder (DLL plus `plugin.json`) in `plugins-available` of a ChaosGate install, and install it from the All plugins page. Plugins from this folder show as UNVERIFIED unless their files match a signed official release. A plugin in its own files can use any license. See [LICENSE](../LICENSE).
+
+## Official plugins
+
+ChaosGate also installs official plugins from GitHub. It reads `pluginmaster.json` from the `plugins` release of this repo at startup and when you press Check for updates. Each entry is signed with the ChaosGate Ed25519 key; ChaosGate checks the signature, the zip's SHA-256 and every unpacked file before it installs anything. A plugin that fails a check is not installed, and its card says why. Verified plugins show an OFFICIAL badge.
+
+Updates from GitHub are announced, not installed, unless "Install official updates automatically" is on. Both sources can be switched off under Settings, General.
+
+Only HTTPS downloads from `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` and `raw.githubusercontent.com` are allowed. Downloads go to the ChaosGate data folder, never into the game folder.
+
+### Releasing (maintainers)
+
+1. Once: `dotnet run --project tools/ChaosGate.Sign -c Release -- keygen --keys-file framework/ChaosGate.Framework/OfficialKeys.cs`, then `backup --out <file>`. The private key stays in `%USERPROFILE%\.chaosgate-signing`, protected for the current Windows user. Ship a ChaosGate build with the new key before releasing plugins with it.
+2. Bump the plugin's `Version`, then `publish.ps1 -Release -Plugins Name1,Name2 -LauncherConfig <install>\Data\launcher.json`. It builds the plugins without private code, checks them for private strings, signs them and updates `dist/plugin-release/pluginmaster.json`.
+3. Upload the zips, then `pluginmaster.json`, to the `plugins` release with the `gh` commands it prints.

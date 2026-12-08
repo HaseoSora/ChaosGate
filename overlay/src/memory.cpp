@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "log.h"
+#include "safemem.h"
 
 #ifndef PAGE_EXECUTE_WRITECOPY
 #define PAGE_EXECUTE_WRITECOPY 0x80
@@ -48,18 +49,7 @@ std::unordered_map<std::string, uint64_t> g_sigCache;
 std::unordered_map<std::string, uint64_t> g_sigFailedAt; // tick when the last scan came up empty
 
 // Reads memory that may be unmapped at any time. Returns bytes copied; faults are contained.
-size_t CopyChunk(uint8_t* dst, const uint8_t* src, size_t n)
-{
-    __try
-    {
-        memcpy(dst, src, n);
-        return n;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        return 0;
-    }
-}
+size_t CopyChunk(uint8_t* dst, const uint8_t* src, size_t n) { return safemem::Copy(dst, src, n) ? n : 0; }
 
 bool ReadableProtect(DWORD protect)
 {

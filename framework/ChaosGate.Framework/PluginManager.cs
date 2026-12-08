@@ -11,7 +11,13 @@ internal sealed class PluginState
     public List<string> Enabled { get; set; } = new();
     public bool AutoUpdate { get; set; } = true;
     public bool HotReload { get; set; } = true;
+    public bool LocalSource { get; set; } = true;
+    public bool RemoteSource { get; set; } = true;
+    public string RemoteUrl { get; set; } = PluginManager.DefaultRemoteUrl;
+    public bool AutoUpdateRemote { get; set; }
     public Dictionary<string, List<string>> Profiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    // Plugins that asked for texture swaps at the next start.
+    public List<string> TextureSwap { get; set; } = new();
 }
 
 // Plugin assemblies load from memory into a collectible context, so their files stay unlocked and can be replaced
@@ -39,19 +45,39 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
 
     internal void Forget(GameTexture t) { lock (_textures) _textures.Remove(t); }
 
+    private readonly List<TextureSwap> _swaps = new();
+
+    internal bool Track(TextureSwap s)
+    {
+        lock (_textures)
+        {
+            if (_released)
+                return false;
+            _swaps.Add(s);
+            return true;
+        }
+    }
+
+    internal void Forget(TextureSwap s) { lock (_textures) _swaps.Remove(s); }
+
     // Frees what the plugin did not dispose; returns how many were left.
     internal int ReleaseTextures()
     {
         GameTexture[] left;
+        TextureSwap[] swaps;
         lock (_textures)
         {
             _released = true;
             left = _textures.ToArray();
             _textures.Clear();
+            swaps = _swaps.ToArray();
+            _swaps.Clear();
         }
         foreach (var t in left)
             t.Dispose();
-        return left.Length;
+        foreach (var s in swaps)
+            s.Dispose();
+        return left.Length + swaps.Length;
     }
 
     protected override Assembly? Load(AssemblyName name)
@@ -110,12 +136,14 @@ internal sealed record RetiredPlugin(string Name, IChaosPlugin Instance, PluginC
 internal sealed class PluginEntry
 {
     private PluginManifest? _installed, _available, _last;
+    private RemotePlugin? _remote;
 
     public PluginManifest? Installed { get => _installed; set { _installed = value; _last = value ?? _last; } }
     public PluginManifest? Available { get => _available; set { _available = value; _last = value ?? _last; } }
+    public RemotePlugin? Remote { get => _remote; set { _remote = value; _last = value?.Manifest ?? _last; } }
 
     // Falls back to the last manifest seen, so a plugin whose folder vanished can still be named and unloaded.
-    public PluginManifest Display => _installed ?? _available ?? _last!;
+    public PluginManifest Display => _installed ?? Offer ?? _available ?? _remote?.Manifest ?? _last!;
     public string InternalName => Display.InternalName;
 
     public PluginLoadContext? Context;
@@ -134,12 +162,41 @@ internal sealed class PluginEntry
     public bool StackWarned;
 
     public bool Loaded => Instance != null;
-    private bool Newer => Installed != null && Available != null && Available.ParsedVersion > Installed.ParsedVersion;
-    public bool UpdateAvailable => Newer && PluginManager.Accepts(Available!.ApiLevel);
-    public bool UpdateBlocked => Newer && !PluginManager.Accepts(Available!.ApiLevel);
+
+    // Remote source state. Official means the files match a signed release.
+    public bool Downloading => PluginManager.IsDownloading(InternalName);
+    public bool InstalledOfficial, AvailableOfficial;
+    public string NotifiedRemote = "", TriedRemote = "";
+
+    private PluginManifest? Signed => _remote is { Verified: true } r ? r.Manifest : null;
+
+    // Newest version the sources offer, accepted or not. A tie goes to the remote copy unless the local one matches it.
+    public PluginManifest? Newest => Pick(_available, Signed, _ => true);
+
+    // Newest version this ChaosGate can load.
+    public PluginManifest? Offer => Pick(_available, Signed, m => PluginManager.Accepts(m.ApiLevel));
+
+    public bool OfferIsRemote => Offer is { } o && ReferenceEquals(o, Signed);
+    public bool OfferOfficial => OfferIsRemote || (Offer != null && ReferenceEquals(Offer, _available) && AvailableOfficial);
+
+    private PluginManifest? Pick(PluginManifest? local, PluginManifest? remote, Func<PluginManifest, bool> ok)
+    {
+        if (local != null && !ok(local))
+            local = null;
+        if (remote != null && !ok(remote))
+            remote = null;
+        if (local == null || remote == null)
+            return local ?? remote;
+        if (local.ParsedVersion == remote.ParsedVersion)
+            return AvailableOfficial ? local : remote;
+        return local.ParsedVersion > remote.ParsedVersion ? local : remote;
+    }
+
+    public bool UpdateAvailable => Installed != null && Offer != null && Offer.ParsedVersion > Installed.ParsedVersion;
+    public bool UpdateBlocked => Installed != null && !UpdateAvailable && Newest is { } n && n.ParsedVersion > Installed.ParsedVersion;
 }
 
-internal static class PluginManager
+internal static partial class PluginManager
 {
     private static readonly object Gate = new();
     private static readonly List<FileSystemWatcher> Watchers = new();
@@ -151,13 +208,13 @@ internal static class PluginManager
 
 // Never reuse a level number: an older ChaosGate that accepted it would load a plugin it cannot run.
 #if CHAOSGATE_EXT
-    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10 };
 #else
-    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10 };
 #endif
 
     // First ChaosGate version that accepted each level. 2 and 4 are retired.
-    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4" };
+    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5" };
 
     public static bool Accepts(int level) => ApiLevels.Contains(level);
 
@@ -175,13 +232,16 @@ internal static class PluginManager
 
     public static void Start()
     {
+        _renderThread = Environment.CurrentManagedThreadId;
         LoadState();
         Directory.CreateDirectory(InstalledRoot);
+        LoadOrigins();
+        CleanDownloads();
         Rescan();
         // Versions published while the game was closed never raise a watcher event.
         var attempted = new HashSet<PluginEntry>();
         if (State.AutoUpdate)
-            foreach (var e in Entries.Values.Where(e => e.UpdateAvailable).ToList())
+            foreach (var e in Entries.Values.Where(e => e.UpdateAvailable && !e.OfferIsRemote).ToList())
             {
                 attempted.Add(e);
                 AutoUpdate(e);
@@ -190,6 +250,8 @@ internal static class PluginManager
             Load(e);
         Watch(InstalledRoot);
         Watch(AvailableRoot);
+        if (RemoteActive)
+            CheckForUpdates();
     }
 
     private static void Watch(string root)
@@ -224,16 +286,18 @@ internal static class PluginManager
     // Render thread, once per frame. Waits for writes to settle before acting.
     public static void Tick()
     {
+        TickRemote();
         var since = Interlocked.Read(ref _dirtySince);
         if (since == 0 || Environment.TickCount64 - since < 1000)
             return;
         Interlocked.CompareExchange(ref _dirtySince, 0, since);
+        TreeCache.Clear();
         Rescan();
         foreach (var e in Entries.Values.ToList())
         {
             // A failed update (for example one copied while its files were still being written) is retried
             // only once the plugin source changes again.
-            if (State.AutoUpdate && e.Available != null && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
+            if (State.AutoUpdate && e.Available != null && !e.OfferIsRemote && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
                 && Hash(e.Available) != e.TriedAvailableHash)
             {
                 AutoUpdate(e);
@@ -269,17 +333,21 @@ internal static class PluginManager
     public static void Rescan()
     {
         var installed = Scan(InstalledRoot);
-        var available = Scan(AvailableRoot);
+        var available = State.LocalSource ? Scan(AvailableRoot) : new List<PluginManifest>();
         foreach (var e in Entries.Values)
         {
             e.Installed = null;
             e.Available = null;
+            e.Remote = null;
         }
         foreach (var m in installed)
             Get(m.InternalName).Installed = m;
         foreach (var m in available)
             Get(m.InternalName).Available = m;
-        foreach (var (key, e) in Entries.Where(kv => kv.Value.Installed == null && kv.Value.Available == null).ToList())
+        if (RemoteActive)
+            foreach (var r in RemoteList.Values)
+                Get(r.Manifest.InternalName).Remote = r;
+        foreach (var (key, e) in Entries.Where(kv => kv.Value.Installed == null && kv.Value.Available == null && kv.Value.Remote == null).ToList())
         {
             if (e.Loaded)
             {
@@ -288,6 +356,8 @@ internal static class PluginManager
             }
             Entries.Remove(key);
         }
+        UpdateOfficial();
+        SyncTextureSwap();
     }
 
     private static PluginEntry Get(string name)
@@ -317,6 +387,7 @@ internal static class PluginManager
         if (enabled)
             State.Enabled.Add(e.InternalName);
         SaveState();
+        SyncTextureSwap();
         if (enabled)
         {
             if (!e.Loaded)
@@ -330,14 +401,18 @@ internal static class PluginManager
     }
 
     // True when the plugin source was copied in. Copy errors go to InstallError, load errors to Error.
-    public static bool Install(PluginEntry e)
+    public static bool Install(PluginEntry e, PluginManifest? source = null)
     {
-        if (e.Available == null)
+        source ??= e.Available;
+        if (source == null)
             return false;
         var wasLoaded = e.Loaded;
         var ok = false;
         Unload(e);
-        var target = Path.Combine(InstalledRoot, e.Available.InternalName);
+        // The new version asks again in Initialize if it still swaps textures.
+        if (State.TextureSwap.RemoveAll(n => n.Equals(source.InternalName, StringComparison.OrdinalIgnoreCase)) > 0)
+            SaveState();
+        var target = Path.Combine(InstalledRoot, source.InternalName);
         try
         {
             var staging = target + ".new";
@@ -346,7 +421,7 @@ internal static class PluginManager
                 Directory.Delete(staging, true);
             if (Directory.Exists(old))
                 Directory.Delete(old, true);
-            CopyDirectory(e.Available.Directory, staging);
+            CopyDirectory(source.Directory, staging);
             var hadTarget = Directory.Exists(target);
             if (hadTarget)
                 Directory.Move(target, old);
@@ -378,6 +453,7 @@ internal static class PluginManager
             e.InstallError = "Install failed: " + ex.Message;
             Host.Log($"{e.InternalName}: {e.InstallError}");
         }
+        TreeCache.Clear();
         Rescan();
         if (e.Installed != null && (wasLoaded || IsEnabled(e)))
             Load(e);
@@ -389,7 +465,9 @@ internal static class PluginManager
         e.SettingsOpen = false;
         Unload(e);
         State.Enabled.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
+        State.TextureSwap.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         SaveState();
+        ForgetOrigin(e.InternalName);
         try
         {
             if (e.Installed != null)
@@ -420,7 +498,7 @@ internal static class PluginManager
         PluginContext? ctx = null;
         try
         {
-            alc = new PluginLoadContext("plugin:" + m.InternalName, m.Directory);
+            alc = new PluginLoadContext(ContextPrefix + m.InternalName, m.Directory);
             var asm = alc.LoadBytes(Path.Combine(m.Directory, m.Assembly));
             var type = asm.GetExportedTypes().FirstOrDefault(t => typeof(IChaosPlugin).IsAssignableFrom(t) && !t.IsAbstract)
                        ?? throw new InvalidOperationException("no public IChaosPlugin type");
@@ -434,6 +512,7 @@ internal static class PluginManager
             e.Error = null;
             e.StackWarned = false;
             Host.Log($"loaded {m.InternalName} {m.Version}");
+            SyncTextureSwap();
         }
         catch (Exception ex)
         {
@@ -442,6 +521,7 @@ internal static class PluginManager
             e.Error = (ex is TargetInvocationException { InnerException: { } inner } ? inner : ex).Message;
             Host.Log($"{m.InternalName}: load failed: {ex}");
             alc?.Unload();
+            SyncTextureSwap();
         }
         Publish();
     }
@@ -492,7 +572,7 @@ internal static class PluginManager
         {
             var left = r.Alc?.ReleaseTextures() ?? 0;
             if (left > 0)
-                Host.Log($"{r.Name}: freed {left} texture(s) it did not dispose");
+                Host.Log($"{r.Name}: freed {left} texture(s) or texture swap(s) it did not dispose");
         }
         catch (Exception ex) { Host.Log($"{r.Name}: texture release threw: {ex.Message}"); }
         r.Alc?.Unload();
@@ -505,6 +585,7 @@ internal static class PluginManager
         e.SettingsOpen = false;
         Unload(e);
         e.Error = "Stopped after an error: " + ex.Message;
+        SyncTextureSwap();
         Notifications.Add("Plugin stopped", $"{e.Display.Name}: {ex.Message}", NotifyKind.Error);
     }
 
@@ -608,6 +689,7 @@ internal static class PluginManager
                 return;
             var s = JsonSerializer.Deserialize<PluginState>(File.ReadAllText(StatePath), Json.Options) ?? new PluginState();
             s.Enabled = (s.Enabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
+            s.TextureSwap = (s.TextureSwap ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             var profiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var (name, list) in s.Profiles ?? new Dictionary<string, List<string>>())
                 if (list != null)

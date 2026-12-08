@@ -254,10 +254,12 @@ internal static unsafe partial class Installer
         var (title, sub) = _page switch
         {
             Page.Installed => ("Installed plugins", "Plugins on this computer. Changes apply at once, without restarting the game."),
-            Page.Updates => ("Updates", "Newer versions found in the plugin source. They install live."),
-            _ => ("All plugins", "Everything ChaosGate can install from " + PluginManager.AvailableRoot),
+            Page.Updates => ("Updates", "Newer versions from the plugin sources. They install live."),
+            _ => ("All plugins", "Everything ChaosGate can install from the plugin sources."),
         };
         PageHeader(title, sub);
+        if (_page != Page.Installed)
+            RemoteBar();
 
         var tags = PluginManager.Entries.Values.SelectMany(e => e.Display.Tags).Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList();
@@ -283,7 +285,7 @@ internal static unsafe partial class Installer
         {
             if (Ui.Button("Update all"))
                 foreach (var e in PluginManager.Entries.Values.Where(e => e.UpdateAvailable).ToList())
-                    PluginManager.Install(e);
+                    PluginManager.InstallOffer(e, false);
         }
         Ui.Spacing();
 
@@ -333,9 +335,11 @@ internal static unsafe partial class Installer
 
     private static (string Text, Vector4 Color) Status(PluginEntry e) =>
         e.Error != null ? ("ERROR", T.Bad)
+        : e.Downloading ? ("DOWNLOADING", T.Accent2)
         : e.UpdateAvailable ? ("UPDATE", T.Warn)
         : e.Loaded ? ("ACTIVE", T.Good)
         : e.Installed != null ? ("OFF", T.TextDim)
+        : e.Offer == null && e.Remote is { Verified: false } ? ("REFUSED", T.Bad)
         : ("AVAILABLE", T.Accent);
 
     private static void Card(PluginEntry e)
@@ -351,6 +355,8 @@ internal static unsafe partial class Installer
         Ui.PopFont();
         Ui.SameLine(0, 10);
         Widgets.Badge(status, statusColor);
+        Ui.SameLine(0, 6);
+        OriginBadge(e);
         var meta = $"v{m.Version}  //  {m.Author}";
         Ui.PushFont(Font.Mono, CardMetaSize);
         Ui.SameLine(Math.Max(Ui.WindowSize.X - Ui.CalcTextSize(meta).X - 14, 0));
@@ -372,26 +378,27 @@ internal static unsafe partial class Installer
             Ui.TextColored(T.Bad, e.Error);
         if (e.InstallError != null)
             Ui.TextColored(T.Bad, e.InstallError);
-        if (e.UpdateAvailable)
-            Ui.TextColored(T.Warn, $"Version {e.Available!.Version} is ready to install.");
+        if (e.Downloading)
+            Ui.TextColored(T.Accent2, "Downloading and checking the signature...");
+        else if (e.UpdateAvailable)
+            Ui.TextColored(T.Warn, $"Version {e.Offer!.Version} is ready to install" + (e.OfferIsRemote ? " from GitHub." : "."));
         else if (e.UpdateBlocked)
-            Ui.TextColored(T.Warn, $"Version {e.Available!.Version} {PluginManager.Refusal(e.Available.ApiLevel)}.");
+            Ui.TextColored(T.Warn, $"Version {e.Newest!.Version} {PluginManager.Refusal(e.Newest.ApiLevel)}.");
+        if (e.Remote is { Verified: false } refused)
+            Ui.TextColored(T.Bad, $"Version {refused.Entry.Version} from the plugin list was refused: {refused.Problem}.");
 
         Ui.Spacing();
-        if (e.Installed == null)
+        if (e.Installed == null && e.Offer == null && e.Newest == null)
         {
-            var accepted = PluginManager.Accepts(m.ApiLevel);
-            if (!accepted && e.Error == null)
-                Ui.TextColored(T.Warn, $"This plugin {PluginManager.Refusal(m.ApiLevel)}.");
-            Ui.BeginDisabled(!accepted);
+        }
+        else if (e.Installed == null)
+        {
+            var accepted = e.Offer != null;
+            if (!accepted && e.Error == null && e.Newest is { } newest)
+                Ui.TextColored(T.Warn, $"This plugin {PluginManager.Refusal(newest.ApiLevel)}.");
+            Ui.BeginDisabled(!accepted || e.Downloading);
             if (Ui.Button("Install"))
-            {
-                if (PluginManager.Install(e))
-                {
-                    PluginManager.SetEnabled(e, true);
-                    Notifications.Add("Installed", $"{m.Name} {m.Version}", NotifyKind.Success);
-                }
-            }
+                PluginManager.InstallOffer(e, true);
             Ui.EndDisabled();
         }
         else
@@ -419,11 +426,11 @@ internal static unsafe partial class Installer
                 if (Ui.Button("Settings"))
                     e.SettingsOpen = !e.SettingsOpen;
             }
-            if (e.UpdateAvailable)
+            if (e.UpdateAvailable && !e.Downloading)
             {
                 Ui.SameLine();
                 if (Ui.Button("Update"))
-                    PluginManager.Install(e);
+                    PluginManager.InstallOffer(e, false);
             }
             Ui.SameLine();
             if (Ui.Button(_confirmUninstall == e.InternalName ? "Confirm uninstall" : "Uninstall"))
@@ -462,7 +469,9 @@ internal static unsafe partial class Installer
             }
             if (PluginManager.Accepts(m.ApiLevel) && PluginManager.Since(m.ApiLevel) is { } since)
                 Ui.TextDisabled($"Works with ChaosGate {since} or newer.");
-            Ui.TextDisabled("Folder: " + (e.Installed?.Directory ?? m.Directory));
+            Ui.TextDisabled("Source: " + PluginManager.SourceOf(e));
+            if ((e.Installed?.Directory ?? m.Directory).Length > 0)
+                Ui.TextDisabled("Folder: " + (e.Installed?.Directory ?? m.Directory));
             if (e.Installed != null && Ui.SmallButton("Open folder"))
                 OpenFolder(e.Installed.Directory);
             Ui.Unindent(8);
@@ -674,9 +683,11 @@ internal static unsafe partial class Installer
             CapturingKey = true;
         }
 
+        DrawSources();
+
         Ui.SeparatorText("Plugins");
         var autoUpdate = state.AutoUpdate;
-        if (Ui.Checkbox("Install plugin updates automatically, without restarting the game", ref autoUpdate))
+        if (Ui.Checkbox("Install updates from the local folder automatically", ref autoUpdate))
         {
             state.AutoUpdate = autoUpdate;
             PluginManager.SaveState();
@@ -725,7 +736,8 @@ internal static unsafe partial class Installer
         Ui.Text($".NET                 {Environment.Version}");
         Ui.Text($"Client               {Native.ClientVersion()}");
         Ui.Text($"Data folder          {Host.HomeDir}");
-        Ui.Text($"Plugin source        {PluginManager.AvailableRoot}");
+        Ui.Text($"Official plugins     {(PluginManager.RemoteActive ? PluginManager.State.RemoteUrl : "off")}");
+        Ui.Text($"Local plugins        {(PluginManager.State.LocalSource ? PluginManager.AvailableRoot : "off")}");
         Ui.PopFont();
         Ui.Spacing();
         Ui.SeparatorText("Ground rules");

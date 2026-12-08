@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ChaosGate</AssemblyName>
     <RootNamespace>ChaosGate.Launcher</RootNamespace>
-    <Version>0.8.4</Version>
+    <Version>0.8.5</Version>
     <Product>ChaosGate</Product>
     <Description>Plugin launcher for the Re-Fragmented client</Description>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
@@ -17,6 +17,17 @@
 
   <ItemGroup>
     <None Include="overlay\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\framework\ChaosGate.Framework\Ed25519.cs" Link="Shared\Ed25519.cs" />
+    <Compile Include="..\..\framework\ChaosGate.Framework\PluginSignature.cs" Link="Shared\PluginSignature.cs" />
+    <Compile Include="..\..\framework\ChaosGate.Framework\RemoteHttp.cs" Link="Shared\RemoteHttp.cs" />
+    <Compile Include="..\..\framework\ChaosGate.Framework\OfficialKeys.cs" Link="Shared\OfficialKeys.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(CHAOSGATE_PUBLIC)' != ''">
+    <AssemblyMetadata Include="ChaosGateBuild" Value="public" />
   </ItemGroup>
 
   <PropertyGroup>

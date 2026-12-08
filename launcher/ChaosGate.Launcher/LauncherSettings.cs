@@ -9,6 +9,8 @@ public sealed class LauncherSettings
     public bool CloseAfterLaunch { get; set; }
     public bool AutoLogin { get; set; } = true;
     public bool NoticeSeen { get; set; }
+    public bool UpdateCheck { get; set; } = true;
+    public bool UpdateAuto { get; set; }
 
     public static string AppDir => AppContext.BaseDirectory;
     public static string HomeDir { get; } = ResolveHome();
