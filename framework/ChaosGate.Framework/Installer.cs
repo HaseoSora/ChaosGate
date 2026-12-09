@@ -826,16 +826,24 @@ internal static unsafe partial class Installer
         var k = Ui.Scale;
         var w = 196f * k;
         var perRow = Math.Max(1, (int)((avail + 8) / (w + 8)));
-        for (var i = 0; i < Presets.All.Length; i++)
+        var customBg = FrameworkSettings.Colour(S.CustomBg) ?? T.Bg;
+        var customAccent = FrameworkSettings.Colour(S.CustomAccent) ?? T.Accent;
+        var cards = Presets.All.Append(Presets.Custom(customBg, customAccent)).ToArray();
+        for (var i = 0; i < cards.Length; i++)
         {
-            var p = Presets.All[i];
+            var p = cards[i];
             if (i % perRow != 0)
                 Ui.SameLine(0, 8);
             var selected = p.Name.Equals(S.Theme, StringComparison.OrdinalIgnoreCase);
-            if (Ui.Selectable($"##theme{p.Name}", selected, SelectableFlags.None, new Vector2(w, 52 * k)))
+            if (Ui.Selectable($"##theme{p.Name}", selected, SelectableFlags.None, new Vector2(w, 52 * k)) && !selected)
             {
                 S.Theme = p.Name;
-                S.AccentOverride = null;
+                if (p.Name == Presets.CustomName)
+                {
+                    // Starts from the colours on screen.
+                    S.CustomBg = FrameworkSettings.Floats(customBg);
+                    S.CustomAccent = FrameworkSettings.Floats(customAccent);
+                }
                 changed = true;
             }
             var min = Ui.ItemRectMin;
@@ -851,20 +859,18 @@ internal static unsafe partial class Installer
         }
 
         Ui.Dummy(new Vector2(0, 8 * k));
-        var custom = S.AccentOverride != null;
-        if (Ui.Checkbox("Custom accent", ref custom))
+        if (S.Theme.Equals(Presets.CustomName, StringComparison.OrdinalIgnoreCase))
         {
-            S.AccentOverride = custom ? new[] { T.Accent.X, T.Accent.Y, T.Accent.Z } : null;
-            changed = true;
-        }
-        if (S.AccentOverride is { Length: >= 3 })
-        {
-            Ui.SameLine();
-            var c = new Vector4(S.AccentOverride[0], S.AccentOverride[1], S.AccentOverride[2], 1f);
-            Ui.SetNextItemWidth(220 * Ui.Scale);
-            if (Ui.ColorEdit("##accent", ref c))
+            Ui.SetNextItemWidth(220 * k);
+            if (Ui.ColorEdit("Background", ref customBg))
             {
-                S.AccentOverride = new[] { c.X, c.Y, c.Z };
+                S.CustomBg = FrameworkSettings.Floats(customBg);
+                changed = true;
+            }
+            Ui.SetNextItemWidth(220 * k);
+            if (Ui.ColorEdit("Accent", ref customAccent))
+            {
+                S.CustomAccent = FrameworkSettings.Floats(customAccent);
                 changed = true;
             }
         }

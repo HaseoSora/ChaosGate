@@ -21,6 +21,18 @@ public sealed record LauncherTheme(string Name, Color Back, Color Panel, Color F
 
     public static LauncherTheme Current { get; } = Load();
 
+    // Built from a background and an accent, as the framework's Presets.Custom.
+    private static LauncherTheme Custom(Color bg, Color accent)
+    {
+        var light = (0.2126f * bg.R + 0.7152f * bg.G + 0.0722f * bg.B) / 255f > 0.5f;
+        var ink = light ? H(0x141418) : H(0xF2F2F4);
+        var lift = light ? Color.Black : Color.White;
+        Color Step(float l, float t) => Mix(accent, Mix(lift, bg, l), t);
+        var c = All[5];
+        return new("Custom", bg, Step(0.04f, 0.06f), Step(0.08f, 0.10f), Mix(accent, bg, 0.5f), ink, Mix(ink, bg, 0.55f),
+            accent, Mix(ink, accent, 0.45f), c.Good, c.Warn, c.Bad);
+    }
+
     private static LauncherTheme Load()
     {
         var theme = All[0];
@@ -30,24 +42,39 @@ public sealed record LauncherTheme(string Name, Color Back, Color Panel, Color F
             if (!File.Exists(path))
                 return theme;
             using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            string name = "";
+            Color? bg = null, accent = null, legacy = null;
             foreach (var p in doc.RootElement.EnumerateObject())
             {
                 if (p.Name.Equals("Theme", StringComparison.OrdinalIgnoreCase) && p.Value.ValueKind == JsonValueKind.String)
-                    theme = Find(p.Value.GetString() ?? "") ?? theme;
+                    name = p.Value.GetString() ?? "";
+                else if (p.Name.Equals("CustomBg", StringComparison.OrdinalIgnoreCase))
+                    bg = ReadColour(p.Value);
+                else if (p.Name.Equals("CustomAccent", StringComparison.OrdinalIgnoreCase))
+                    accent = ReadColour(p.Value);
+                else if (p.Name.Equals("AccentOverride", StringComparison.OrdinalIgnoreCase))
+                    legacy = ReadColour(p.Value);
             }
-            foreach (var p in doc.RootElement.EnumerateObject())
-            {
-                if (!p.Name.Equals("AccentOverride", StringComparison.OrdinalIgnoreCase) || p.Value.ValueKind != JsonValueKind.Array)
-                    continue;
-                var c = p.Value.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.Number).Select(v => v.GetSingle()).ToArray();
-                if (c.Length >= 3)
-                    theme = theme with { Accent = Color.FromArgb(B(c[0]), B(c[1]), B(c[2])) };
-            }
+            var preset = Find(name) ?? theme;
+            // An accent picked over a preset in older versions reads as a Custom theme, as the framework migrates it.
+            if (legacy is { } l && !name.Equals("Custom", StringComparison.OrdinalIgnoreCase))
+                return Custom(preset.Back, l);
+            if (name.Equals("Custom", StringComparison.OrdinalIgnoreCase))
+                return Custom(bg ?? All[0].Back, accent ?? All[0].Accent);
+            theme = preset;
         }
         catch (Exception)
         {
         }
         return theme;
+    }
+
+    private static Color? ReadColour(JsonElement e)
+    {
+        if (e.ValueKind != JsonValueKind.Array)
+            return null;
+        var c = e.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.Number).Select(v => v.GetSingle()).ToArray();
+        return c.Length >= 3 ? Color.FromArgb(B(c[0]), B(c[1]), B(c[2])) : null;
     }
 
     private static LauncherTheme? Find(string name)

@@ -419,6 +419,8 @@ public static class Colors
     public static Vector4 Text => Theme.Current.Text;
     public static Vector4 Accent => Theme.Current.Accent;
     public static Vector4 Accent2 => Theme.Current.Accent2;
+    /// <summary>The window background colour. API level 13.</summary>
+    public static Vector4 Background => Theme.Current.Bg;
     internal static Vector4 ToggleOn => Theme.Mix(Theme.Current.Accent, Theme.Current.Panel, 0.35f);
     internal static Vector4 ToggleOnHover => Theme.Mix(Theme.Current.Text, ToggleOn, 0.16f);
     internal static Vector4 ToggleOff => Theme.Current.Frame;

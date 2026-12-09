@@ -345,6 +345,36 @@ void CreateContextOnce()
         g_clientVersion.c_str());
 }
 
+// Outside windows never take focus: the client reads the controller only while one of its own windows is in front,
+// and keys still reach the menu through the game window's hook.
+void (*g_platformUpdateWindow)(ImGuiViewport*) = nullptr;
+
+void KeepNoActivate(ImGuiViewport* vp)
+{
+    HWND h = (HWND)vp->PlatformHandleRaw;
+    if (!h)
+        return;
+    const LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (!(ex & WS_EX_NOACTIVATE))
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+}
+
+void ShowWithoutFocus(ImGuiViewport* vp)
+{
+    KeepNoActivate(vp);
+    SetWindowPos((HWND)vp->PlatformHandleRaw, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+}
+
+// The backend rewrites the extended style when a viewport's flags change.
+void UpdateWithoutFocus(ImGuiViewport* vp)
+{
+    if (g_platformUpdateWindow)
+        g_platformUpdateWindow(vp);
+    KeepNoActivate(vp);
+}
+
+void SetFocusNowhere(ImGuiViewport*) {}
+
 bool BindWindow(HWND hwnd)
 {
     if (hwnd == g_hwnd)
@@ -358,6 +388,13 @@ bool BindWindow(HWND hwnd)
     }
     if (!ImGui_ImplWin32_Init(hwnd))
         return false;
+    {
+        ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+        g_platformUpdateWindow = pio.Platform_UpdateWindow;
+        pio.Platform_ShowWindow = &ShowWithoutFocus;
+        pio.Platform_UpdateWindow = &UpdateWithoutFocus;
+        pio.Platform_SetWindowFocus = &SetFocusNowhere;
+    }
     g_origProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
     g_hwnd = hwnd;
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&HookWndProc);

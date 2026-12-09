@@ -30,12 +30,6 @@ public sealed class Theme
         new(((rgb >> 16) & 0xFF) / 255f, ((rgb >> 8) & 0xFF) / 255f, (rgb & 0xFF) / 255f, a);
 
     internal static void Use(Theme t) => Current = t;
-
-    internal Theme WithAccent(Vector4 accent) => new()
-    {
-        Name = Name, Tagline = Tagline, Bg = Bg, Panel = Panel, Frame = Frame, FrameHover = FrameHover, Border = Border,
-        Text = Text, TextDim = TextDim, Accent = accent, Accent2 = Accent2, Good = Good, Warn = Warn, Bad = Bad,
-    };
 }
 
 internal static class Presets
@@ -96,6 +90,27 @@ internal static class Presets
 
     public static readonly Theme[] All = { Original, WordGate, AltimitOs, GateHacking, Crimson, Classic };
 
+    public const string CustomName = "Custom";
+
+    // Built from a background and an accent; the launcher derives the same values.
+    public static Theme Custom(Vector4 bg, Vector4 accent)
+    {
+        var light = Luma(bg) > 0.5f;
+        var ink = light ? Theme.Hex(0x141418) : Theme.Hex(0xF2F2F4);
+        var lift = light ? Theme.Hex(0x000000) : Theme.Hex(0xFFFFFF);
+        Vector4 Step(float l, float t) => Theme.Mix(accent, Theme.Mix(lift, bg, l), t) with { W = 1f };
+        return new Theme
+        {
+            Name = CustomName,
+            Bg = bg with { W = 1f }, Panel = Step(0.04f, 0.06f), Frame = Step(0.08f, 0.10f), FrameHover = Step(0.13f, 0.14f),
+            Border = Theme.Mix(accent, bg, 0.5f) with { W = 1f }, Text = ink, TextDim = Theme.Mix(ink, bg, 0.55f) with { W = 1f },
+            Accent = accent, Accent2 = Theme.Mix(ink, accent, 0.45f) with { W = 1f },
+            Good = Classic.Good, Warn = Classic.Warn, Bad = Classic.Bad,
+        };
+    }
+
+    internal static float Luma(Vector4 c) => 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
+
     public static Theme Find(string name)
     {
         // Old preset names.
@@ -115,6 +130,8 @@ internal sealed class FrameworkSettings
 {
     public string Theme { get; set; } = "ChaosGate";
     public float[]? AccentOverride { get; set; }
+    public float[]? CustomBg { get; set; }
+    public float[]? CustomAccent { get; set; }
     public float Opacity { get; set; } = 0.98f;
     public float UiScale { get; set; } = 1f;
     public float PluginTextSize { get; set; } = 15f;
@@ -130,13 +147,32 @@ internal sealed class FrameworkSettings
         try
         {
             if (File.Exists(Path))
-                return JsonSerializer.Deserialize<FrameworkSettings>(File.ReadAllText(Path), Json.Options) ?? new FrameworkSettings();
+                return Migrate(JsonSerializer.Deserialize<FrameworkSettings>(File.ReadAllText(Path), Json.Options) ?? new FrameworkSettings());
         }
         catch (Exception ex)
         {
             Host.Log("chaosgate.json unreadable, using defaults: " + ex.Message);
         }
         return new FrameworkSettings();
+    }
+
+    internal static Vector4? Colour(float[]? c) => c is { Length: >= 3 } ? new Vector4(c[0], c[1], c[2], 1f) : null;
+
+    internal static float[] Floats(Vector4 c) => new[] { c.X, c.Y, c.Z };
+
+    // An accent picked over a preset becomes a Custom theme on that preset's background.
+    private static FrameworkSettings Migrate(FrameworkSettings s)
+    {
+        if (Colour(s.AccentOverride) is not { } accent)
+            return s;
+        if (!s.Theme.Equals(Presets.CustomName, StringComparison.OrdinalIgnoreCase))
+        {
+            s.CustomBg = Floats(Presets.Find(s.Theme).Bg);
+            s.CustomAccent = Floats(accent);
+            s.Theme = Presets.CustomName;
+        }
+        s.AccentOverride = null;
+        return s;
     }
 
     public void Save()
@@ -167,9 +203,9 @@ internal static unsafe class Style
             return;
         _dirty = false;
         var s = Settings;
-        var t = Presets.Find(s.Theme);
-        if (s.AccentOverride is { Length: >= 3 } a)
-            t = t.WithAccent(new Vector4(a[0], a[1], a[2], 1f));
+        var t = s.Theme.Equals(Presets.CustomName, StringComparison.OrdinalIgnoreCase)
+            ? Presets.Custom(FrameworkSettings.Colour(s.CustomBg) ?? Presets.Original.Bg, FrameworkSettings.Colour(s.CustomAccent) ?? Presets.Original.Accent)
+            : Presets.Find(s.Theme);
         Theme.Use(t);
 
         var op = Math.Clamp(s.Opacity, 0.4f, 1f);
