@@ -80,13 +80,20 @@ internal static partial class PluginManager
         return SyncTextureSwap();
     }
 
-    // overlay.ini promote= value: each key once with its largest scale, from installed plugins ChaosGate accepts.
-    private static string? PromoteValue()
+    // Held at scale 1 from every start, so a plugin installed mid-session can still change a texture the game uploads once.
+    // 256x256 exact 07a96b822b7f00c6: menu window atlas xwindo00 of client 0.1.720a.
+    private static readonly string[] DefaultKeys = { "256x256 exact 07a96b822b7f00c6 x1" };
+
+    // overlay.ini promote= value: each key once with its largest scale, from installed plugins ChaosGate accepts, plus DefaultKeys.
+    private static string? PromoteValue(bool withDefaults = true)
     {
         var best = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (name, list) in State.TextureKeys)
+        var requests = State.TextureKeys.Select(kv => kv);
+        if (withDefaults)
+            requests = requests.Append(new KeyValuePair<string, List<string>>("", DefaultKeys.ToList()));
+        foreach (var (name, list) in requests)
         {
-            if (!Entries.TryGetValue(name, out var e) || e.Installed == null || !Accepts(e.Installed.ApiLevel) || HoldOf(e) != null)
+            if (name.Length > 0 && (!Entries.TryGetValue(name, out var e) || e.Installed == null || !Accepts(e.Installed.ApiLevel) || HoldOf(e) != null))
                 continue;
             foreach (var t in list)
             {
@@ -117,7 +124,8 @@ internal static partial class PluginManager
     public static bool SyncTextureSwap()
     {
         var promote = PromoteValue();
-        var wanted = promote != null || State.TextureSwap.Any(n => Entries.TryGetValue(n, out var e) && e.Installed != null && e.Error == null
+        // Default keys alone are no request: they must not undo an enabled=0 set by hand.
+        var wanted = PromoteValue(withDefaults: false) != null || State.TextureSwap.Any(n => Entries.TryGetValue(n, out var e) && e.Installed != null && e.Error == null
                                                && HoldOf(e) == null && IsEnabled(e) && Accepts(e.Installed.ApiLevel));
         try
         {
