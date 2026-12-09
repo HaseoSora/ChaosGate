@@ -58,7 +58,7 @@ public static class InstallLocator
         for (var i = 0; i < 3 && dir != null; i++, dir = dir.Parent)
             yield return dir.FullName;
 
-        string[] names = { "Re-Fragmented", "Re-Fragment", "ReFragmented" };
+        string[] names = { "Re-Fragmented", "Re-Fragment", "ReFragmented", "Re-Epitaph" };
         var bases = new List<string>
         {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"),

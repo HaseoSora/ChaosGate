@@ -406,7 +406,7 @@ public sealed class MainForm : Form
             _loginValue, _loginSetButton, _loginForgetButton });
     }
 
-    private const string Notice = "Unofficial community launcher and plugin host for Re-Fragmented, not affiliated with the Re-Fragmented team "
+    private const string Notice = "Unofficial community launcher and plugin host for Re-Epitaph, not affiliated with the Re-Epitaph team "
                                 + "or the owners of .hack. Use it at your own risk and follow the server's rules.";
 
     private const string Facts = "- Game files are never changed. Only games it starts load the overlay.\n"
@@ -560,7 +560,7 @@ public sealed class MainForm : Form
     {
         if (_busy)
             return false;
-        SetBusy(true, "Looking for Re-Fragmented...");
+        SetBusy(true, "Looking for the game...");
         var found = await Task.Run(InstallLocator.Detect);
         SetBusy(false, found == null ? (quiet ? "" : "Not found. Use Browse.") : "Found " + found);
         if (found == null)
@@ -577,7 +577,7 @@ public sealed class MainForm : Form
     {
         using var dlg = new FolderBrowserDialog
         {
-            Description = "Re-Fragmented folder (with Re-Fragment Launcher.exe)",
+            Description = "Game folder (with Re-Fragment Launcher.exe)",
             UseDescriptionForTitle = true,
             SelectedPath = _install.Root,
         };

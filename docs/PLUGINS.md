@@ -4,7 +4,7 @@ A plugin is a .NET 8 class library that ChaosGate loads into the game. It draws 
 
 ## Rules
 
-Plugins run on a shared server. They must follow the Re-Fragmented server rules:
+Plugins run on a shared server. They must follow the Re-Epitaph server rules:
 
 - No automation: nothing that plays for the player.
 - No hidden game information: no RNG, drop tables, enemy stats or anything else the game does not show.

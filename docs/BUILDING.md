@@ -8,6 +8,6 @@ cd ChaosGate
 ./publish.ps1 -LlvmMingw C:\path\to\llvm-mingw
 ```
 
-The build goes to `dist`. Start `ChaosGate.exe` and pick the Re-Fragmented folder if it isn't found automatically.
+The build goes to `dist`. Start `ChaosGate.exe` and pick your game folder if it isn't found automatically.
 
 Builds you make yourself never update themselves.

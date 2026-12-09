@@ -58,7 +58,7 @@ public sealed class GameInstall
     {
         if (Root.Length == 0)
         {
-            Problem = "Choose your Re-Fragmented folder in Settings.";
+            Problem = "Choose your game folder in Settings.";
             State = ClientState.Missing;
             return;
         }
