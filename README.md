@@ -8,6 +8,14 @@ Unofficial launcher and in-game plugin host for Re-Fragmented (.hack//fragment).
 - **Overlay**: a Vulkan layer that only games started by ChaosGate load. Game files are never changed.
 - **Framework**: loads .NET plugins into the overlay, with a Dear ImGui interface, themes, hot reload and automatic plugin updates. Plugins can draw their own images and change the display settings the game's F1 menu does not offer.
 
+## Install
+
+1. Install the [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0) if you don't have it.
+2. Download `ChaosGate-<version>.zip` from the [latest release](https://github.com/dotChaosGate/ChaosGate/releases/latest) and unzip it to a folder of your choice.
+3. Start `ChaosGate.exe`. Pick your Re-Fragmented folder if it isn't found automatically.
+
+Plugins don't come with ChaosGate. Install the ones you want from the plugin manager in game (Insert opens it). They download from [dotChaosGate/plugins](https://github.com/dotChaosGate/plugins).
+
 ## Updates
 
 The game itself is updated by the official launcher's code, as before. ChaosGate and the official plugins update from GitHub releases. Each release is signed, and ChaosGate checks the signature and the file hashes before it installs anything.
@@ -18,23 +26,10 @@ The game itself is updated by the official launcher's code, as before. ChaosGate
 - After a game update, official plugins made for the old game version wait for their update instead of loading. A broken plugin version can be revoked, and the overlay can be switched off for one game version. Both work offline from the last list ChaosGate saw.
 - New plugins and plugin updates can come out as testing versions first. Turn on "Receive testing versions" in Settings, then choose which plugins get them in their details. Testing copies show TESTING on their card.
 - Test versions of ChaosGate itself come only with "ChaosGate test versions" turned on.
-- Builds you make yourself never update themselves.
 
-## Building
+## Plugins and building
 
-Requirements: .NET 8 SDK, Git for Windows, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw).
-
-```
-git clone --recursive https://github.com/dotChaosGate/ChaosGate
-cd ChaosGate
-./publish.ps1 -LlvmMingw C:\path\to\llvm-mingw
-```
-
-The build goes to `dist`. Start `ChaosGate.exe` and pick the Re-Fragmented folder if it isn't found automatically.
-
-## Plugins
-
-See [docs/PLUGINS.md](docs/PLUGINS.md) to write your own, starting from [examples/ExamplePlugin](examples/ExamplePlugin).
+See [docs/PLUGINS.md](docs/PLUGINS.md) to write your own plugin, starting from [examples/ExamplePlugin](examples/ExamplePlugin). To build ChaosGate from source, see [docs/BUILDING.md](docs/BUILDING.md).
 
 ## License
 
