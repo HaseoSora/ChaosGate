@@ -68,7 +68,7 @@ internal static class AppReleaseTool
             Files = files.Select(f => AppReleases.Describe(root, f)).ToList(),
             Channel = channel,
         };
-        if (!PluginSignature.AllowedUrl(release.DownloadUrl))
+        if (!PluginSignature.AppUrl(release.DownloadUrl))
             throw new InvalidOperationException("the download address must be a ChaosGate release on GitHub (https://" + PluginSignature.ReleaseHome + ")");
         if (!AppReleases.DownloadFitsChannel(release))
             throw new InvalidOperationException(channel == AppReleases.Beta
@@ -146,7 +146,7 @@ internal static class AppReleaseTool
             problems.Add($"{r.Version}: {bad}");
         if (r.Safety != null && SafetyProblem(r.Safety, keys) is { } sbad)
             problems.Add("overlay kill list: " + sbad);
-        if (!PluginSignature.AllowedUrl(r.DownloadUrl) || !AppReleases.DownloadFitsChannel(r))
+        if (!PluginSignature.AppUrl(r.DownloadUrl) || !AppReleases.DownloadFitsChannel(r))
             problems.Add($"{r.Version}: download address is not allowed");
         if (zip == null)
             return problems;

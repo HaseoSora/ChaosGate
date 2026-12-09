@@ -85,8 +85,8 @@ internal static class ReleaseTool
             Released = SignedLists.Today(),
         };
         PluginSignature.Normalize(entry);
-        if (!PluginSignature.AllowedUrl(entry.DownloadUrl))
-            throw new InvalidOperationException("the download address must be a ChaosGate release on GitHub (https://" + PluginSignature.ReleaseHome + ")");
+        if (!PluginSignature.PluginUrl(entry.DownloadUrl))
+            throw new InvalidOperationException("the download address must be a release of the plugins repository (https://" + PluginSignature.PluginReleaseHome + ")");
         return entry;
     }
 
@@ -260,7 +260,7 @@ internal static class ReleaseTool
             var what = $"{p.InternalName} {p.Version}";
             if (PluginSignature.Check(p, keys) is { } bad)
                 problems.Add($"{what}: {bad}");
-            if (!PluginSignature.AllowedUrl(p.DownloadUrl))
+            if (!PluginSignature.PluginUrl(p.DownloadUrl))
                 problems.Add($"{what}: download address is not allowed");
             if (zipDir == null)
                 continue;

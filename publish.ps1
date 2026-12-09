@@ -1,7 +1,7 @@
 # Builds everything into -Out. Out\data (settings, saved login, logs, plugins) is kept.
 # -PluginsOnly works while the game runs: installed plugins pick up the new version without a restart.
 # -Package makes a clean public build in a temp folder and zips it next to -Out, with only the $Shared plugins.
-# -Release -Plugins A,B builds those plugins public, signs them and updates pluginmaster.json in -ReleaseOut. A version that is in the
+# -Release -Plugins A,B builds those plugins public, signs them and updates pluginmaster.json in -ReleaseOut (-SeedList: start from this list when none is published yet). A version that is in the
 # published testing list is promoted as tested (same zip). With -Testing it updates pluginmaster-testing.json in -TestingOut instead.
 # -ReleaseApp -Notes "..." builds the package, signs it and writes ChaosGate-<version>.zip and chaosgate-release.json to -AppReleaseOut.
 # With -Beta it makes a test version for the rolling beta release in -BetaOut.
@@ -18,8 +18,10 @@ param(
     [switch]$Release,
     [string[]]$Plugins,
     [string]$ReleaseOut = (Join-Path $PSScriptRoot 'dist\plugin-release'),
-    [string]$ReleaseUrl = 'https://github.com/marcovdss/ChaosGate/releases/download/plugins',
-    [string]$Repo = 'marcovdss/ChaosGate',
+    [string]$ReleaseUrl = 'https://github.com/dotChaosGate/plugins/releases/download/plugins',
+    [string]$Repo = 'dotChaosGate/ChaosGate',
+    [string]$PluginRepo = 'dotChaosGate/plugins',
+    [string]$SeedList,
     [switch]$ReleaseApp,
     [string]$Notes,
     [string]$MinVersion = '',
@@ -291,6 +293,11 @@ function New-PluginRelease {
         Copy-Item $published $manifest
         "started from the published $listName"
     }
+    elseif ($SeedList) {
+        # Nothing published at this address yet: continue the serial and history of a list published elsewhere.
+        Copy-Item $SeedList $manifest
+        "no published $listName yet; starting from $SeedList"
+    }
     else {
         "no published $listName yet; starting a new one"
     }
@@ -345,9 +352,9 @@ function New-PluginRelease {
     Assert-Unchanged "$ReleaseUrl/$listName" (Join-Path $outDir 'published-check.json') 'List' $listSerial
 
     ''
-    'Upload (first time only: gh release create plugins --repo ' + $Repo + ' --prerelease --title Plugins --notes "Official ChaosGate plugins.")'
-    if ($zips.Count) { "gh release upload plugins $(($zips | ForEach-Object { '"' + $_ + '"' }) -join ' ') --repo $Repo" }
-    "gh release upload plugins `"$manifest`" --repo $Repo --clobber"
+    'Upload (first time only: gh release create plugins --repo ' + $PluginRepo + ' --title Plugins --notes "Official ChaosGate plugins.")'
+    if ($zips.Count) { "gh release upload plugins $(($zips | ForEach-Object { '"' + $_ + '"' }) -join ' ') --repo $PluginRepo" }
+    "gh release upload plugins `"$manifest`" --repo $PluginRepo --clobber"
 }
 
 # True when a published list file has this plugin at this version.
@@ -432,7 +439,7 @@ function Edit-PluginList {
     if ($LASTEXITCODE) { throw 'the plugin list does not verify; nothing to upload' }
     Assert-Unchanged "$ReleaseUrl/$listName" (Join-Path $ListEditOut 'published-check.json') 'List' $listSerial
     ''
-    "gh release upload plugins `"$manifest`" --repo $Repo --clobber"
+    "gh release upload plugins `"$manifest`" --repo $PluginRepo --clobber"
 }
 
 function Edit-OverlaySafety {

@@ -25,7 +25,7 @@ The game itself is updated by the official launcher's code, as before. ChaosGate
 Requirements: .NET 8 SDK, Git for Windows, [llvm-mingw](https://github.com/mstorsjo/llvm-mingw).
 
 ```
-git clone --recursive https://github.com/marcovdss/ChaosGate
+git clone --recursive https://github.com/dotChaosGate/ChaosGate
 cd ChaosGate
 ./publish.ps1 -LlvmMingw C:\path\to\llvm-mingw
 ```

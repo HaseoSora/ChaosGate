@@ -38,7 +38,7 @@ internal sealed class RemotePlugin
 // touches entries or installs runs on the render thread in TickRemote.
 internal static partial class PluginManager
 {
-    public const string DefaultRemoteUrl = "https://" + PluginSignature.ReleaseHome + "download/plugins/pluginmaster.json";
+    public const string DefaultRemoteUrl = "https://" + PluginSignature.PluginReleaseHome + "download/plugins/pluginmaster.json";
     private static readonly TimeSpan RepoTimeout = TimeSpan.FromSeconds(15), ZipTimeout = TimeSpan.FromSeconds(90);
     private const int MaxRemotePlugins = 500;
 
@@ -80,7 +80,7 @@ internal static partial class PluginManager
         if (!RemoteActive || Checking)
             return;
         var url = State.RemoteUrl;
-        if (!PluginSignature.AllowedUrl(url))
+        if (!PluginSignature.PluginUrl(url))
         {
             RemoteStatus = "Update check failed: the plugin list address is not a ChaosGate release on GitHub.";
             return;
@@ -125,7 +125,7 @@ internal static partial class PluginManager
             {
                 p.Track = testing ? SignedLists.Testing : null;
                 var problem = PluginSignature.Check(p, OfficialKeys.Ed25519);
-                if (problem == null && !PluginSignature.AllowedUrl(p.DownloadUrl))
+                if (problem == null && !PluginSignature.PluginUrl(p.DownloadUrl))
                     problem = "download address is not a ChaosGate release on GitHub";
                 list.Add(new RemotePlugin(p, problem));
             }
@@ -374,7 +374,7 @@ internal static partial class PluginManager
         Rescan();
     }
 
-    public static readonly string IssuesUrl = "https://" + PluginSignature.RepoHome + "issues";
+    public static readonly string IssuesUrl = "https://" + PluginSignature.PluginRepoHome + "issues";
 
     // The browser opens off the render thread.
     public static void OpenIssues() =>

@@ -231,7 +231,7 @@ internal static class Cli
     {
         var testing = CheckedList(from, testing: true) ?? throw new InvalidOperationException(from + " does not exist");
         if (testing.Plugins.FirstOrDefault(p => p.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase) && p.Version == version) is { } t
-            && (PluginSignature.Check(t, OfficialKeys.Ed25519) ?? (PluginSignature.AllowedUrl(t.DownloadUrl) ? null : "download address is not allowed")) is { } bad)
+            && (PluginSignature.Check(t, OfficialKeys.Ed25519) ?? (PluginSignature.PluginUrl(t.DownloadUrl) ? null : "download address is not allowed")) is { } bad)
             throw new InvalidOperationException($"{name} {version} in the testing list: {bad}");
         var repo = ReleaseTool.LoadRepo(manifest);
         if (SignedLists.IsTesting(repo.List))

@@ -320,7 +320,7 @@ internal sealed class AppUpdater
             return new CheckResult(CheckKind.Manual, "A newer ChaosGate may be out. Download it from the release page.");
         if (AppReleases.Check(r, Keys) is { } bad)
             return new CheckResult(CheckKind.Refused, bad);
-        if (!PluginSignature.AllowedUrl(r.DownloadUrl) || !AppReleases.DownloadFitsChannel(r))
+        if (!PluginSignature.AppUrl(r.DownloadUrl) || !AppReleases.DownloadFitsChannel(r))
             return new CheckResult(CheckKind.Refused, "download address is not allowed");
         if (AppReleases.Compare(r.Version, CurrentVersion) <= 0)
             return new CheckResult(CheckKind.UpToDate, "Up to date.", r);
