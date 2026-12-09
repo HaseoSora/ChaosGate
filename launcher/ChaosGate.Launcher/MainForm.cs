@@ -975,6 +975,13 @@ public sealed class MainForm : Form
             }
             SetBusy(false, _status);
         }
+        // One game at a time, modded or not: a second client would read the same controller.
+        if (GameRunning())
+        {
+            SetStatus("A game is already running. Only one game at a time.");
+            UpdateGameLine();
+            return;
+        }
         var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && install.BackendSupportsOverlay;
         var block = wanted ? OverlayBlock() : null;
         var overlay = wanted && block == null;
