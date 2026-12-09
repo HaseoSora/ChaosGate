@@ -7,8 +7,14 @@ public enum NotifyKind { Info, Success, Warning, Error }
 // Add() is thread-safe; Draw() runs on the render thread.
 internal static class Notifications
 {
-    private sealed record Toast(string Title, string Text, NotifyKind Kind, long Id)
+    private sealed class Toast(string title, string text, NotifyKind kind, long id, string? group = null)
     {
+        public volatile string Title = title, Text = text;
+        public NotifyKind Kind { get; } = kind;
+        public long Id { get; } = id;
+        public string? Group { get; } = group;
+        public readonly List<string> Names = new();
+        public string Tail = "";
         public double Start = -1;
         public float Height = 64f;
     }
@@ -26,6 +32,31 @@ internal static class Notifications
             Items.Add(new Toast(title, text, kind, Interlocked.Increment(ref _next)));
             if (Items.Count > 6)
                 Items.RemoveAt(0);
+        }
+    }
+
+    // Joins a toast of the same group that is still listed: "Plugin updated" for one name, "3 plugins updated" with the names.
+    public static void AddGrouped(string group, string one, string many, string name, string tail = "", NotifyKind kind = NotifyKind.Info)
+    {
+        lock (Items)
+        {
+            var toast = Items.FindLast(x => x.Group == group);
+            if (toast == null)
+            {
+                toast = new Toast(one, "", kind, Interlocked.Increment(ref _next), group) { Tail = tail };
+                Items.Add(toast);
+                if (Items.Count > 6)
+                    Items.RemoveAt(0);
+            }
+            else
+                toast.Start = -1;
+            toast.Names.Add(name);
+            var n = toast.Names.Count;
+            toast.Title = n == 1 ? one : string.Format(many, n);
+            var shown = toast.Names.Take(n > 4 ? 3 : n).ToList();
+            var list = n > 4 ? string.Join(", ", shown) + $" and {n - 3} more"
+                : n == 1 ? shown[0] : string.Join(", ", shown.Take(n - 1)) + " and " + shown[^1];
+            toast.Text = tail.Length > 0 ? $"{list}. {tail}" : list;
         }
     }
 

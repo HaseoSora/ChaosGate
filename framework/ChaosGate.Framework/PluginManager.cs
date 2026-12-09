@@ -373,7 +373,7 @@ internal static partial class PluginManager
     {
         e.RetryUpdate = !installed || e.Error != null;
         if (!e.RetryUpdate)
-            Notifications.Add("Plugin updated", $"{e.Display.Name} {from} -> {to}", NotifyKind.Success);
+            Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{e.Display.Name} {to}", kind: NotifyKind.Success);
         else
             Notifications.Add("Plugin update failed", $"{e.Display.Name} {to}: {e.InstallError ?? e.Error}", NotifyKind.Error);
     }

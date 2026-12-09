@@ -220,7 +220,7 @@ internal static partial class PluginManager
             else if (e.NotifiedRemote != key)
             {
                 e.NotifiedRemote = key;
-                Notifications.Add("Update available", $"{e.Display.Name} {e.Offer!.Version}. Open UPDATES to install it.");
+                Notifications.AddGrouped("update", "Update available", "{0} updates available", $"{e.Display.Name} {e.Offer!.Version}", "Open UPDATES to install.");
             }
         }
         var official = RemoteList.Values.Count(p => p.Verified);
@@ -417,7 +417,7 @@ internal static partial class PluginManager
             if (enable)
                 SetEnabled(cur, true);
             if (fresh && cur.Error == null)
-                Notifications.Add("Installed", $"{offer.Name} {offer.Version}", NotifyKind.Success);
+                Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{offer.Name} {offer.Version}", kind: NotifyKind.Success);
         });
     }
 
@@ -500,7 +500,10 @@ internal static partial class PluginManager
                 if (d.Enable)
                     SetEnabled(cur, true);
                 if (cur.Error == null)
-                    Notifications.Add(fresh ? "Installed" : "Plugin updated", $"{m.Name} {m.Version}", NotifyKind.Success);
+                    if (fresh)
+                        Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{m.Name} {m.Version}", kind: NotifyKind.Success);
+                    else
+                        Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{m.Name} {m.Version}", kind: NotifyKind.Success);
                 else
                     Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
             }, expectTree: d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true, origin: d.Entry);

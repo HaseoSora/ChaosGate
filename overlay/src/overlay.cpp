@@ -402,6 +402,7 @@ bool BindBackend(const FrameTarget& t)
     ii.PipelineInfoForViewports.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     ii.PipelineInfoForViewports.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
     ii.PipelineInfoForViewports.PipelineRenderingCreateInfo.pColorAttachmentFormats = &g_viewportFormat;
+    ImGui::GetPlatformIO().Platform_CreateVkSurface = &CreateViewportSurface;
     if (!ImGui_ImplVulkan_Init(&ii)) {
         Log("ImGui_ImplVulkan_Init failed");
         return false;
@@ -563,7 +564,10 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
                     vio.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
                 } else {
                     vio.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
-                    ImGui::DestroyPlatformWindows();
+                    // Not DestroyPlatformWindows(): it also frees the main viewport's backend data, which NewFrame then reads.
+                    ImGuiContext& g = *ImGui::GetCurrentContext();
+                    for (int i = 1; i < g.Viewports.Size; i++)
+                        ImGui::DestroyPlatformWindow(g.Viewports[i]);
                     g_viewportCount = 1;
                     g_rescueWindows = true;
                 }
@@ -592,9 +596,9 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
         }
         DrawUi(t);
         ImGui::Render();
+        // Every frame, so switching outside windows on later finds the platform frame count current.
+        ImGui::UpdatePlatformWindows();
         if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
-            ImGui::GetPlatformIO().Platform_CreateVkSurface = &CreateViewportSurface;
-            ImGui::UpdatePlatformWindows();
             ImGui::RenderPlatformWindowsDefault();
             const int n = ImGui::GetPlatformIO().Viewports.Size;
             if (n != g_viewportCount) {
