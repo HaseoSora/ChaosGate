@@ -65,8 +65,13 @@ internal static partial class PluginSignature
     private const string TestingDomain = "chaosgate-plugin-testing-1";
 
     // Releases of this repository are the only start address; the asset hosts are allowed only as redirect targets.
+    // Defaults stay on the old home until the repository has moved: GitHub redirects it to the new one.
     public const string RepoHome = "github.com/marcovdss/ChaosGate/";
     public const string ReleaseHome = RepoHome + "releases/";
+    public const string NewRepoHome = "github.com/dotChaosGate/ChaosGate/";
+
+    private static readonly string[] ReleasePaths =
+        { ReleaseHome[ReleaseHome.IndexOf('/')..], (NewRepoHome + "releases/")[NewRepoHome.IndexOf('/')..] };
 
     public static readonly string[] AssetHosts = { "objects.githubusercontent.com", "release-assets.githubusercontent.com" };
 
@@ -107,8 +112,7 @@ internal static partial class PluginSignature
         if (!PlainHttps(u) || !u.IdnHost.Equals("github.com", StringComparison.OrdinalIgnoreCase))
             return false;
         var path = u.AbsolutePath;
-        var prefix = ReleaseHome[ReleaseHome.IndexOf('/')..];
-        if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || path.Length == prefix.Length)
+        if (!ReleasePaths.Any(prefix => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && path.Length > prefix.Length))
             return false;
         // Uri folds plain dot segments; escaped or empty segments could still be read differently by a server.
         return !path.Contains("//", StringComparison.Ordinal) && !path.Contains('%') && !path.Contains('\\')
@@ -122,8 +126,11 @@ internal static partial class PluginSignature
     /// <summary>True when u is a start address under releases/download/tag/ of this repository. No test seam.</summary>
     public static bool UnderTag(Uri u, string tag)
     {
-        var prefix = ReleaseHome[ReleaseHome.IndexOf('/')..] + "download/" + tag + "/";
-        return AllowedUrl(u) && u.AbsolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && u.AbsolutePath.Length > prefix.Length;
+        return AllowedUrl(u) && ReleasePaths.Any(home =>
+        {
+            var prefix = home + "download/" + tag + "/";
+            return u.AbsolutePath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && u.AbsolutePath.Length > prefix.Length;
+        });
     }
 
     public static bool UnderTag(string url, string tag) => Uri.TryCreate(url, UriKind.Absolute, out var u) && UnderTag(u, tag);

@@ -63,8 +63,8 @@ internal static class Presets
         Name = "ChaosGate",
         Bg = Theme.Hex(0x0E0B14), Panel = Theme.Hex(0x17121F), Frame = Theme.Hex(0x221B30), FrameHover = Theme.Hex(0x2D2440),
         Border = Theme.Hex(0x4E4270), Text = Theme.Hex(0xF2EEF8), TextDim = Theme.Hex(0x968EAE),
-        Accent = Theme.Hex(0x7D69AA), Accent2 = Theme.Hex(0xC8BCE8),
-        Good = Theme.Hex(0x8CD8A8), Warn = Theme.Hex(0xF0D070), Bad = Theme.Hex(0xF0607A),
+        Accent = Theme.Hex(0x7D69AA), Accent2 = Theme.Hex(0xC8C8CC),
+        Good = Theme.Hex(0x8CD8A8), Warn = Theme.Hex(0xF0D070), Bad = Theme.Hex(0xE04848),
     };
 
     public static readonly Theme GateHacking = new()

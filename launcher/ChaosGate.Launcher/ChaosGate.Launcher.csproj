@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ChaosGate</AssemblyName>
     <RootNamespace>ChaosGate.Launcher</RootNamespace>
-    <Version>0.8.8</Version>
+    <Version>0.8.9</Version>
     <Product>ChaosGate</Product>
     <Description>Plugin launcher for the Re-Fragmented client</Description>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
