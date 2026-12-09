@@ -98,12 +98,22 @@ static class Program
         }
     }
 
+    private static bool _logChecked;
+
     public static void Log(string line)
     {
         try
         {
             Directory.CreateDirectory(LauncherSettings.LogDir);
-            File.AppendAllText(Path.Combine(LauncherSettings.LogDir, "launcher.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}");
+            var path = Path.Combine(LauncherSettings.LogDir, "launcher.log");
+            if (!_logChecked)
+            {
+                _logChecked = true;
+                // Past 1 MB the log starts over; the previous one is kept as launcher.old.log.
+                if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024)
+                    File.Move(path, Path.Combine(LauncherSettings.LogDir, "launcher.old.log"), overwrite: true);
+            }
+            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}");
         }
         catch (Exception)
         {

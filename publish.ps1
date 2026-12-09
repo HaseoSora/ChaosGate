@@ -56,7 +56,7 @@ $AppReleaseUrl = "https://github.com/$Repo/releases/latest/download/chaosgate-re
 # Plugins bundled in the package; empty: every plugin installs from the plugin list.
 $Shared = @()
 # Never built public: these ship art that is not ours to distribute. A LOCAL-ONLY file in a plugin folder does the same.
-$LocalOnly = @('MenuSkin')
+$LocalOnly = @()
 $LocalArtDir = Join-Path $root '..\menu-skin\out'
 
 if ($LlvmMingw) { $env:LLVM_MINGW = $LlvmMingw -replace '\\', '/' }
