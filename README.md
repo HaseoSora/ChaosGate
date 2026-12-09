@@ -1,6 +1,6 @@
 # ChaosGate
 
-Unofficial launcher and plugin host for Re-Fragmented (.hack//fragment).
+Unofficial launcher and plugin host for Re-Epitaph (.hack//fragment).
 
 ![ChaosGate launcher](docs/launcher.png)
 
