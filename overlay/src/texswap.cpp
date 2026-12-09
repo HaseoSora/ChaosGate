@@ -77,7 +77,7 @@ struct PromoteKey {
 };
 
 struct Config {
-    bool enabled = false;
+    bool enabled = true;
     bool log = false;
     uint32_t dump = 0;
     uint32_t dumpMin = 0;
@@ -119,7 +119,8 @@ void ParsePromote(const wchar_t* text)
 void ReadConfig()
 {
     std::wstring ini = HomeDir() + L"\\overlay.ini";
-    g_cfg.enabled = GetPrivateProfileIntW(L"texswap", L"enabled", 0, ini.c_str()) == 1;
+    // On unless enabled=0 is set by hand, so texture plugins work in the session they are installed.
+    g_cfg.enabled = GetPrivateProfileIntW(L"texswap", L"enabled", 1, ini.c_str()) == 1;
     g_cfg.log = GetPrivateProfileIntW(L"texswap", L"log", 0, ini.c_str()) == 1;
     UINT dump = GetPrivateProfileIntW(L"texswap", L"dump", 0, ini.c_str());
     g_cfg.dump = g_cfg.log ? (dump > kMaxDumps ? kMaxDumps : dump) : 0;

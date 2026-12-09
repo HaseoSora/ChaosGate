@@ -127,7 +127,7 @@ internal static partial class PluginManager
                 Host.Log(promote == null ? "no textures prepared for live changes from the next game start"
                                          : $"textures prepared for live changes from the next game start: {promote}");
             if (changed || !_texSwapKnown || next != _texSwapNext)
-                Host.Log($"texture swaps {(next ? "on" : "off")} from the next game start{(next == wanted ? "" : " (set by hand in overlay.ini)")}");
+                Host.Log($"texture swaps {(next ? "on" : "off")} from the next game start{(next ? "" : " (enabled=0 in overlay.ini)")}");
             _texSwapNext = next;
             _texSwapKnown = true;
             _texSwapError = null;

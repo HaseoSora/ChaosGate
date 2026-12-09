@@ -13,8 +13,8 @@ public sealed partial class PluginContext
     public bool RequestTextureSwap(TextureKey key, int scale) => PluginManager.RequestTextureKey(Manifest.InternalName, key, scale);
 }
 
-// overlay.ini [texswap] keys the framework manages. "auto=1" marks an enabled=1 the framework wrote, so an enabled=1
-// set by hand is never cleared. Other keys and sections are left alone.
+// overlay.ini [texswap] keys the framework manages. Swaps are on when enabled is missing; only enabled=0 set by hand
+// turns them off. "auto=1" marks an enabled=1 the framework wrote. Other keys and sections are left alone.
 internal static partial class OverlayIni
 {
     public const string Section = "texswap";
@@ -23,7 +23,7 @@ internal static partial class OverlayIni
     public static bool SyncTextureSwap(string path, bool wanted, out bool changed)
     {
         changed = false;
-        var enabled = GetPrivateProfileIntW(Section, "enabled", 0, path) == 1;
+        var enabled = GetPrivateProfileIntW(Section, "enabled", 1, path) == 1;
         var auto = GetPrivateProfileIntW(Section, "auto", 0, path) == 1;
         if (wanted)
         {
@@ -41,7 +41,7 @@ internal static partial class OverlayIni
             Write(path, "enabled", null);
         Write(path, "auto", null);
         changed = true;
-        return false;
+        return true;
     }
 
     // Writes promote=<value>, or removes it for null. The key belongs to ChaosGate.
