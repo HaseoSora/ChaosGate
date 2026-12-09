@@ -15,6 +15,7 @@
 #include "graphics.h"
 #include "log.h"
 #include "login.h"
+#include "perf.h"
 #include "host.h"
 #include "textures.h"
 
@@ -62,6 +63,7 @@ int g_viewportCount = 1;
 double g_nextViewportCheck = 0.0;
 bool g_rescueWindows = false;
 bool g_autoDone = false;
+uint64_t g_managedUs = 0;
 std::atomic<bool> g_userTyped{false};
 ULONGLONG g_textInputSince = 0;
 constexpr ULONGLONG kAutoLoginSettleMs = 1000;
@@ -188,6 +190,27 @@ void ReadConfig()
     g_viewports = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
 }
 
+// The ini is parsed again only when its write time or size changed.
+bool ViewportSetting()
+{
+    static const std::wstring ini = HomeDir() + L"\\overlay.ini";
+    static FILETIME seenTime{};
+    static DWORD seenSize = 0;
+    static bool seen = false, value = false;
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (GetFileAttributesExW(ini.c_str(), GetFileExInfoStandard, &fa)) {
+        if (seen && CompareFileTime(&fa.ftLastWriteTime, &seenTime) == 0 && fa.nFileSizeLow == seenSize)
+            return value;
+        seen = true;
+        seenTime = fa.ftLastWriteTime;
+        seenSize = fa.nFileSizeLow;
+    } else {
+        seen = false;
+    }
+    value = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
+    return value;
+}
+
 int CreateViewportSurface(ImGuiViewport* vp, ImU64, const void*, ImU64* out)
 {
     return (int)CreateSurface(g_backendDevice, (HWND)vp->PlatformHandleRaw, (VkSurfaceKHR*)out);
@@ -265,11 +288,39 @@ bool BlockRawInput(LPARAM l, bool mouse, bool keyboard)
     return false;
 }
 
+bool IsFocusLoss(UINT m, WPARAM w)
+{
+    return (m == WM_NCACTIVATE && w == 0) || m == WM_KILLFOCUS || (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE)
+        || (m == WM_ACTIVATEAPP && w == 0);
+}
+
+// Showing or destroying an outside window inside a frame can send the game window a focus loss; plugins cannot
+// see messages sent inside a frame, so it is held and posted after the frame, when they can.
+std::atomic<bool> g_heldFocusLoss{false};
+// lParam of a replayed loss; ImGui never saw these, and a focus loss there drops a click in progress.
+constexpr LPARAM kReplayTag = 0x43471F05;
+
+void PostHeldFocusLoss()
+{
+    if (!g_heldFocusLoss.exchange(false))
+        return;
+    if (!g_hwnd || GetForegroundWindow() == g_hwnd)
+        return;
+    PostMessageW(g_hwnd, WM_NCACTIVATE, FALSE, kReplayTag);
+    PostMessageW(g_hwnd, WM_ACTIVATE, WA_INACTIVE, kReplayTag);
+    PostMessageW(g_hwnd, WM_ACTIVATEAPP, FALSE, kReplayTag);
+    PostMessageW(g_hwnd, WM_KILLFOCUS, 0, kReplayTag);
+}
+
 LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     WNDPROC orig = g_origProc;
     if (graphics::OnMessage(m, t_inFrame || g_disabled))
         return 0;
+    if (t_inFrame && !g_disabled && IsFocusLoss(m, w)) {
+        g_heldFocusLoss = true;
+        return m == WM_NCACTIVATE ? DefWindowProcW(h, m, w, l) : 0;
+    }
     if (t_inFrame || g_disabled)
         return CallWindowProcW(orig, h, m, w, l);
 
@@ -290,7 +341,10 @@ LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return TRUE;
     }
 
-    {
+    const bool replay = l == kReplayTag && IsFocusLoss(m, w);
+    if (replay)
+        l = 0;
+    else {
         std::lock_guard<std::recursive_mutex> lk(g_imgui);
         if (g_context)
             ImGui_ImplWin32_WndProcHandler(h, m, w, l);
@@ -375,6 +429,43 @@ void UpdateWithoutFocus(ImGuiViewport* vp)
 
 void SetFocusNowhere(ImGuiViewport*) {}
 
+int PendingTextures()
+{
+    int n = 0;
+    for (ImTextureData* tex : ImGui::GetPlatformIO().Textures)
+        n += tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates;
+    return n;
+}
+
+// A click or drag can still activate an outside window; the client then stops reading the controller.
+// Hand the foreground back once the mouse is released, so a drag keeps its capture.
+void KeepGameInFront()
+{
+    if (!g_hwnd || GetAsyncKeyState(VK_LBUTTON) < 0 || GetAsyncKeyState(VK_RBUTTON) < 0 || GetAsyncKeyState(VK_MBUTTON) < 0)
+        return;
+    const HWND fg = GetForegroundWindow();
+    if (!fg || fg == g_hwnd)
+        return;
+    // Focusing the game window closes open popups (colour pickers, combos).
+    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        return;
+    const ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    for (int i = 1; i < pio.Viewports.Size; i++) {
+        if ((HWND)pio.Viewports[i]->PlatformHandleRaw != fg)
+            continue;
+        const bool ok = SetForegroundWindow(g_hwnd) != 0;
+        // The outside window's focus loss reached ImGui, the game window's gain did not (sent inside the frame).
+        if (ok)
+            ImGui::GetIO().AddFocusEvent(true);
+        static int logged = 0;
+        if (logged < 5) {
+            logged++;
+            Log("overlay: an outside window took focus; game window brought back%s", ok ? "" : " (refused)");
+        }
+        return;
+    }
+}
+
 bool BindWindow(HWND hwnd)
 {
     if (hwnd == g_hwnd)
@@ -405,6 +496,9 @@ bool BindWindow(HWND hwnd)
     return true;
 }
 
+// The backend's ImageCount: frames a texture must stay unused before its destroy.
+uint32_t BackendImageCount(const FrameTarget& t) { return t.imageCount > 8 ? t.imageCount : 8; }
+
 bool BindBackend(const FrameTarget& t)
 {
     if (g_backend && (g_backendDevice != t.deviceKey || g_backendFormat != t.format || g_backendQueue != t.queue)) {
@@ -429,7 +523,7 @@ bool BindBackend(const FrameTarget& t)
     ii.Queue = t.queue;
     ii.DescriptorPoolSize = 64 + textures::kMaxTextures;
     ii.MinImageCount = 2;
-    ii.ImageCount = t.imageCount > 8 ? t.imageCount : 8;
+    ii.ImageCount = BackendImageCount(t);
     ii.PipelineInfoMain.RenderPass = t.renderPass;
     ii.PipelineInfoMain.Subpass = 0;
     ii.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
@@ -480,7 +574,9 @@ void DrawUi(const FrameTarget& t)
     if (managed) {
         ImGuiErrorRecoveryState state;
         ImGui::ErrorRecoveryStoreState(&state);
+        const int64_t t0 = perf::Now();
         managed->draw();
+        g_managedUs = perf::Since(t0);
         ImGui::ErrorRecoveryTryToRecoverState(&state);
     }
     if (!g_visible || (managed && !g_diagnostics))
@@ -541,6 +637,24 @@ void DrawUi(const FrameTarget& t)
         ImGui::ShowDemoWindow(&g_showDemo);
 }
 
+#ifdef CG_TEST
+// CHAOSGATE_TEST_ATLAS=1: text at a new size every few frames, so the font atlas takes updates, grows and drops old pages.
+void AtlasStress()
+{
+    static const bool on = GetEnvironmentVariableW(L"CHAOSGATE_TEST_ATLAS", nullptr, 0) > 0;
+    static int frame = 0;
+    if (!on)
+        return;
+    const float size = 12.0f + (float)((frame++ / 4) % 160);
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetMainViewport()->Pos.x + 20.0f, ImGui::GetMainViewport()->Pos.y + 200.0f));
+    ImGui::Begin("##atlas-stress", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PushFont(nullptr, size);
+    ImGui::TextUnformatted("Atlas 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz");
+    ImGui::PopFont();
+    ImGui::End();
+}
+#endif
+
 } // namespace
 
 bool Disabled() { return g_disabled; }
@@ -568,12 +682,16 @@ void SetToggleKey(unsigned vk)
 
 VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(ImDrawData*)>& submit)
 {
+    const int64_t frameStart = perf::Now();
     std::lock_guard<std::mutex> renderLock(g_render);
+    PostHeldFocusLoss();
     FrameScope scope;
     if (g_disabled)
         return VK_NULL_HANDLE;
 
     ImDrawData* dd = nullptr;
+    uint64_t platformUs = 0;
+    g_managedUs = 0;
     {
         std::lock_guard<std::recursive_mutex> lk(g_imgui);
         CreateContextOnce();
@@ -594,7 +712,7 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
         // ChaosGate's settings write multi_viewport; picked up within a second.
         if (ImGui::GetTime() >= g_nextViewportCheck) {
             g_nextViewportCheck = ImGui::GetTime() + 1.0;
-            const bool want = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, (HomeDir() + L"\\overlay.ini").c_str()) == 1;
+            const bool want = ViewportSetting();
             if (want != g_viewports) {
                 g_viewports = want;
                 if (want) {
@@ -632,11 +750,21 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
             }
         }
         DrawUi(t);
+#ifdef CG_TEST
+        AtlasStress();
+#endif
         ImGui::Render();
+        textures::ProcessImGui(t, BackendImageCount(t));
+        const int64_t platformStart = perf::Now();
         // Every frame, so switching outside windows on later finds the platform frame count current.
         ImGui::UpdatePlatformWindows();
         if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
+            const int pending = PendingTextures();
             ImGui::RenderPlatformWindowsDefault();
+            const int left = PendingTextures();
+            if (pending > left)
+                perf::texOutside.fetch_add((uint64_t)(pending - left), std::memory_order_relaxed);
+            KeepGameInFront();
             const int n = ImGui::GetPlatformIO().Viewports.Size;
             if (n != g_viewportCount) {
                 Log("overlay: %d window(s) outside the game", n - 1);
@@ -646,13 +774,22 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
         g_wantMouse = io.WantCaptureMouse;
         g_wantKeyboard = io.WantCaptureKeyboard;
         dd = ImGui::GetDrawData();
+        platformUs = perf::Since(platformStart);
     }
+    const uint64_t lockedUs = perf::Since(frameStart);
+    perf::build.Add(lockedUs > g_managedUs + platformUs ? lockedUs - g_managedUs - platformUs : 0);
+    perf::managed.Add(g_managedUs);
+    perf::platform.Add(platformUs);
 
-    if (!dd || dd->TotalVtxCount == 0 || dd->DisplaySize.x <= 0.0f || dd->DisplaySize.y <= 0.0f)
-        return VK_NULL_HANDLE;
-    VkSemaphore s = submit(dd);
-    if (s != VK_NULL_HANDLE)
-        stats.overlayFrames++;
+    VkSemaphore s = VK_NULL_HANDLE;
+    if (dd && dd->TotalVtxCount != 0 && dd->DisplaySize.x > 0.0f && dd->DisplaySize.y > 0.0f) {
+        const int64_t submitStart = perf::Now();
+        s = submit(dd);
+        perf::submit.Add(perf::Since(submitStart));
+        if (s != VK_NULL_HANDLE)
+            stats.overlayFrames++;
+    }
+    perf::frame.Add(perf::Since(frameStart));
     return s;
 }
 

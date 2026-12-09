@@ -59,12 +59,16 @@ public static class Plugins
         return new List<string>();
     }
 
-    public sealed record Status(string Name, string? Error);
+    /// <summary>Hold is set when the framework did not load the plugin on purpose (revoked, paused, waiting for a game version).</summary>
+    public sealed record Status(string Name, string? Error, Hold? Hold = null);
 
-    /// <summary>Enabled plugins by display name, with the error the framework last recorded for each.</summary>
+    public sealed record Hold(string Badge, string Text);
+
+    /// <summary>Enabled plugins by display name, with the error or hold the framework last recorded for each.</summary>
     public static List<Status> EnabledStatus()
     {
         var errors = ReadErrors();
+        var holds = ReadHolds(Path.Combine(LauncherSettings.HomeDir, "plugin-holds.json"));
         var list = new List<Status>();
         foreach (var id in Enabled())
         {
@@ -72,9 +76,44 @@ public static class Plugins
                 continue;
             var name = DisplayName(Path.Combine(LauncherSettings.HomeDir, "plugins", id));
             var error = errors.GetValueOrDefault(id);
-            list.Add(name == null ? new Status(id, error ?? "not installed") : new Status(name.Length > 0 ? name : id, error));
+            var hold = error == null ? holds.GetValueOrDefault(id) : null;
+            list.Add(name == null ? new Status(id, error ?? "not installed") : new Status(name.Length > 0 ? name : id, error, hold));
         }
         return list;
+    }
+
+    // Older frameworks do not write it; a missing or unreadable file means no holds.
+    public static Dictionary<string, Hold> ReadHolds(string path)
+    {
+        var result = new Dictionary<string, Hold>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!File.Exists(path))
+                return result;
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                return result;
+            foreach (var p in doc.RootElement.EnumerateObject())
+            {
+                if (p.Value.ValueKind != JsonValueKind.Object)
+                    continue;
+                string badge = "", text = "";
+                foreach (var f in p.Value.EnumerateObject())
+                    if (f.Value.ValueKind == JsonValueKind.String)
+                    {
+                        if (f.Name.Equals("Badge", StringComparison.OrdinalIgnoreCase))
+                            badge = f.Value.GetString()!.Trim();
+                        else if (f.Name.Equals("Text", StringComparison.OrdinalIgnoreCase))
+                            text = f.Value.GetString()!.Trim();
+                    }
+                if (text.Length > 0)
+                    result[p.Name] = new Hold(badge.Length > 0 ? badge : "HELD", text);
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return result;
     }
 
     // Null when the plugin folder has no readable plugin.json.
@@ -123,14 +162,12 @@ public static class Plugins
 
     public static List<string> LaunchArgumentList()
     {
-        var result = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var perPlugin = new List<IReadOnlyList<string>>();
         foreach (var name in Enabled())
         {
             if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
                 continue;
             var path = Path.Combine(LauncherSettings.HomeDir, "pluginConfigs", name, "launch.json");
-            List<string> args;
             try
             {
                 if (!File.Exists(path))
@@ -138,32 +175,52 @@ public static class Plugins
                 using var doc = JsonDocument.Parse(File.ReadAllText(path));
                 if (!doc.RootElement.TryGetProperty("args", out var a) || a.ValueKind != JsonValueKind.Array)
                     continue;
-                args = a.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.String).Select(v => v.GetString()!).ToList();
+                perPlugin.Add(a.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.String).Select(v => v.GetString()!).ToList());
             }
             catch (Exception)
             {
-                continue;
             }
+        }
+        return FilterArguments(perPlugin);
+    }
+
+    /// <summary>The allowed flags with valid values from each plugin's list, in order; the first valid use of a flag wins.</summary>
+    public static List<string> FilterArguments(IEnumerable<IReadOnlyList<string>> perPlugin)
+    {
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var args in perPlugin)
+        {
             for (var i = 0; i < args.Count; i++)
             {
-                if (!Allowed.TryGetValue(args[i], out var rule) || !seen.Add(args[i]))
+                var flag = args[i];
+                if (!Allowed.TryGetValue(flag, out var rule))
                     continue;
                 if (rule.Kind == Kind.Flag)
                 {
-                    result.Add(args[i]);
+                    if (seen.Add(flag))
+                        result.Add(flag);
                     continue;
                 }
-                if (i + 1 >= args.Count)
-                    break;
+                // A missing value never takes the next flag in its place.
+                if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    continue;
                 var value = args[++i];
+                if (seen.Contains(flag))
+                    continue;
+                string? accepted = null;
                 if (rule.Kind == Kind.Resolution && ValidResolution(value))
-                    result.Add(args[i - 1] + " " + value);
+                    accepted = value;
                 else if (rule.Kind == Kind.Choice && rule.Choices!.Contains(value))
-                    result.Add(args[i - 1] + " " + value);
+                    accepted = value;
                 else if (rule.Kind == Kind.Number
                          && double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)
                          && n >= rule.Min && n <= rule.Max)
-                    result.Add(args[i - 1] + " " + n.ToString("0.###", CultureInfo.InvariantCulture));
+                    accepted = n.ToString("0.###", CultureInfo.InvariantCulture);
+                if (accepted == null)
+                    continue;
+                seen.Add(flag);
+                result.Add(flag + " " + accepted);
             }
         }
         return result;

@@ -163,13 +163,9 @@ public sealed class MainForm : Form
                 return;
             }
 #endif
-            if (_updater.Enabled && _settings.UpdateCheck && !_running)
-                await CheckUpdateAsync(startup: true);
-            else if (!_updater.Enabled && _updater.CanFetch && _settings.UpdateCheck)
-            {
-                await _updater.CheckAsync();
-                ApplySafety();
-            }
+            // The kill list is read at every start; only update offers follow "Check at startup".
+            if (!(_updater.Enabled && _settings.UpdateCheck && !_running && await CheckUpdateAsync(startup: true)))
+                await RefreshSafetyAsync();
         };
         Resize += (_, _) =>
         {
@@ -488,7 +484,7 @@ public sealed class MainForm : Form
         using (var band = new System.Drawing.Drawing2D.LinearGradientBrush(new Rectangle(0, 0, w, cap),
                    LauncherTheme.Mix(t.Accent, t.Back, 0.34f), LauncherTheme.Mix(t.Accent, t.Back, 0.04f), 0f))
             g.FillRectangle(band, 0, 0, w, cap);
-        GateEmblem.Draw(g, new RectangleF(S(12), S(5), S(20), S(20)), 0, 0, 1f, true, halo: false);
+        GateEmblem.Draw(g, new RectangleF(S(12), S(5), S(20), S(20)), 1f, true, halo: false);
         LauncherTheme.TextSpaced(g, "CHAOSGATE", Fonts.Strip, LauncherTheme.Mix(t.Accent2, t.Back, 0.6f), S(39), S(9), 1.5f);
 
         using (var panel = new SolidBrush(t.Panel))
@@ -869,12 +865,35 @@ public sealed class MainForm : Form
     private string OverlayOffText(ClientBlock b) =>
         _install.ClientVersion.Length > 0 ? $"Off for game version {_install.ClientVersion}: {b.Reason}" : "Off: " + b.Reason;
 
-    private void ApplySafety()
+    private void ApplySafety(SafetyList? fetched)
     {
-        if (_safety.Accept(_updater.FetchedSafety) is { } problem)
+        if (_safety.Accept(fetched) is { } problem)
             Program.Log("overlay kill list: " + problem);
-        if (!IsDisposed)
-            UpdateOverlayLine();
+        if (IsDisposed)
+            return;
+        UpdateOverlayLine();
+        UpdatePluginsLine();
+    }
+
+    private bool _safetyFetching;
+
+    // Reads only the kill list from the release file; offers nothing.
+    private async Task RefreshSafetyAsync()
+    {
+        if (!_updater.CanFetch || _safetyFetching)
+            return;
+        _safetyFetching = true;
+        SafetyList? fetched;
+        try
+        {
+            fetched = await _updater.FetchSafetyAsync();
+        }
+        finally
+        {
+            _safetyFetching = false;
+        }
+        if (fetched != null)
+            ApplySafety(fetched);
     }
 
     private void UpdatePluginsLine()
@@ -890,12 +909,20 @@ public sealed class MainForm : Form
             _pluginsRow.Set($"None. Add some in game with {ToggleKeyName()}.", Level.Info);
             return;
         }
-        // Errors are the ones the framework recorded in the last game session.
+        if (_install.BackendSupportsOverlay && GameLauncher.OverlayFilesPresent && OverlayBlock() is { } block)
+        {
+            _pluginsRow.Set($"{enabled.Count} enabled, paused for this game version", Level.Warn, OverlayOffText(block));
+            return;
+        }
+        // Errors and holds are the ones the framework recorded in the last game session; a pause ends with the block.
+        enabled = enabled.Select(p => p.Hold?.Badge == "PAUSED" ? p with { Hold = null } : p).ToList();
         var failed = enabled.Where(p => p.Error != null).ToList();
-        var text = string.Join(", ", enabled.Select(p => p.Error == null ? p.Name : p.Name + " (error)"));
-        var level = failed.Count == 0 ? Level.Good : failed.Count == enabled.Count ? Level.Bad : Level.Warn;
-        var detail = failed.Count == 0 ? null : string.Join("\n", failed.Select(p => $"{p.Name}: {p.Error}"));
-        _pluginsRow.Set(text, level, detail);
+        var held = enabled.Where(p => p.Error == null && p.Hold != null).ToList();
+        var text = string.Join(", ", enabled.Select(p =>
+            p.Error != null ? p.Name + " (error)" : p.Hold != null ? $"{p.Name} ({p.Hold.Badge.ToLowerInvariant()})" : p.Name));
+        var level = failed.Count == enabled.Count ? Level.Bad : failed.Count + held.Count > 0 ? Level.Warn : Level.Good;
+        var problems = failed.Select(p => $"{p.Name}: {p.Error}").Concat(held.Select(p => $"{p.Name}: {p.Hold!.Text}")).ToList();
+        _pluginsRow.Set(text, level, problems.Count == 0 ? null : string.Join("\n", problems));
     }
 
     private void UpdateLoginLine()
@@ -909,8 +936,9 @@ public sealed class MainForm : Form
         }
         else if (LoginStore.Exists)
         {
-            _loginRow.Set("Saved by another Windows user", Level.Warn);
-            _loginValue.Text = "Login saved by another Windows user. Set it again.";
+            const string unreadable = "The saved login can't be read on this PC or account. Set it again.";
+            _loginRow.Set("Can't be read. Set it again.", Level.Warn, unreadable);
+            _loginValue.Text = unreadable;
             _loginValue.ForeColor = T.Warn;
         }
         else
@@ -927,12 +955,24 @@ public sealed class MainForm : Form
         var running = GameLauncher.FindRunningClients(_install);
         foreach (var p in running)
             p.Dispose();
+        var exited = _running && running.Length == 0;
         _running = running.Length > 0;
         if (_starting && (_running || DateTime.UtcNow >= _startingUntil || StartingLauncherExited()))
             EndStarting();
+        if (exited)
+            OnGameExited();
         UpdateAnimation();
         _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : _install.HasOfficialLauncher ? GateMode.Idle : GateMode.Offline;
         SetButtons();
+    }
+
+    // The session's plugin errors and holds are on disk now; the client is not hashed again.
+    private async void OnGameExited()
+    {
+        UpdateOverlayLine();
+        UpdateLoginLine();
+        UpdatePluginsLine();
+        await RefreshSafetyAsync();
     }
 
     private void SetButtons()
@@ -1078,7 +1118,7 @@ public sealed class MainForm : Form
         if (text != null)
             _updateLabel.Text = text;
         else if (_offer != null)
-            _updateLabel.Text = AppUpdater.OfferText(_offer);
+            _updateLabel.Text = AppUpdater.OfferText(_offer, _updater.LoadState());
         else if (_updateLabel.Text.Length == 0)
             _updateLabel.Text = $"Version {LauncherUpdate.Version}. " + (_updater.DisabledReason ?? "");
         _updateLabel.ForeColor = _offer != null ? Accent : Dim;
@@ -1087,10 +1127,11 @@ public sealed class MainForm : Form
         SetButtons();
     }
 
-    private async Task CheckUpdateAsync(bool startup)
+    // True when a check ran; it also refreshes the kill list.
+    private async Task<bool> CheckUpdateAsync(bool startup)
     {
         if (_checking || !_updater.Enabled || _running || _confirmFailed || LauncherUpdate.RecoveryError != null || _needsRepair)
-            return;
+            return false;
         _checking = true;
         UpdateUpdateRow("Checking for updates...");
         var betaAtStart = _settings.UpdateBeta;
@@ -1104,13 +1145,13 @@ public sealed class MainForm : Form
             _checking = false;
         }
         if (IsDisposed)
-            return;
-        ApplySafety();
+            return true;
+        ApplySafety(_updater.FetchedSafety);
         // The test-version setting changed while the check ran: its toggle could not start a check, so run it now.
         if (_settings.UpdateBeta != betaAtStart)
         {
             await CheckUpdateAsync(startup);
-            return;
+            return true;
         }
         r = AppUpdater.ForSetting(r, _settings.UpdateBeta);
         _offer = r.Kind == CheckKind.Available ? r.Release : null;
@@ -1132,6 +1173,7 @@ public sealed class MainForm : Form
                 UpdateUpdateRow((r.Kind == CheckKind.Refused ? "Update refused: " : "Update check failed: ") + r.Message);
                 break;
         }
+        return true;
     }
 
     private void ShowUpdateNotes()

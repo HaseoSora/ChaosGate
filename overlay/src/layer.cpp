@@ -10,7 +10,9 @@
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "log.h"
+#include "memory.h"
 #include "overlay.h"
+#include "perf.h"
 #include "texswap.h"
 
 namespace {
@@ -28,7 +30,7 @@ template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(han
     X(CreateRenderPass) X(DestroyRenderPass) X(CreateCommandPool) X(DestroyCommandPool) \
     X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
     X(CmdBeginRenderPass) X(CmdEndRenderPass) \
-    X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
+    X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) X(QueueWaitIdle)
 
 #define CG_DECLARE(name) PFN_vk##name name = nullptr;
 
@@ -595,6 +597,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         rbi.framebuffer = s->framebuffers[index];
         rbi.renderArea.extent = s->extent;
         d->CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        // Textures were uploaded by textures::ProcessImGui before any viewport rendered.
         ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
@@ -628,6 +631,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_QueuePresentKHR(VkQueue queue, const VkPresent
     if (!d)
         return VK_ERROR_DEVICE_LOST;
     cg::stats.presents++;
+    cg::perf::MinuteTick();
+    cg::memory::NewFrame();
     if (info->swapchainCount == 1 && !cg::overlay::Disabled()) {
         SwapchainData* s = FindSwapchain(info->pSwapchains[0]);
         if (s && s->dev == d) {
@@ -718,6 +723,17 @@ VKAPI_ATTR VkResult VKAPI_CALL Wrapped_AllocateCommandBuffers(VkDevice device, c
     return r;
 }
 
+// Counts the backend's texture-upload queue waits.
+VKAPI_ATTR VkResult VKAPI_CALL Counted_QueueWaitIdle(VkQueue queue)
+{
+    DeviceData* d = FindDevice(Key(queue));
+    if (!d || !d->QueueWaitIdle)
+        return VK_ERROR_DEVICE_LOST;
+    cg::perf::queueWaits.fetch_add(1, std::memory_order_relaxed);
+    cg::perf::queueWaitsTotal.fetch_add(1, std::memory_order_relaxed);
+    return d->QueueWaitIdle(queue);
+}
+
 } // namespace
 
 namespace cg::overlay {
@@ -727,6 +743,8 @@ PFN_vkVoidFunction BackendLoader(const char* name, void* user)
     auto* d = static_cast<DeviceData*>(user);
     if (!strcmp(name, "vkAllocateCommandBuffers"))
         return (PFN_vkVoidFunction)&Wrapped_AllocateCommandBuffers;
+    if (!strcmp(name, "vkQueueWaitIdle"))
+        return (PFN_vkVoidFunction)&Counted_QueueWaitIdle;
     static const char* const instancePrefixes[] = {"vkGetPhysicalDevice", "vkEnumeratePhysicalDevice", "vkEnumerateDevice",
                                                    "vkDestroySurface", "vkDestroyInstance", "vkCreateDevice"};
     for (const char* prefix : instancePrefixes)
@@ -768,14 +786,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion
     return VK_SUCCESS;
 }
 
-BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         // The loader unloads layers on vkDestroyInstance; the window subclass must outlive that.
         HMODULE pinned = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&DllMain), &pinned);
-        DisableThreadLibraryCalls(module);
+    } else if (reason == DLL_THREAD_ATTACH) {
+        // Thread attach stays on: new threads get the root breakpoints from memory.cpp's worker.
+        cg::memory::OnThreadAttach();
     }
     return TRUE;
 }

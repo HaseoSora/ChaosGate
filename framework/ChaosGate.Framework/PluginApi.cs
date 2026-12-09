@@ -85,7 +85,7 @@ public sealed unsafe partial class GameInfo
 {
     internal GameInfo() { }
     public nint WindowHandle => Native.Api->WindowHandle();
-    public string ClientVersion => new((sbyte*)Native.Api->ClientVersion());
+    public string ClientVersion => Native.ClientVersion();
     public bool IsFocused => Native.Api->GameFocused() != 0;
     public double Time => Native.Api->Time();
 

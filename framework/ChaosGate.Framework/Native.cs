@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 namespace ChaosGate;
 
 // Mirror of overlay/src/api.h. Field order is the ABI.
+// SuppressGCTransition only on calls that take no lock, never block, never log, never bake glyphs and never call back into .NET.
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct NativeApi
 {
@@ -14,22 +15,22 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<nint> WindowHandle;
     public delegate* unmanaged<byte*> ClientVersion;
     public delegate* unmanaged<char*> HomeDir;
-    public delegate* unmanaged<byte> MenuOpen;
+    public delegate* unmanaged[SuppressGCTransition]<byte> MenuOpen;
     public delegate* unmanaged<byte, void> SetMenuOpen;
     public delegate* unmanaged<byte> DiagnosticsOpen;
     public delegate* unmanaged<byte, void> SetDiagnosticsOpen;
     public delegate* unmanaged<byte> GameFocused;
     public delegate* unmanaged<uint, byte, void> PostKey;
-    public delegate* unmanaged<double> Time;
+    public delegate* unmanaged[SuppressGCTransition]<double> Time;
 
     public delegate* unmanaged<byte*, byte*, int, byte> Begin;
     public delegate* unmanaged<void> End;
     public delegate* unmanaged<byte*, Vec2, int, int, byte> BeginChild;
     public delegate* unmanaged<void> EndChild;
-    public delegate* unmanaged<Vec2, int, void> SetNextWindowPos;
-    public delegate* unmanaged<Vec2, int, void> SetNextWindowSize;
-    public delegate* unmanaged<Vec2, Vec2, void> SetNextWindowSizeConstraints;
-    public delegate* unmanaged<float, void> SetNextWindowBgAlpha;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2, int, void> SetNextWindowPos;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2, int, void> SetNextWindowSize;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2, Vec2, void> SetNextWindowSizeConstraints;
+    public delegate* unmanaged[SuppressGCTransition]<float, void> SetNextWindowBgAlpha;
 
     public delegate* unmanaged<byte*, void> Text;
     public delegate* unmanaged<Vec4, byte*, void> TextColored;
@@ -58,18 +59,18 @@ internal unsafe struct NativeApi
 
     public delegate* unmanaged<void> Separator;
     public delegate* unmanaged<byte*, void> SeparatorText;
-    public delegate* unmanaged<float, float, void> SameLine;
-    public delegate* unmanaged<void> Spacing;
-    public delegate* unmanaged<Vec2, void> Dummy;
-    public delegate* unmanaged<float, void> Indent;
-    public delegate* unmanaged<float, void> Unindent;
-    public delegate* unmanaged<void> BeginGroup;
+    public delegate* unmanaged[SuppressGCTransition]<float, float, void> SameLine;
+    public delegate* unmanaged[SuppressGCTransition]<void> Spacing;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2, void> Dummy;
+    public delegate* unmanaged[SuppressGCTransition]<float, void> Indent;
+    public delegate* unmanaged[SuppressGCTransition]<float, void> Unindent;
+    public delegate* unmanaged[SuppressGCTransition]<void> BeginGroup;
     public delegate* unmanaged<void> EndGroup;
-    public delegate* unmanaged<Vec2> ContentRegionAvail;
-    public delegate* unmanaged<float, void> SetNextItemWidth;
-    public delegate* unmanaged<float> FrameHeight;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> ContentRegionAvail;
+    public delegate* unmanaged[SuppressGCTransition]<float, void> SetNextItemWidth;
+    public delegate* unmanaged[SuppressGCTransition]<float> FrameHeight;
     public delegate* unmanaged<byte*, Vec2> CalcTextSize;
-    public delegate* unmanaged<void> AlignTextToFramePadding;
+    public delegate* unmanaged[SuppressGCTransition]<void> AlignTextToFramePadding;
 
     public delegate* unmanaged<byte*, int, byte> BeginTabBar;
     public delegate* unmanaged<void> EndTabBar;
@@ -82,16 +83,16 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<void> TableNextRow;
     public delegate* unmanaged<byte> TableNextColumn;
 
-    public delegate* unmanaged<byte*, void> PushId;
+    public delegate* unmanaged[SuppressGCTransition]<byte*, void> PushId;
     public delegate* unmanaged<void> PopId;
-    public delegate* unmanaged<byte> IsItemHovered;
-    public delegate* unmanaged<byte> IsWindowHovered;
-    public delegate* unmanaged<int, Vec4, void> PushStyleColor;
+    public delegate* unmanaged[SuppressGCTransition]<byte> IsItemHovered;
+    public delegate* unmanaged[SuppressGCTransition]<byte> IsWindowHovered;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec4, void> PushStyleColor;
     public delegate* unmanaged<int, void> PopStyleColor;
-    public delegate* unmanaged<int, float, void> PushStyleVar;
-    public delegate* unmanaged<int, Vec2, void> PushStyleVar2;
+    public delegate* unmanaged[SuppressGCTransition]<int, float, void> PushStyleVar;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2, void> PushStyleVar2;
     public delegate* unmanaged<int, void> PopStyleVar;
-    public delegate* unmanaged<byte, void> BeginDisabled;
+    public delegate* unmanaged[SuppressGCTransition]<byte, void> BeginDisabled;
     public delegate* unmanaged<void> EndDisabled;
     public delegate* unmanaged<byte*, byte> BeginPopupContextItem;
     public delegate* unmanaged<byte*, void> OpenPopup;
@@ -102,29 +103,29 @@ internal unsafe struct NativeApi
 
     public delegate* unmanaged<int, Vec4, void> StyleSetColor;
     public delegate* unmanaged<StyleParams*, void> StyleSetParams;
-    public delegate* unmanaged<int, Vec2, Vec2, Vec4, float, void> DrawLine;
-    public delegate* unmanaged<int, Vec2, Vec2, Vec4, float, float, void> DrawRect;
-    public delegate* unmanaged<int, Vec2, Vec2, Vec4, float, void> DrawRectFilled;
-    public delegate* unmanaged<int, Vec2, Vec2, Vec4, Vec4, Vec4, Vec4, void> DrawRectGradient;
-    public delegate* unmanaged<int, Vec2, Vec2, Vec2, Vec4, void> DrawTriangleFilled;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2, Vec2, Vec4, float, void> DrawLine;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2, Vec2, Vec4, float, float, void> DrawRect;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2, Vec2, Vec4, float, void> DrawRectFilled;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2, Vec2, Vec4, Vec4, Vec4, Vec4, void> DrawRectGradient;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2, Vec2, Vec2, Vec4, void> DrawTriangleFilled;
     public delegate* unmanaged<int, Vec2, Vec4, byte*, int, float, void> DrawText;
-    public delegate* unmanaged<Vec2> WindowPos;
-    public delegate* unmanaged<Vec2> WindowSize;
-    public delegate* unmanaged<Vec2> CursorScreenPos;
-    public delegate* unmanaged<Vec2, void> SetCursorScreenPos;
-    public delegate* unmanaged<Vec2> ItemRectMin;
-    public delegate* unmanaged<Vec2> ItemRectMax;
-    public delegate* unmanaged<Vec2> DisplaySize;
-    public delegate* unmanaged<int, float, void> PushFont;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> WindowPos;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> WindowSize;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> CursorScreenPos;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2, void> SetCursorScreenPos;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> ItemRectMin;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> ItemRectMax;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> DisplaySize;
+    public delegate* unmanaged[SuppressGCTransition]<int, float, void> PushFont;
     public delegate* unmanaged<void> PopFont;
     public delegate* unmanaged<byte*, float*, int, byte> ColorEdit4;
-    public delegate* unmanaged<uint> ToggleKey;
+    public delegate* unmanaged[SuppressGCTransition]<uint> ToggleKey;
     public delegate* unmanaged<uint, void> SetToggleKey;
-    public delegate* unmanaged<byte> IsItemClicked;
+    public delegate* unmanaged[SuppressGCTransition]<byte> IsItemClicked;
     public delegate* unmanaged<void> SetNextWindowFocus;
     public delegate* unmanaged<byte> BeginTooltip;
     public delegate* unmanaged<void> EndTooltip;
-    public delegate* unmanaged<Vec2> MousePos;
+    public delegate* unmanaged[SuppressGCTransition]<Vec2> MousePos;
 
     public delegate* unmanaged<ulong> ImageBase;
     public delegate* unmanaged<ulong, ulong> AbsAddress;
@@ -135,17 +136,17 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<int, void> RootDisarm;
     public delegate* unmanaged<int, ulong*, ulong*, byte> RootLatest;
     public delegate* unmanaged<void> RootMaintain;
-    public delegate* unmanaged<byte> TextInputActive;
+    public delegate* unmanaged[SuppressGCTransition]<byte> TextInputActive;
     public delegate* unmanaged<byte*, byte> GraphicsCommand;
     public delegate* unmanaged<byte> GraphicsState;
-    public delegate* unmanaged<void> UiCheckpoint;
-    public delegate* unmanaged<byte> UiRecover;
+    public delegate* unmanaged[SuppressGCTransition]<void> UiCheckpoint;
+    public delegate* unmanaged[SuppressGCTransition]<byte> UiRecover;
     public delegate* unmanaged<uint, uint, void*, uint, uint> TextureCreate;
     public delegate* unmanaged<uint, void*, uint, byte> TextureUpdate;
     public delegate* unmanaged<uint, void> TextureDestroy;
     public delegate* unmanaged<int, uint, Vec2, Vec2, Vec2, Vec2, Vec4, void> DrawImage;
-    public delegate* unmanaged<int, Vec2*, int, Vec4, void> DrawPolygon;
-    public delegate* unmanaged<int, Vec2*, int, Vec4, float, byte, void> DrawPolyline;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2*, int, Vec4, void> DrawPolygon;
+    public delegate* unmanaged[SuppressGCTransition]<int, Vec2*, int, Vec4, float, byte, void> DrawPolyline;
 #if CHAOSGATE_EXT
     public void* Ext0;
 #endif
@@ -223,5 +224,8 @@ internal static unsafe class Native
     public const uint ApiVersion = 16;
 #endif
     public static NativeApi* Api;
-    public static string ClientVersion() => new((sbyte*)Api->ClientVersion());
+    private static string? _clientVersion;
+
+    // The overlay reads the version once, before the framework starts.
+    public static string ClientVersion() => _clientVersion ??= new string((sbyte*)Api->ClientVersion());
 }

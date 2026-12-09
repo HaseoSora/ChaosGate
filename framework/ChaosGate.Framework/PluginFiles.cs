@@ -5,6 +5,23 @@ namespace ChaosGate;
 // File work on plugin folders. Holds no state, so worker tasks can call it.
 internal static class PluginFiles
 {
+    /// <summary>Copies a file that could not be read to NAME.bad, or NAME.bad-TIME when that exists. The copy's path; null when none was made.</summary>
+    public static string? KeepBadCopy(string path)
+    {
+        try
+        {
+            var copy = path + ".bad";
+            if (File.Exists(copy))
+                copy = path + ".bad-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
+            File.Copy(path, copy, overwrite: false);
+            return copy;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     /// <summary>SHA-256 of the folder's top-level files in name order; empty when one cannot be read.</summary>
     public static string Hash(string dir)
     {

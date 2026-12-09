@@ -1,6 +1,5 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace ChaosGate;
 
@@ -8,7 +7,7 @@ internal static unsafe class Host
 {
     public static string HomeDir { get; private set; } = "";
     public static string AppDir { get; private set; } = "";
-    public static string Version => typeof(Host).Assembly.GetName().Version?.ToString(3) ?? "?";
+    public static string Version => typeof(Host).Assembly.GetName().Version is { } v ? v.ToString(v.Revision > 0 ? 4 : 3) : "?";
     public static string LogDir => Path.Combine(HomeDir, "logs");
     // Named by the overlay's Log: one file per game process.
     public static string LogPath => Path.Combine(LogDir, $"overlay-{Environment.ProcessId}.log");
@@ -16,11 +15,12 @@ internal static unsafe class Host
 
     public static void Log(string text)
     {
-        var bytes = Encoding.UTF8.GetBytes(text + "\0");
-        fixed (byte* p = bytes) Native.Api->Log(p);
+        var z = Utf8.Z(text ?? "", stackalloc byte[Utf8.StackBytes], out var rented);
+        fixed (byte* p = z) Native.Api->Log(p);
+        Utf8.Return(rented);
     }
 
-    // Runs on the overlay's host thread; plugins start on the render thread in the first Draw.
+    // Runs on the overlay's host thread; plugin start begins in the first Draw.
     public static void Start()
     {
         HomeDir = new string(Native.Api->HomeDir());
@@ -72,6 +72,7 @@ internal static unsafe class Host
             try { PluginManager.Start(); }
             catch (Exception ex) { Log("plugin manager start failed: " + ex); }
         }
+        var firstDraw = false;
         foreach (var e in PluginManager.Active)
         {
             if (e.Session?.Fault is { } messageFault)
@@ -81,12 +82,18 @@ internal static unsafe class Host
             }
             Native.Api->UiCheckpoint();
             Exception? error = null;
+            var bytes = Perf.Bytes;
+            firstDraw |= e.TimeFirstDraw;
+            var jit = e.TimeFirstDraw ? Perf.Jit : default;
             try
             {
                 Timer.Restart();
                 e.PluginContext?.RaiseUpdate();
                 e.Instance?.Draw();
                 e.DrawMs = e.DrawMs * 0.95 + Timer.Elapsed.TotalMilliseconds * 0.05;
+                Perf.AddDraw(e, Timer.ElapsedTicks, Perf.Bytes - bytes);
+                if (e.TimeFirstDraw)
+                    Perf.FirstDraw(e, Timer.ElapsedTicks, jit);
             }
             catch (Exception ex)
             {
@@ -100,6 +107,13 @@ internal static unsafe class Host
             else if (unbalanced)
                 StackWarning(e, "Draw");
         }
+        // After the draws, so a plugin's Initialize and its first Draw fall in different frames.
+        if (!PluginManager.Started)
+        {
+            try { PluginManager.FinishStart(load: !firstDraw); }
+            catch (Exception ex) { Log("plugin manager start failed: " + ex); }
+        }
+        Perf.LogFirstDraws();
         foreach (var e in PluginManager.Active)
         {
             if (!e.SettingsOpen || e.Instance is not { HasSettings: true })
@@ -126,10 +140,18 @@ internal static unsafe class Host
                 StackWarning(e, "DrawSettings");
         }
         Native.Api->UiCheckpoint();
+        var t = Perf.Now;
         try
         {
             if (Native.Api->MenuOpen() != 0)
-                Installer.Draw();
+            {
+                // The menu reads entries the start worker is still filling.
+                if (PluginManager.Ready)
+                {
+                    Installer.Draw();
+                    Perf.Menu.Add(Perf.Now - t);
+                }
+            }
             else
                 Installer.CapturingKey = false;
         }
@@ -139,6 +161,7 @@ internal static unsafe class Host
         }
         if (Native.Api->UiRecover() != 0)
             Log("installer: unbalanced ImGui stack recovered");
+        t = Perf.Now;
         try
         {
             if (Style.Settings.Notifications)
@@ -148,9 +171,17 @@ internal static unsafe class Host
         {
             Log("notifications: " + ex.Message);
         }
+        Perf.Toasts.Add(Perf.Now - t);
         Installer.SaveIfDue();
-        PluginManager.Tick();
-        PluginManager.SaveErrorsIfChanged();
+        if (PluginManager.Started)
+        {
+            t = Perf.Now;
+            PluginManager.Tick();
+            Perf.Tick.Add(Perf.Now - t);
+            t = Perf.Now;
+            PluginManager.SaveErrorsIfChanged();
+            Perf.Errors.Add(Perf.Now - t);
+        }
         GameMemory.Maintain();
     }
 
@@ -241,7 +272,13 @@ public static unsafe class Entry
     [UnmanagedCallersOnly]
     private static void Draw()
     {
-        try { Host.Draw(); }
+        var start = Perf.Now;
+        var bytes = Perf.Bytes;
+        try
+        {
+            Host.Draw();
+            Perf.EndFrame(start, bytes);
+        }
         catch (Exception ex) { Host.Log("draw failed: " + ex); }
     }
 

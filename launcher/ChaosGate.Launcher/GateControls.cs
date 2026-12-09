@@ -15,7 +15,10 @@ internal static class Gate
     private static Font Make(string family, float size, FontStyle style)
     {
         var f = new Font(family, size, style);
-        return f.Name.Equals(family, StringComparison.OrdinalIgnoreCase) ? f : new Font("Segoe UI", size, style);
+        if (f.Name.Equals(family, StringComparison.OrdinalIgnoreCase))
+            return f;
+        f.Dispose();
+        return new Font("Segoe UI", size, style);
     }
 
     public static Color PassiveBar(LauncherTheme t) => LauncherTheme.Mix(t.Accent, t.Back, 0.35f);

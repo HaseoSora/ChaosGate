@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "log.h"
+#include "perf.h"
 
 namespace cg {
 
@@ -106,6 +107,55 @@ void Log(const char* fmt, ...)
     }
     fflush(g_log);
 }
+
+namespace perf {
+
+void MinuteTick()
+{
+    static std::atomic<uint64_t> next{0};
+    static uint64_t lastPresents = 0, lastDrawn = 0;
+    const uint64_t now = GetTickCount64();
+    uint64_t due = next.load(std::memory_order_relaxed);
+    if (now < due || !next.compare_exchange_strong(due, now + IntervalMs()))
+        return;
+    const uint64_t presents = stats.presents.load(), drawn = stats.overlayFrames.load();
+    const uint64_t dp = presents - lastPresents, dd = drawn - lastDrawn;
+    lastPresents = presents;
+    lastDrawn = drawn;
+    const Snap f = Take(frame), b = Take(build), m = Take(managed), p = Take(platform), s = Take(submit);
+    const uint64_t submits = Take(gameSubmits);
+    const Snap tp = Take(texPasses);
+    const uint64_t tu = Take(texUploads), tf = Take(texFallback), qw = Take(queueWaits), outside = Take(texOutside);
+    const Snap mt = Take(maintain), sc = Take(scans);
+    const uint64_t rescans = Take(emptyRescans), rd = Take(reads), attached = Take(attachArmed);
+    const Snap hc = Take(hashCopy), hf = Take(hashFnv);
+    const uint64_t rejects = Take(prefixRejects);
+    if (due == 0)
+        return;
+    if (dp)
+        Log("perf: overlay in the last minute: %llu presents, %llu drawn, %.1f game submits per present; avg/max us: frame %llu/%llu, "
+            "build %llu/%llu, plugins %llu/%llu, outside windows %llu/%llu, submit %llu/%llu",
+            (unsigned long long)dp, (unsigned long long)dd, (double)submits / (double)dp, f.Avg(), (unsigned long long)f.max, b.Avg(),
+            (unsigned long long)b.max, m.Avg(), (unsigned long long)m.max, p.Avg(), (unsigned long long)p.max, s.Avg(),
+            (unsigned long long)s.max);
+    if (tp.n || tu || tf || qw || outside)
+        Log("perf: ImGui textures in the last minute: %llu uploaded in %llu passes, pass total %llu us, max %llu us; %llu left to the "
+            "backend, %llu queue waits, %llu uploaded inside outside windows",
+            (unsigned long long)tu, (unsigned long long)tp.n, (unsigned long long)tp.sum, (unsigned long long)tp.max,
+            (unsigned long long)tf, (unsigned long long)qw, (unsigned long long)outside);
+    if (rd || mt.n || sc.n || rescans || attached)
+        Log("perf: memory in the last minute: %llu reads; maintain %llu calls, avg %llu us, max %llu us; %llu threads armed on attach; "
+            "%llu scans, total %llu us, max %llu us; %llu empty rescans",
+            (unsigned long long)rd, (unsigned long long)mt.n, mt.Avg(), (unsigned long long)mt.max, (unsigned long long)attached,
+            (unsigned long long)sc.n, (unsigned long long)sc.sum, (unsigned long long)sc.max, (unsigned long long)rescans);
+    if (hc.n || rejects)
+        Log("perf: texswap hashing in the last minute: %llu uploads; copy total %llu us, max %llu us; hash total %llu us, max %llu us; "
+            "%llu ruled out by their first rows",
+            (unsigned long long)hc.n, (unsigned long long)hc.sum, (unsigned long long)hc.max, (unsigned long long)hf.sum,
+            (unsigned long long)hf.max, (unsigned long long)rejects);
+}
+
+} // namespace perf
 
 void AssertFailed(const char* expr, const char* file, int line)
 {

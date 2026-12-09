@@ -13,7 +13,11 @@ internal static partial class Installer
         public string Stamp = "";
         public GameTexture? Texture;
         public long CheckedAt;
+        // A later check runs on a worker; the current texture stays until it finishes.
+        public Task<IconCheck?>? Pending;
     }
+
+    private sealed record IconCheck(string Stamp, int Width, int Height, byte[]? Rgba);
 
     private static readonly Dictionary<string, IconSlot> Icons = new(StringComparer.OrdinalIgnoreCase);
     private static int _iconScan = -1;
@@ -57,21 +61,32 @@ internal static partial class Installer
             return null;
         if (!Icons.TryGetValue(dir, out var slot))
             Icons[dir] = slot = new IconSlot();
+        if (slot.Pending is { } pending)
+        {
+            if (!pending.IsCompleted)
+                return slot.Texture;
+            slot.Pending = null;
+            if (pending.IsCompletedSuccessfully && pending.Result is { } r && r.Stamp != slot.Stamp)
+            {
+                slot.Stamp = r.Stamp;
+                slot.Texture?.Dispose();
+                slot.Texture = r.Rgba == null ? null : CreateIcon(path: Path.Combine(dir, "icon.png"), r);
+            }
+            return slot.Texture;
+        }
         var now = Environment.TickCount64;
         if (slot.CheckedAt != 0 && now - slot.CheckedAt < 2000)
             return slot.Texture;
+        var first = slot.CheckedAt == 0;
         slot.CheckedAt = now;
         var path = Path.Combine(dir, "icon.png");
-        string stamp;
-        try
+        if (!first)
         {
-            var f = new FileInfo(path);
-            stamp = f.Exists ? $"{f.Length}/{f.LastWriteTimeUtc.Ticks}" : "";
+            var known = slot.Stamp;
+            slot.Pending = Task.Run(() => CheckIcon(path, known));
+            return slot.Texture;
         }
-        catch (Exception)
-        {
-            stamp = "";
-        }
+        var stamp = IconStamp(path);
         if (stamp == slot.Stamp)
             return slot.Texture;
         slot.Stamp = stamp;
@@ -80,7 +95,29 @@ internal static partial class Installer
         return slot.Texture;
     }
 
-    private static GameTexture? LoadIcon(string path)
+    private static string IconStamp(string path)
+    {
+        try
+        {
+            var f = new FileInfo(path);
+            return f.Exists ? $"{f.Length}/{f.LastWriteTimeUtc.Ticks}" : "";
+        }
+        catch (Exception)
+        {
+            return "";
+        }
+    }
+
+    // Worker. Null when the stamp is unchanged.
+    private static IconCheck? CheckIcon(string path, string known)
+    {
+        var stamp = IconStamp(path);
+        if (stamp == known)
+            return null;
+        return stamp.Length == 0 || DecodeIcon(path) is not { } img ? new IconCheck(stamp, 0, 0, null) : new IconCheck(stamp, img.W, img.H, img.Rgba);
+    }
+
+    private static (int W, int H, byte[] Rgba)? DecodeIcon(string path)
     {
         try
         {
@@ -90,13 +127,32 @@ internal static partial class Installer
                 Host.Log($"{path}: icon larger than {IconMaxBytes / 1024} KB, not shown");
                 return null;
             }
-            var (w, h, rgba) = Png.Decode(bytes, IconMaxSide);
-            return GameTexture.Create(w, h, rgba);
+            return Png.Decode(bytes, IconMaxSide);
         }
         catch (Exception ex)
         {
             Host.Log($"{path}: icon not shown: {ex.Message}");
             return null;
         }
+    }
+
+    private static GameTexture? CreateIcon(string path, IconCheck r)
+    {
+        try
+        {
+            return GameTexture.Create(r.Width, r.Height, r.Rgba!);
+        }
+        catch (Exception ex)
+        {
+            Host.Log($"{path}: icon not shown: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static GameTexture? LoadIcon(string path)
+    {
+        if (DecodeIcon(path) is not { } img)
+            return null;
+        return CreateIcon(path, new IconCheck("", img.W, img.H, img.Rgba));
     }
 }

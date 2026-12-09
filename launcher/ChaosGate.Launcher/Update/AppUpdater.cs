@@ -17,6 +17,8 @@ internal sealed class UpdateState
     public DateTime Started { get; set; }
     public string Previous { get; set; } = "";
     public string SkipAuto { get; set; } = "";
+    // Why SkipAuto was set: "start", "install" or "back"; empty in files of older versions.
+    public string SkipWhy { get; set; } = "";
     public string Message { get; set; } = "";
     public List<string> Moves { get; set; } = new();
     public List<string> NewFiles { get; set; } = new();
@@ -62,7 +64,9 @@ internal sealed class AppUpdater
     public string UpdateDir => Path.Combine(HomeDir, "update");
     public string PreviousDir => Path.Combine(UpdateDir, "previous");
     public string StagingDir => Path.Combine(UpdateDir, "new");
-    public string DownloadsDir => Path.Combine(HomeDir, "downloads");
+    // Not data\downloads: the framework clears that folder at every game start.
+    public string DownloadsDir => Path.Combine(UpdateDir, "downloads");
+    private string OldDownloadsDir => Path.Combine(HomeDir, "downloads");
     private string StatePath => Path.Combine(UpdateDir, "state.json");
     private string PendingPath => Path.Combine(UpdateDir, "pending.json");
     private string InstalledPath => Path.Combine(UpdateDir, "installed.json");
@@ -84,7 +88,7 @@ internal sealed class AppUpdater
             DisabledReason = "ChaosGate's folder is read-only. Update it by hand.";
     }
 
-    private static bool CanWrite(string dir)
+    internal static bool CanWrite(string dir)
     {
         try
         {
@@ -115,6 +119,7 @@ internal sealed class AppUpdater
                 st.To ??= "";
                 st.Previous ??= "";
                 st.SkipAuto ??= "";
+                st.SkipWhy ??= "";
                 st.Message ??= "";
                 st.Moves = (st.Moves ?? new()).Where(m => m != null && AppReleases.ValidPath(m)).ToList();
                 st.NewFiles = (st.NewFiles ?? new()).Where(m => m != null && AppReleases.ValidPath(m)).ToList();
@@ -278,6 +283,25 @@ internal sealed class AppUpdater
         return Pick(result, Evaluate(beta!));
     }
 
+    /// <summary>The overlay kill list of the main release, unverified (the store checks it); null when it could not be read.</summary>
+    public async Task<SafetyList?> FetchSafetyAsync()
+    {
+        if (!CanFetch)
+            return null;
+        try
+        {
+            var (main, problem) = await Fetch(ReleaseUrl, null).ConfigureAwait(false);
+            if (problem != null)
+                _log("overlay kill list not fetched: " + problem.Message);
+            return main?.Safety;
+        }
+        catch (Exception ex)
+        {
+            _log("overlay kill list not fetched: " + ex.Message);
+            return null;
+        }
+    }
+
     /// <summary>The higher offer of the main and the beta result; otherwise the main result, unless only the beta check worked.</summary>
     public static CheckResult Pick(CheckResult main, CheckResult beta)
     {
@@ -333,7 +357,20 @@ internal sealed class AppUpdater
     public static CheckResult ForSetting(CheckResult r, bool beta) =>
         r.Kind == CheckKind.Available && r.Release != null && AppReleases.IsBeta(r.Release) && !beta ? new CheckResult(CheckKind.UpToDate, "Up to date.") : r;
 
-    public static string OfferText(AppRelease r) => $"ChaosGate {r.Version} is available" + (AppReleases.IsBeta(r) ? " (test version)." : ".");
+    /// <summary>With the update state, also says when this version went wrong before.</summary>
+    public static string OfferText(AppRelease r, UpdateState? state = null)
+    {
+        var text = $"ChaosGate {r.Version} is available" + (AppReleases.IsBeta(r) ? " (test version)." : ".");
+        if (state == null || state.SkipAuto.Length == 0 || AppReleases.Compare(state.SkipAuto, r.Version) != 0)
+            return text;
+        return text + state.SkipWhy switch
+        {
+            "start" => " It did not start last time.",
+            "install" => " It did not install last time.",
+            "back" => " You went back from it last time.",
+            _ => " ChaosGate went back from it last time.",
+        };
+    }
 
     /// <summary>Downloads and checks the package, unpacked into data\update\new. Throws IOException with the reason,
     /// OperationCanceledException when cancelled.</summary>
@@ -545,6 +582,7 @@ internal sealed class AppUpdater
 #endif
             _log("update failed, restoring: " + ex);
             state.SkipAuto = r.Version;
+            state.SkipWhy = "install";
             try
             {
                 FinishRestore(state, "");
@@ -737,6 +775,7 @@ internal sealed class AppUpdater
         if (state.Phase is not (Trial or Restoring))
             return;
         state.SkipAuto = state.To;
+        state.SkipWhy = "start";
         FinishRestore(state, $"ChaosGate {state.To} did not start, so ChaosGate went back to {state.From}.");
     }
 
@@ -759,6 +798,7 @@ internal sealed class AppUpdater
         var back = state.Previous;
         state.NewFiles = current;
         state.SkipAuto = CurrentVersion;
+        state.SkipWhy = "back";
         state.From = CurrentVersion;
         state.To = back;
         FinishRestore(state, $"Went back to ChaosGate {back}.");
@@ -777,9 +817,10 @@ internal sealed class AppUpdater
         CleanFailed();
         try
         {
-            if (Directory.Exists(DownloadsDir))
-                foreach (var f in Directory.GetFiles(DownloadsDir, "ChaosGate-*.zip"))
-                    TryDelete(f);
+            foreach (var dir in new[] { DownloadsDir, OldDownloadsDir })
+                if (Directory.Exists(dir))
+                    foreach (var f in Directory.GetFiles(dir, "ChaosGate-*.zip"))
+                        TryDelete(f);
         }
         catch (Exception)
         {
@@ -797,6 +838,7 @@ internal sealed class AppUpdater
             _log($"ChaosGate {state.To} did not start up three times; restoring {state.From}");
             var back = state.Previous.Length > 0 ? state.Previous : state.From;
             state.SkipAuto = state.To;
+            state.SkipWhy = "start";
             FinishRestore(state, $"ChaosGate {state.To} did not start, so ChaosGate went back to {back}.");
             return AppReleases.Compare(CurrentVersion, back) != 0;
         }
@@ -811,6 +853,7 @@ internal sealed class AppUpdater
         if (state.Phase == Applying)
         {
             state.SkipAuto = state.To;
+            state.SkipWhy = "install";
             if (state.NewFiles.Count == 0)
                 state.NewFiles = RecordPaths(PendingPath);
         }

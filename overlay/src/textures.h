@@ -20,6 +20,9 @@ uint64_t TexId(uint32_t handle);
 
 // Render thread, backend bound, before the frame is built.
 void Process(const overlay::FrameTarget& t);
+// Render thread, after ImGui::Render and before any viewport renders: ImGui's own textures, without queue waits.
+// framesInFlight = the backend's ImageCount.
+void ProcessImGui(const overlay::FrameTarget& t, uint32_t framesInFlight);
 // Device idle, before the ImGui backend shuts down.
 void ReleaseGpu();
 

@@ -74,23 +74,71 @@ public static unsafe class Ui
 {
     private static NativeApi* A => Native.Api;
 
-    // Labels repeat every frame; cache their UTF-8 bytes instead of allocating.
-    private static readonly Dictionary<string, byte[]> Cache = new();
+    // Two generations, so text that changes every frame ages out. Cached arrays are never reused.
+    private static Dictionary<string, byte[]> _cache = new(), _older = new();
+    private const int Generation = 2048;
+    private static string? _lastText;
+    private static byte[] _lastBytes = { 0 };
+
+    // Longer strings are encoded into these in turn: no call pins more than two strings at once.
+    private static byte[] _scratchA = new byte[1024], _scratchB = new byte[1024];
+    private static bool _scratchFlip;
 
     internal static byte[] U(string? s)
     {
         s ??= "";
-        if (Cache.TryGetValue(s, out var b))
-            return b;
-        b = new byte[Encoding.UTF8.GetByteCount(s) + 1];
-        Encoding.UTF8.GetBytes(s, 0, s.Length, b, 0);
-        if (s.Length <= 128)
+        if (ReferenceEquals(s, _lastText))
         {
-            if (Cache.Count > 4096)
-                Cache.Clear();
-            Cache[s] = b;
+            Perf.TextHits++;
+            return _lastBytes;
         }
+        if (_cache.TryGetValue(s, out var b))
+        {
+            Perf.TextHits++;
+        }
+        else if (_older.Remove(s, out b))
+        {
+            Perf.TextHits++;
+            Keep(s, b);
+        }
+        else if (s.Length > 128)
+        {
+            Perf.TextLong++;
+            return Scratch(s);
+        }
+        else
+        {
+            Perf.TextMisses++;
+            b = new byte[Encoding.UTF8.GetByteCount(s) + 1];
+            Encoding.UTF8.GetBytes(s, 0, s.Length, b, 0);
+            Keep(s, b);
+        }
+        _lastText = s;
+        _lastBytes = b;
         return b;
+    }
+
+    private static void Keep(string s, byte[] b)
+    {
+        if (_cache.Count >= Generation)
+        {
+            (_older, _cache) = (_cache, _older);
+            _cache.Clear();
+            Perf.TextClears++;
+        }
+        _cache[s] = b;
+    }
+
+    private static byte[] Scratch(string s)
+    {
+        _scratchFlip = !_scratchFlip;
+        ref var buf = ref _scratchFlip ? ref _scratchA : ref _scratchB;
+        var need = Encoding.UTF8.GetMaxByteCount(s.Length) + 1;
+        if (buf.Length < need)
+            buf = new byte[Math.Max(need, buf.Length * 2)];
+        var n = Encoding.UTF8.GetBytes(s, 0, s.Length, buf, 0);
+        buf[n] = 0;
+        return buf;
     }
 
     // Begin/End depth, so a plugin's extra End cannot close a window the framework opened around it.
@@ -191,8 +239,7 @@ public static unsafe class Ui
         var cut = MathF.Min(7f * Scale, (max.Y - min.Y) * 0.4f);
         Shape.Fill(min, max, cut, Shape.Cut.BottomRight, fill);
         Shape.Outline(min, max, cut, Shape.Cut.BottomRight, off ? Theme.WithAlpha(t.Border, 0.6f) : hovered ? Theme.Mix(t.Text, t.Accent, 0.35f) : t.Accent);
-        var hash = label.IndexOf("##", StringComparison.Ordinal);
-        var text = hash < 0 ? label : label[..hash];
+        var text = VisibleLabel(label);
         if (text.Length > 0)
         {
             var ts = CalcTextSize(text);
@@ -200,6 +247,21 @@ public static unsafe class Ui
             Draw.Text(at, off ? t.TextDim : t.Text, text, face);
         }
         return r;
+    }
+
+    private static readonly Dictionary<string, string> Visible = new();
+
+    // The part of a label before "##", kept so a button drawn every frame does not cut it again.
+    private static string VisibleLabel(string label)
+    {
+        var hash = label.IndexOf("##", StringComparison.Ordinal);
+        if (hash < 0)
+            return label;
+        if (Visible.TryGetValue(label, out var text))
+            return text;
+        if (Visible.Count >= 256)
+            Visible.Clear();
+        return Visible[label] = label[..hash];
     }
 
     private static readonly Vector4 Clear = new(0, 0, 0, 0);
@@ -260,21 +322,37 @@ public static unsafe class Ui
     public static bool InputTextWithHint(string label, string hint, ref string value, int maxBytes = 256, InputTextFlags flags = InputTextFlags.None) =>
         InputTextCore(label, hint, ref value, maxBytes, flags);
 
+    // Render thread only, like every Ui call.
+    private static byte[] _inputBuf = new byte[257], _inputWas = new byte[257];
+
     private static bool InputTextCore(string label, string? hint, ref string value, int maxBytes, InputTextFlags flags)
     {
-        var buf = new byte[Math.Max(maxBytes, 1) + 1];
-        var n = Encoding.UTF8.GetBytes(value ?? "", 0, Math.Min((value ?? "").Length, maxBytes), buf, 0);
-        buf[Math.Min(n, maxBytes)] = 0;
+        var size = Math.Max(maxBytes, 1) + 1;
+        if (_inputBuf.Length < size)
+        {
+            _inputBuf = new byte[size];
+            _inputWas = new byte[size];
+        }
+        var buf = _inputBuf.AsSpan(0, size);
+        var n = Encoding.UTF8.GetBytes((value ?? "").AsSpan(0, Math.Min((value ?? "").Length, maxBytes)), buf);
+        n = Math.Min(n, maxBytes);
+        buf[n] = 0;
+        buf[..n].CopyTo(_inputWas);
         bool r;
         fixed (byte* l = U(label)) fixed (byte* b = buf)
         {
             if (hint == null)
-                r = A->InputText(l, b, buf.Length, (int)flags) != 0;
+                r = A->InputText(l, b, size, (int)flags) != 0;
             else
-                fixed (byte* h = U(hint)) r = A->InputTextWithHint(l, h, b, buf.Length, (int)flags) != 0;
+                fixed (byte* h = U(hint)) r = A->InputTextWithHint(l, h, b, size, (int)flags) != 0;
         }
-        var len = Array.IndexOf(buf, (byte)0);
-        var text = Encoding.UTF8.GetString(buf, 0, len < 0 ? buf.Length : len);
+        var len = buf.IndexOf((byte)0);
+        if (len < 0)
+            len = size;
+        // Unchanged bytes decode to the string already held; skip the new string.
+        if (len == n && buf[..len].SequenceEqual(_inputWas.AsSpan(0, n)) && value != null && n == Encoding.UTF8.GetByteCount(value))
+            return r;
+        var text = Encoding.UTF8.GetString(buf[..len]);
         if (text != value)
             value = text;
         return r;
@@ -556,7 +634,7 @@ public static unsafe class Draw
         var x = pos.X;
         foreach (var ch in text)
         {
-            var s = ch < Ascii.Length ? Ascii[ch] : ch.ToString();
+            var s = ch < Ascii.Length ? Ascii[ch] : CharText(ch);
             if (ch != ' ')
                 Text(new Vector2(x, pos.Y), color, s, font, 0f, foreground);
             x += Ui.CalcTextSize(s).X + spacing;
@@ -566,6 +644,14 @@ public static unsafe class Draw
     }
 
     private static readonly string[] Ascii = Enumerable.Range(0, 128).Select(i => ((char)i).ToString()).ToArray();
+    private static readonly Dictionary<char, string> Chars = new();
+
+    private static string CharText(char ch)
+    {
+        if (!Chars.TryGetValue(ch, out var s))
+            Chars[ch] = s = ch.ToString();
+        return s;
+    }
 
     public static void Text(Vector2 pos, Vector4 color, string text, Font font = Font.Body, float size = 0f, bool foreground = false)
     {

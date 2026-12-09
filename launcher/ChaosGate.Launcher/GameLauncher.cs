@@ -72,10 +72,26 @@ public static class GameLauncher
         }
     }
 
+    // Public and PTR clients read the same controller, so either one counts as a running game.
+    private static readonly string[] KnownClients = { "Re-Fragment", "Re-Fragment PTR" };
+
+    /// <summary>Process names that count as a running game: the configured client plus the known ones.</summary>
+    public static string[] ClientNames(string client)
+    {
+        var configured = client.Length == 0 ? "" : Path.GetFileNameWithoutExtension(client);
+        return KnownClients.Prepend(configured).Where(n => n.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
     public static Process[] FindRunningClients(GameInstall install)
     {
-        var name = Path.GetFileNameWithoutExtension(install.Client);
-        return name.Length == 0 ? Array.Empty<Process>() : Process.GetProcessesByName(name);
+        var names = ClientNames(install.Client);
+        var found = new List<Process>();
+        foreach (var p in Process.GetProcesses())
+            if (names.Contains(p.ProcessName, StringComparer.OrdinalIgnoreCase))
+                found.Add(p);
+            else
+                p.Dispose();
+        return found.ToArray();
     }
 
     private static void ApplyEnvironment(ProcessStartInfo psi, GameInstall install, bool overlay, bool autoLogin)
@@ -94,6 +110,24 @@ public static class GameLauncher
     private static string Prepend(string value, string? existing) =>
         string.IsNullOrEmpty(existing) ? value : value + Path.PathSeparator + existing;
 
-    private static string Quote(string s) =>
-        s.Contains('"') ? throw new IOException("Invalid path.") : "\"" + s.TrimEnd('\\') + "\"";
+    // Always quoted, like the official launcher; a quote inside is escaped by the usual command-line rules.
+    public static string Quote(string s)
+    {
+        s = s.TrimEnd('\\');
+        var sb = new System.Text.StringBuilder("\"");
+        var slashes = 0;
+        foreach (var c in s)
+        {
+            if (c == '\\')
+            {
+                slashes++;
+                continue;
+            }
+            sb.Append('\\', c == '"' ? slashes * 2 + 1 : slashes);
+            slashes = 0;
+            sb.Append(c);
+        }
+        sb.Append('\\', slashes);
+        return sb.Append('"').ToString();
+    }
 }

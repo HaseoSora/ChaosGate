@@ -1,5 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Text;
 
 namespace ChaosGate;
 
@@ -84,11 +83,15 @@ public sealed unsafe partial class GameMemory
     {
         if (!Available || id.Length == 0 || pattern.Length == 0)
             return 0;
-        var idBytes = Encoding.UTF8.GetBytes(id + "\0");
-        var patBytes = Encoding.UTF8.GetBytes(pattern + "\0");
-        fixed (byte* i = idBytes)
-        fixed (byte* p = patBytes)
-            return (nint)Native.Api->ResolveSig(i, p);
+        var idZ = Utf8.Z(id, stackalloc byte[256], out var idRented);
+        var patZ = Utf8.Z(pattern, stackalloc byte[512], out var patRented);
+        nint r;
+        fixed (byte* i = idZ)
+        fixed (byte* p = patZ)
+            r = (nint)Native.Api->ResolveSig(i, p);
+        Utf8.Return(idRented);
+        Utf8.Return(patRented);
+        return r;
     }
 
     /// <summary>Guarded struct read; false when the range is not fully readable.</summary>
@@ -165,6 +168,8 @@ public sealed unsafe partial class GameMemory
         if (now - _lastMaintain < 1000)
             return;
         _lastMaintain = now;
+        var t = Perf.Now;
         Native.Api->RootMaintain();
+        Perf.Maintain.Add(Perf.Now - t);
     }
 }

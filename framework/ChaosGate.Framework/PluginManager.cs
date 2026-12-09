@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.Loader;
 using System.Text.Json;
 
@@ -140,12 +141,29 @@ internal sealed class PluginSession
 // A plugin removed from its entry whose Dispose waits until no window message handler is running.
 internal sealed record RetiredPlugin(string Name, IChaosPlugin Instance, PluginContext? Context, PluginLoadContext? Alc, PluginSession? Session);
 
+// A plugin assembly read on a worker for one manifest and files hash.
+internal sealed class PreparedLoad(PluginManifest manifest, string hash)
+{
+    public PluginManifest Manifest { get; } = manifest;
+    public string Hash { get; } = hash;
+    public PluginLoadContext? Alc;
+    public Type? Type;
+    public Exception? Error;
+    public long Ticks;
+
+    public void Discard()
+    {
+        Alc?.Unload();
+        Alc = null;
+    }
+}
+
 internal sealed class PluginEntry
 {
     private PluginManifest? _installed, _available, _last;
     private RemotePlugin? _remote;
 
-    public PluginManifest? Installed { get => _installed; set { _installed = value; _last = value ?? _last; } }
+    public PluginManifest? Installed { get => _installed; set { _installed = value; _last = value ?? _last; PluginManager.StatusChanged(); } }
     public PluginManifest? Available { get => _available; set { _available = value; _last = value ?? _last; } }
     public RemotePlugin? Remote { get => _remote; set { _remote = value; _last = value?.Manifest ?? _last; } }
 
@@ -154,7 +172,10 @@ internal sealed class PluginEntry
     public string InternalName => Display.InternalName;
 
     public PluginLoadContext? Context;
-    public IChaosPlugin? Instance;
+    private IChaosPlugin? _instance;
+    public IChaosPlugin? Instance { get => _instance; set { _instance = value; PluginManager.StatusChanged(); } }
+    // Assembly read ahead of Load on a worker; Load uses it while Installed is still the manifest it was read for.
+    internal PreparedLoad? Prepared;
     public PluginContext? PluginContext;
     public volatile PluginSession? Session;
     // Hash of the installed files at the last load attempt, successful or not.
@@ -163,11 +184,29 @@ internal sealed class PluginEntry
     public string TriedAvailableHash = "";
     public bool RetryUpdate;
     public bool LoadAfterRetire;
-    public string? Error;
+    private string? _error;
+
+    public string? Error
+    {
+        get => _error;
+        set
+        {
+            if (_error == value)
+                return;
+            _error = value;
+            PluginManager.StatusChanged();
+        }
+    }
+
     public string? InstallError;
     public bool SettingsOpen;
     public double DrawMs;
     public bool StackWarned;
+    // Perf counters for the current minute.
+    public int PerfDraws;
+    public long PerfTicks, PerfMax, PerfBytes, PerfBytesMax;
+    // Loaded at start; its first Draw goes into the start perf line.
+    public bool TimeFirstDraw;
 
     public bool Loaded => Instance != null;
 
@@ -291,34 +330,185 @@ internal static partial class PluginManager
     public static string AvailableRoot => Path.Combine(Host.AppDir, "plugins-available");
     private static string StatePath => Path.Combine(Host.HomeDir, "plugins.json");
 
+    private sealed class StartWork
+    {
+        public readonly List<PluginEntry> Updates = new(), Loads = new();
+        public readonly Perf.StartTimes Times = new();
+        public long Ticks;
+    }
+
+    // Start loads still to run on the render thread, one plugin per frame.
+    private sealed class StartLoads(StartWork work)
+    {
+        public readonly StartWork Work = work;
+        public readonly Queue<PluginEntry> Queue = new();
+        public readonly HashSet<PluginEntry> Pending = new();
+        public long AutoUpdate, Loads, Total, Longest;
+        public string LongestName = "";
+        public int Frames, Skipped;
+    }
+
+    private static Task<StartWork>? _starting;
+    private static StartLoads? _startLoads;
+
+    /// <summary>False until the start work is applied. Before that a worker owns Entries, State and the caches behind them.</summary>
+    public static bool Ready { get; private set; }
+
+    /// <summary>False until every plugin switched on at start had its turn to load. File scans, remote lists, the update
+    /// check and the status files wait for it.</summary>
+    public static bool Started => Ready && _startLoads == null;
+
+    /// <summary>Switched on at start and waiting for its turn to load.</summary>
+    public static bool StartPending(PluginEntry e) =>
+        _startLoads != null && _startLoads.Pending.Contains(e) && !e.Loaded && e.Installed != null && IsEnabled(e);
+
+    // Render thread, first frame. Files, signatures and assemblies are read on a worker; FinishStart runs the plugins' code.
     public static void Start()
     {
         _renderThread = Environment.CurrentManagedThreadId;
+        _starting = Task.Run(StartOnWorker);
+    }
+
+    private static StartWork StartOnWorker()
+    {
+        var w = new StartWork();
+        var start = Perf.Now;
+        var times = w.Times;
         LoadState();
+        times.Phase("state");
         Directory.CreateDirectory(InstalledRoot);
         CleanStaging();
+        times.Phase("staging");
+        _signatureTicks = 0;
         LoadOrigins();
+        times.Phase("origins", $"signatures {Perf.Ms(_signatureTicks)} ms");
         LoadListCache();
+        times.Phase("list cache");
         CleanDownloads();
+        times.Phase("downloads");
+        _treeTicks = 0;
         Rescan();
+        times.Phase("rescan", $"tree hashes {Perf.Ms(_treeTicks)} ms");
         // Versions published while the game was closed never raise a watcher event.
-        var attempted = new HashSet<PluginEntry>();
         if (State.AutoUpdate)
-            foreach (var e in Entries.Values.Where(e => e.UpdateAvailable && !e.OfferIsRemote).ToList())
-            {
-                attempted.Add(e);
-                AutoUpdate(e);
-            }
-        foreach (var e in Entries.Values.Where(e => !e.Loaded && !attempted.Contains(e) && e.Installed != null && IsEnabled(e)).ToList())
-            Load(e);
+            w.Updates.AddRange(Entries.Values.Where(e => e.UpdateAvailable && !e.OfferIsRemote));
+        foreach (var e in Entries.Values.Where(e => !e.Loaded && !w.Updates.Contains(e) && e.Installed != null && IsEnabled(e)))
+        {
+            w.Loads.Add(e);
+            // A failed read here is retried by Load on the render thread, which reports it.
+            if (Accepts(e.Installed!.ApiLevel) && HoldOf(e) == null)
+                try { e.Prepared = Prepare(e.Installed, Hash(e.Installed)); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException) { }
+        }
+        times.Phase("assemblies");
         Watch(InstalledRoot);
         // Packages ship no plugins, so the folder may be missing; create it so a plugin dropped in later is seen.
         try { Directory.CreateDirectory(AvailableRoot); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         Watch(AvailableRoot);
-        if (RemoteActive)
-            CheckForUpdates();
+        times.Phase("watch");
+        w.Ticks = Perf.Now - start;
+        return w;
     }
+
+    // Render thread, every frame until Started. Loads at most one plugin per frame, in the start order, and none
+    // when load is false.
+    public static void FinishStart(bool load = true)
+    {
+        var frame = Perf.Now;
+        if (_startLoads != null)
+        {
+            StepStart(frame, load);
+            return;
+        }
+        if (_starting is { IsCompleted: false })
+            return;
+        var done = _starting;
+        _starting = null;
+        Ready = true;
+        if (done == null)
+            return;
+        if (!done.IsCompletedSuccessfully)
+        {
+            Host.Log("plugin manager start failed: " + (done.Exception?.InnerException ?? done.Exception));
+            return;
+        }
+        var s = new StartLoads(done.Result);
+        foreach (var e in s.Work.Updates)
+        {
+            try { AutoUpdate(e); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Host.Log($"{e.InternalName}: update at start failed: {ex.Message}");
+            }
+        }
+        s.AutoUpdate = Perf.Now - frame;
+        foreach (var e in s.Work.Loads)
+            if (s.Pending.Add(e))
+                s.Queue.Enqueue(e);
+        _startLoads = s;
+        StepStart(frame, load);
+    }
+
+    private static void StepStart(long frame, bool load)
+    {
+        var s = _startLoads!;
+        s.Frames++;
+        if (!load)
+            return;
+        var loaded = "";
+        while (s.Queue.TryDequeue(out var e))
+        {
+            s.Pending.Remove(e);
+            // Turned off, uninstalled, loaded from the menu or being updated since the start work listed it.
+            if (e.Loaded || e.Installed == null || !IsEnabled(e) || IsInstalling(e.InternalName)
+                || !Entries.TryGetValue(e.InternalName, out var cur) || cur != e)
+            {
+                if (!e.Loaded)
+                    DiscardPrepared(e);
+                s.Skipped++;
+                continue;
+            }
+            var t = Perf.Now;
+            _startTimes = s.Work.Times;
+            try { Load(e); }
+            catch (Exception ex)
+            {
+                e.Error = ex.Message;
+                Host.Log($"{e.InternalName}: load failed: {ex}");
+            }
+            finally { _startTimes = null; }
+            s.Loads += Perf.Now - t;
+            loaded = e.InternalName;
+            break;
+        }
+        var last = s.Queue.Count == 0 && loaded.Length == 0;
+        long check = 0;
+        if (last)
+        {
+            _startLoads = null;
+            var t = Perf.Now;
+            if (RemoteActive)
+                CheckForUpdates();
+            check = Perf.Now - t;
+        }
+        var ticks = Perf.Now - frame;
+        s.Total += ticks;
+        if (ticks > s.Longest)
+            (s.Longest, s.LongestName) = (ticks, loaded.Length > 0 ? loaded : "no load");
+        if (!last)
+            return;
+        var w = s.Work;
+        var skipped = s.Skipped > 0 ? $", {s.Skipped} skipped" : "";
+        Host.Log($"perf: plugin start took {Perf.Ms(w.Ticks)} ms on a worker: {w.Times.Phases}; "
+                 + $"then {Perf.Ms(s.Total)} ms on the render thread over {s.Frames} frames, longest frame {Perf.Ms(s.Longest)} ms ({s.LongestName}): "
+                 + $"auto-update {Perf.Ms(s.AutoUpdate)} ms, loads {Perf.Ms(s.Loads)} ms{skipped}, update check {Perf.Ms(check)} ms");
+        Host.Log($"perf: plugin loads at start (assembly on the worker + Initialize): {w.Times.Loads}");
+    }
+
+    // Start phase details; only set while the start loads run.
+    private static Perf.StartTimes? _startTimes;
+    private static long _signatureTicks, _treeTicks;
 
     private static void Watch(string root)
     {
@@ -373,7 +563,7 @@ internal static partial class PluginManager
     {
         e.RetryUpdate = !installed || e.Error != null;
         if (!e.RetryUpdate)
-            Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{e.Display.Name} {to}", kind: NotifyKind.Success);
+            Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{e.Display.Name} {to}", kind: NotifyKind.Success, key: e.InternalName);
         else
             Notifications.Add("Plugin update failed", $"{e.Display.Name} {to}: {e.InstallError ?? e.Error}", NotifyKind.Error);
     }
@@ -413,6 +603,7 @@ internal static partial class PluginManager
                 Host.Log($"{key}: files removed while loaded, unloading");
                 Unload(e);
             }
+            DiscardPrepared(e);
             Entries.Remove(key);
         }
         UpdateOfficial();
@@ -446,7 +637,33 @@ internal static partial class PluginManager
 
     private static readonly HashSet<string> BadNameLogged = new(StringComparer.OrdinalIgnoreCase);
 
-    public static bool IsEnabled(PluginEntry e) => State.Enabled.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase);
+    // Copy of State.Enabled for lookups; replaced, never changed, so a reader on another thread sees a whole set.
+    private static HashSet<string> _enabledSet = new(StringComparer.OrdinalIgnoreCase);
+    private static List<string>? _enabledFor;
+    private static int _enabledCount = -1;
+
+    public static bool IsEnabled(PluginEntry e)
+    {
+        var list = State.Enabled;
+        if (!ReferenceEquals(list, _enabledFor) || list.Count != _enabledCount)
+            EnabledChanged();
+        return _enabledSet.Contains(e.InternalName);
+    }
+
+    // Every change to State.Enabled calls this; the reference and count check above catches a replaced list.
+    private static void EnabledChanged()
+    {
+        var list = State.Enabled;
+        _enabledSet = new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
+        _enabledFor = list;
+        _enabledCount = list.Count;
+        StatusChanged();
+    }
+
+    private static int _statusEpoch;
+
+    /// <summary>Called when an entry's error, load state, installed copy or enabled state changes.</summary>
+    internal static void StatusChanged() => Interlocked.Increment(ref _statusEpoch);
 
     public static void SetEnabled(PluginEntry e, bool enabled)
     {
@@ -461,6 +678,7 @@ internal static partial class PluginManager
         State.Enabled.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         if (enabled)
             State.Enabled.Add(e.InternalName);
+        EnabledChanged();
     }
 
     private static void ApplyEnabled(PluginEntry e, bool enabled)
@@ -499,6 +717,7 @@ internal static partial class PluginManager
         e.SettingsOpen = false;
         Unload(e);
         State.Enabled.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
+        EnabledChanged();
         State.TextureSwap.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         State.TextureKeys.Remove(e.InternalName);
         SaveState();
@@ -524,17 +743,44 @@ internal static partial class PluginManager
     public static void Load(PluginEntry e)
     {
         var m = e.Installed;
+        var prep = e.Prepared;
+        e.Prepared = null;
+        if (prep != null && !ReferenceEquals(prep.Manifest, m))
+        {
+            prep.Discard();
+            prep = null;
+        }
+        try
+        {
+            LoadCore(e, m, ref prep);
+        }
+        finally
+        {
+            prep?.Discard();
+        }
+    }
+
+    // Takes prep (sets it to null) when it uses or keeps it.
+    private static void LoadCore(PluginEntry e, PluginManifest? m, ref PreparedLoad? prep)
+    {
         if (m == null || e.Loaded)
             return;
+        if (!IsRenderThread)
+        {
+            Host.Log($"{m.InternalName}: not loaded: Load was called off the render thread");
+            return;
+        }
         if (Retiring.Any(r => r.Name.Equals(m.InternalName, StringComparison.OrdinalIgnoreCase)))
         {
             // The old copy still owns its patches, watches and text layer; load once it is gone.
             e.LoadAfterRetire = true;
+            e.Prepared = prep;
+            prep = null;
             Host.Log($"{m.InternalName}: load waits for the previous copy to finish unloading");
             return;
         }
         e.LoadAfterRetire = false;
-        e.LoadedHash = Hash(m);
+        e.LoadedHash = prep?.Hash ?? Hash(m);
         if (!Accepts(m.ApiLevel))
         {
             e.Error = $"This plugin {Refusal(m.ApiLevel)}.";
@@ -548,20 +794,38 @@ internal static partial class PluginManager
         IChaosPlugin? created = null;
         try
         {
-            alc = new PluginLoadContext(ContextPrefix + m.InternalName, m.Directory);
-            var asm = alc.LoadBytes(Path.Combine(m.Directory, m.Assembly));
-            var type = asm.GetExportedTypes().FirstOrDefault(t => typeof(IChaosPlugin).IsAssignableFrom(t) && !t.IsAbstract)
-                       ?? throw new InvalidOperationException("no public IChaosPlugin type");
+            var t0 = Perf.Now;
+            Type type;
+            long readTicks;
+            if (prep != null)
+            {
+                var p = prep;
+                prep = null;
+                alc = p.Alc;
+                readTicks = p.Ticks;
+                if (p.Error != null)
+                    ExceptionDispatchInfo.Throw(p.Error);
+                type = p.Type!;
+            }
+            else
+            {
+                alc = new PluginLoadContext(ContextPrefix + m.InternalName, m.Directory);
+                type = PluginType(alc.LoadBytes(Path.Combine(m.Directory, m.Assembly)));
+                readTicks = Perf.Now - t0;
+                t0 = Perf.Now;
+            }
             var instance = (IChaosPlugin)Activator.CreateInstance(type)!;
             created = instance;
             ctx = new PluginContext(m);
             instance.Initialize(ctx);
+            _startTimes?.Load(m.InternalName, readTicks, Perf.Now - t0);
             e.Context = alc;
             e.Instance = instance;
             e.PluginContext = ctx;
             e.Session = new PluginSession(ctx);
             e.Error = null;
             e.StackWarned = false;
+            e.TimeFirstDraw = _startTimes != null;
             Host.Log($"loaded {m.InternalName} {m.Version}");
             SyncTextureSwapLater();
         }
@@ -581,6 +845,28 @@ internal static partial class PluginManager
             SyncTextureSwapLater();
         }
         Publish();
+    }
+
+    private static Type PluginType(Assembly asm) =>
+        asm.GetExportedTypes().FirstOrDefault(t => typeof(IChaosPlugin).IsAssignableFrom(t) && !t.IsAbstract)
+        ?? throw new InvalidOperationException("no public IChaosPlugin type");
+
+    // Any thread. Reads the assembly and finds the plugin type; none of the plugin's code runs here.
+    private static PreparedLoad Prepare(PluginManifest m, string hash)
+    {
+        var p = new PreparedLoad(m, hash);
+        var t = Perf.Now;
+        try
+        {
+            p.Alc = new PluginLoadContext(ContextPrefix + m.InternalName, m.Directory);
+            p.Type = PluginType(p.Alc.LoadBytes(Path.Combine(m.Directory, m.Assembly)));
+        }
+        catch (Exception ex)
+        {
+            p.Error = ex;
+        }
+        p.Ticks = Perf.Now - t;
+        return p;
     }
 
     public static void Unload(PluginEntry e)
@@ -620,6 +906,8 @@ internal static partial class PluginManager
                 e.LoadAfterRetire = false;
                 if (IsEnabled(e))
                     Load(e);
+                else
+                    DiscardPrepared(e);
             }
         }
     }
@@ -665,47 +953,82 @@ internal static partial class PluginManager
     private static readonly Dictionary<string, string> SavedErrors = new(StringComparer.OrdinalIgnoreCase);
     private static bool _errorsSaved, _errorSaveLogged;
     private static long _errorsRetryAt;
+    // Status and offer epochs the saved files match; the per-frame check is skipped while neither moved.
+    private static int _errorsEpoch = -1, _errorsOfferEpoch = -1;
+
+    private static readonly Dictionary<string, PluginHold> SavedHolds = new(StringComparer.OrdinalIgnoreCase);
 
     private static string ErrorsPath => Path.Combine(Host.HomeDir, "plugin-errors.json");
+    private static string HoldsPath => Path.Combine(Host.HomeDir, "plugin-holds.json");
+
+    // Enabled plugins that are not loaded because of a hold, without an error of their own.
+    private static PluginHold? SavedHoldOf(PluginEntry e) =>
+        e.Error == null && e.Installed != null && !e.Loaded && IsEnabled(e) ? HoldOf(e) : null;
 
     // The launcher shows these on its Plugins line. Render thread, once per frame; writes only on change.
+    // plugin-errors.json keeps its old format; holds go to their own file, which older launchers ignore.
     public static void SaveErrorsIfChanged()
     {
+        var epoch = Volatile.Read(ref _statusEpoch);
+        if (_errorsSaved && epoch == _errorsEpoch && OfferEpoch == _errorsOfferEpoch)
+            return;
         var changed = !_errorsSaved;
-        var count = 0;
+        int count = 0, holdCount = 0;
         foreach (var e in Entries.Values)
         {
-            if (e.Error == null)
-                continue;
-            count++;
-            if (!SavedErrors.TryGetValue(e.InternalName, out var saved) || saved != e.Error)
-                changed = true;
+            if (e.Error != null)
+            {
+                count++;
+                if (!SavedErrors.TryGetValue(e.InternalName, out var saved) || saved != e.Error)
+                    changed = true;
+            }
+            else if (SavedHoldOf(e) is { } h)
+            {
+                holdCount++;
+                if (!SavedHolds.TryGetValue(e.InternalName, out var savedHold) || savedHold != h)
+                    changed = true;
+            }
         }
-        if ((!changed && count == SavedErrors.Count) || Environment.TickCount64 < _errorsRetryAt)
+        if (!changed && count == SavedErrors.Count && holdCount == SavedHolds.Count)
+        {
+            (_errorsEpoch, _errorsOfferEpoch) = (epoch, OfferEpoch);
+            return;
+        }
+        if (Environment.TickCount64 < _errorsRetryAt)
             return;
         var errors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var holds = new Dictionary<string, PluginHold>(StringComparer.OrdinalIgnoreCase);
         foreach (var e in Entries.Values)
             if (e.Error != null)
                 errors[e.InternalName] = e.Error;
+            else if (SavedHoldOf(e) is { } h)
+                holds[e.InternalName] = h;
         try
         {
             File.WriteAllText(ErrorsPath + ".tmp", JsonSerializer.Serialize(errors, Json.Options));
             File.Move(ErrorsPath + ".tmp", ErrorsPath, overwrite: true);
+            var holdJson = holds.ToDictionary(kv => kv.Key, kv => new { kv.Value.Badge, kv.Value.Text }, StringComparer.OrdinalIgnoreCase);
+            File.WriteAllText(HoldsPath + ".tmp", JsonSerializer.Serialize(holdJson, Json.Options));
+            File.Move(HoldsPath + ".tmp", HoldsPath, overwrite: true);
         }
         catch (Exception ex)
         {
             // SavedErrors keeps the last written state, so this is tried again after a pause; logged once per failure streak.
             if (!_errorSaveLogged)
-                Host.Log("plugin-errors.json could not be saved: " + ex.Message);
+                Host.Log("plugin status files could not be saved: " + ex.Message);
             _errorSaveLogged = true;
             _errorsRetryAt = Environment.TickCount64 + 5000;
             return;
         }
         _errorsSaved = true;
         _errorSaveLogged = false;
+        (_errorsEpoch, _errorsOfferEpoch) = (epoch, OfferEpoch);
         SavedErrors.Clear();
         foreach (var (k, v) in errors)
             SavedErrors[k] = v;
+        SavedHolds.Clear();
+        foreach (var (k, v) in holds)
+            SavedHolds[k] = v;
     }
 
     // plugins.json and overlay.ini are written once for the whole profile.
@@ -729,15 +1052,25 @@ internal static partial class PluginManager
         SyncTextureSwapLater();
     }
 
+    private static void DiscardPrepared(PluginEntry e)
+    {
+        e.Prepared?.Discard();
+        e.Prepared = null;
+    }
+
     private static void Publish() => Active = Entries.Values.Where(x => x.Loaded).ToArray();
+
+    // Set when plugins.json could not be read and no copy of it could be kept; it is then never overwritten this session.
+    private static bool _keepStateFile, _keepLogged;
 
     private static void LoadState()
     {
+        string problem;
         try
         {
             if (!File.Exists(StatePath))
                 return;
-            var s = JsonSerializer.Deserialize<PluginState>(File.ReadAllText(StatePath), Json.Options) ?? new PluginState();
+            var s = JsonSerializer.Deserialize<PluginState>(File.ReadAllText(StatePath), Json.Options) ?? throw new JsonException("the file is empty");
             s.Enabled = (s.Enabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TextureSwap = (s.TextureSwap ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TestingPlugins = (s.TestingPlugins ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
@@ -753,15 +1086,44 @@ internal static partial class PluginManager
                     keys[name] = clean;
             s.TextureKeys = keys;
             State = s;
+            return;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Locked, not broken: keep it untouched and try again next session.
+            _keepStateFile = true;
+            Host.Log($"plugins.json could not be opened, so it is not saved this session: {ex.Message}");
+            Notifications.Add("Plugin settings not loaded", "plugins.json could not be opened. Changes are not saved this session.", NotifyKind.Warning);
+            return;
         }
         catch (Exception ex)
         {
-            Host.Log("plugins.json unreadable, starting fresh: " + ex.Message);
+            problem = ex.Message;
+        }
+        if (PluginFiles.KeepBadCopy(StatePath) is { } copy)
+        {
+            var name = Path.GetFileName(copy);
+            Host.Log($"plugins.json unreadable, starting fresh; the old file is kept as {name}: {problem}");
+            Notifications.Add("Plugin settings reset", $"plugins.json could not be read. The old file is kept as {name}.", NotifyKind.Warning);
+            SaveState();
+        }
+        else
+        {
+            _keepStateFile = true;
+            Host.Log($"plugins.json unreadable and no copy could be kept, so it is not saved this session: {problem}");
+            Notifications.Add("Plugin settings not loaded", "plugins.json could not be read. Changes are not saved this session.", NotifyKind.Warning);
         }
     }
 
     public static void SaveState()
     {
+        if (_keepStateFile)
+        {
+            if (!_keepLogged)
+                Host.Log("plugins.json not saved: the unreadable file is kept");
+            _keepLogged = true;
+            return;
+        }
         try
         {
             Directory.CreateDirectory(Host.HomeDir);

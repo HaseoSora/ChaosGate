@@ -202,11 +202,15 @@ internal static class Fonts
     public static readonly Font Tab = Make("Bahnschrift", 10f, FontStyle.Regular);
     public static readonly Font Play = Make("Bahnschrift", 15f, FontStyle.Regular);
     public static readonly Font Body = new("Segoe UI", 9.5f);
+    public static readonly Font Notes = new("Consolas", 9.5f);
 
     private static Font Make(string family, float size, FontStyle style)
     {
         var f = new Font(family, size, style);
-        return f.Name.Equals(family, StringComparison.OrdinalIgnoreCase) ? f : new Font("Segoe UI", size * 0.9f, style);
+        if (f.Name.Equals(family, StringComparison.OrdinalIgnoreCase))
+            return f;
+        f.Dispose();
+        return new Font("Segoe UI", size * 0.9f, style);
     }
 
     public static void Smooth(Graphics g)

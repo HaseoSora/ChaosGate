@@ -8,13 +8,19 @@ public enum GateMode { Idle, Busy, Running, Offline }
 public sealed class GateEmblem : Control
 {
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 33 };
-    private float _outer, _inner, _phase;
+    private float _phase;
+    private bool _animate;
     private GateMode _mode = GateMode.Idle;
 
     public GateMode Mode
     {
         get => _mode;
-        set { _mode = value; Invalidate(); }
+        set
+        {
+            _mode = value;
+            SyncTimer();
+            Invalidate();
+        }
     }
 
     public GateEmblem()
@@ -25,15 +31,19 @@ public sealed class GateEmblem : Control
 
     public bool Animate
     {
-        get => _timer.Enabled;
-        set => _timer.Enabled = value;
+        get => _animate;
+        set
+        {
+            _animate = value;
+            SyncTimer();
+        }
     }
+
+    // Offline draws a still image.
+    private void SyncTimer() => _timer.Enabled = _animate && _mode != GateMode.Offline;
 
     private void Step()
     {
-        var speed = _mode switch { GateMode.Busy => 4.5f, GateMode.Running => 1.4f, GateMode.Offline => 0f, _ => 0.6f };
-        _outer = (_outer + speed) % 360f;
-        _inner = (_inner - speed * 1.6f) % 360f;
         _phase = (_phase + (_mode == GateMode.Busy ? 0.16f : 0.05f)) % (MathF.PI * 2);
         Invalidate();
     }
@@ -52,7 +62,7 @@ public sealed class GateEmblem : Control
             g.FillRectangle(back, ClientRectangle);
         var side = Math.Min(Width, Height) - 2;
         var glow = _mode == GateMode.Offline ? 0f : 0.5f + 0.5f * MathF.Sin(_phase);
-        Draw(g, new RectangleF((Width - side) / 2f, (Height - side) / 2f, side, side), _outer, _inner, glow, _mode != GateMode.Offline, halo: true);
+        Draw(g, new RectangleF((Width - side) / 2f, (Height - side) / 2f, side, side), glow, _mode != GateMode.Offline, halo: true);
     }
 
     private static Bitmap? _full, _small;
@@ -74,7 +84,7 @@ public sealed class GateEmblem : Control
         return slot;
     }
 
-    public static void Draw(Graphics g, RectangleF r, float outerRot, float innerRot, float glow, bool lit, bool halo)
+    public static void Draw(Graphics g, RectangleF r, float glow, bool lit, bool halo)
     {
         var t = LauncherTheme.Current;
         g.SmoothingMode = SmoothingMode.AntiAlias;

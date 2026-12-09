@@ -30,24 +30,9 @@ public sealed class LauncherSettings
     private static string ResolveHome()
     {
         var portable = Path.Combine(AppDir, "data");
-        if (Directory.Exists(portable) || CanWrite(AppDir))
+        if (Directory.Exists(portable) || AppUpdater.CanWrite(AppDir))
             return portable;
         return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChaosGate");
-    }
-
-    private static bool CanWrite(string dir)
-    {
-        try
-        {
-            var probe = Path.Combine(dir, ".chaosgate-write-test");
-            File.WriteAllText(probe, "");
-            File.Delete(probe);
-            return true;
-        }
-        catch (Exception)
-        {
-            return false;
-        }
     }
 
     public static LauncherSettings Load()

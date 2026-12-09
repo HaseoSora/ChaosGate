@@ -220,7 +220,7 @@ internal static partial class PluginManager
             else if (e.NotifiedRemote != key)
             {
                 e.NotifiedRemote = key;
-                Notifications.AddGrouped("update", "Update available", "{0} updates available", $"{e.Display.Name} {e.Offer!.Version}", "Open UPDATES to install.");
+                Notifications.AddGrouped("update", "Update available", "{0} updates available", $"{e.Display.Name} {e.Offer!.Version}", "Open UPDATES to install.", key: e.InternalName);
             }
         }
         var official = RemoteList.Values.Count(p => p.Verified);
@@ -417,7 +417,7 @@ internal static partial class PluginManager
             if (enable)
                 SetEnabled(cur, true);
             if (fresh && cur.Error == null)
-                Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{offer.Name} {offer.Version}", kind: NotifyKind.Success);
+                Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{offer.Name} {offer.Version}", kind: NotifyKind.Success, key: offer.InternalName);
         });
     }
 
@@ -471,7 +471,7 @@ internal static partial class PluginManager
                 Host.Log($"{name} {d.Entry.Version}: not installed: {d.Problem}");
                 if (e != null)
                     e.InstallError = "Not installed: " + d.Problem;
-                Notifications.Add("Plugin not installed", $"{name} {d.Entry.Version}: {d.Problem}", NotifyKind.Error);
+                Notifications.Add("Plugin not installed", $"{(d.Entry.Name.Length > 0 ? d.Entry.Name : name)} {d.Entry.Version}: {d.Problem}", NotifyKind.Error);
                 return;
             }
             if (e == null)
@@ -501,9 +501,9 @@ internal static partial class PluginManager
                     SetEnabled(cur, true);
                 if (cur.Error == null)
                     if (fresh)
-                        Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{m.Name} {m.Version}", kind: NotifyKind.Success);
+                        Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{m.Name} {m.Version}", kind: NotifyKind.Success, key: m.InternalName);
                     else
-                        Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{m.Name} {m.Version}", kind: NotifyKind.Success);
+                        Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{m.Name} {m.Version}", kind: NotifyKind.Success, key: m.InternalName);
                 else
                     Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
             }, expectTree: d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true, origin: d.Entry);
@@ -535,7 +535,10 @@ internal static partial class PluginManager
                     if (p == null)
                         continue;
                     PluginSignature.Normalize(p);
-                    if (PluginSignature.Check(p, OfficialKeys.Ed25519) is { } bad)
+                    var t = Perf.Now;
+                    var bad = PluginSignature.Check(p, OfficialKeys.Ed25519);
+                    _signatureTicks += Perf.Now - t;
+                    if (bad != null)
                     {
                         Host.Log($"origin record {Path.GetFileName(f)} ignored: {bad}");
                         continue;
@@ -639,7 +642,9 @@ internal static partial class PluginManager
             var stamp = PluginFiles.Stamp(dir, tree: true);
             if (TreeCache.TryGetValue(dir, out var c) && c.Stamp == stamp)
                 return c.Hash;
+            var t = Perf.Now;
             var hash = PluginSignature.TreeHash(dir);
+            _treeTicks += Perf.Now - t;
             TreeCache[dir] = (stamp, hash);
             return hash;
         }

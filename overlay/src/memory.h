@@ -10,8 +10,9 @@ namespace cg::memory {
 uint64_t ImageBase();
 uint64_t AbsAddress(uint64_t idaAddress);
 
-// Cached AOB scan over the exe's header area plus non-writable sections.
-// Pattern: hex bytes, "??" or "?" wildcards, any spacing. 0 on no match.
+// Cached AOB scan over the exe's header area plus non-writable sections; unique hits are also kept in sigcache.txt
+// per exe build and checked against the pattern before use. Pattern: hex bytes, "??" or "?" wildcards, any spacing.
+// 0 on no match.
 uint64_t Resolve(const char* id, const char* pattern);
 
 // Copies up to len bytes, stopping at unreadable pages. Returns bytes copied.
@@ -23,8 +24,17 @@ uint8_t Probe(uint64_t addr, uint32_t len);
 // records the Win-x64 integer argument registers plus RSP and counts one hit.
 uint8_t Arm(int32_t slot, uint64_t address);
 void Disarm(int32_t slot);
-// Arms any thread created after the last call; the framework calls it ~1/s.
+// Arms any thread created after the last call. After the first Arm a worker arms threads queued by OnThreadAttach,
+// plus a full pass every 45 s; the framework's ~1/s call only runs it when the worker could not start.
 void Maintain();
+// DLL_THREAD_ATTACH, on the new thread under the loader lock: atomics and SetEvent only.
+void OnThreadAttach();
+#ifdef CG_TEST
+// Caps the attach queue; 0 sends every new thread to the full pass.
+void TestAttachSlots(uint32_t n);
+#endif
+// Called once per present: read-region answers are reused within one present only.
+void NewFrame();
 // outArgs receives {rcx, rdx, r8, r9, rsp} of the latest hit; outHits the hit
 // count. Returns 1 when the slot is armed.
 uint8_t Latest(int32_t slot, uint64_t* outArgs, uint64_t* outHits);

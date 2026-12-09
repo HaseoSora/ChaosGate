@@ -21,7 +21,7 @@ public sealed class LoginForm : Form
         ClientSize = new Size(400, 172);
         BackColor = MainForm.Back;
         ForeColor = MainForm.Fore;
-        Font = new Font("Segoe UI", 9.5f);
+        Font = Fonts.Body;
 
         var info = new Label
         {
@@ -90,7 +90,7 @@ public sealed class NotesForm : Form
         MinimumSize = new Size(400, 300);
         BackColor = MainForm.Back;
         ForeColor = MainForm.Fore;
-        Font = new Font("Segoe UI", 9.5f);
+        Font = Fonts.Body;
 
         var text = new TextBox
         {
@@ -101,7 +101,7 @@ public sealed class NotesForm : Form
             BackColor = MainForm.Panel,
             ForeColor = MainForm.Fore,
             BorderStyle = BorderStyle.None,
-            Font = new Font("Consolas", 9.5f),
+            Font = Fonts.Notes,
             Dock = DockStyle.Fill,
             Text = notes.Replace("\r\n", "\n").Replace("\n", "\r\n"),
         };

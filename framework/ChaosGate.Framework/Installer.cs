@@ -425,29 +425,7 @@ internal static unsafe partial class Installer
         }
         Ui.Spacing();
 
-        IEnumerable<PluginEntry> q = PluginManager.Entries.Values;
-        q = _page switch
-        {
-            Page.Installed => q.Where(e => e.Installed != null),
-            Page.Updates => q.Where(e => e.UpdateAvailable),
-            _ => q,
-        };
-        if (_search.Length > 0)
-            q = q.Where(e => e.Display.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)
-                             || e.Display.Description.Contains(_search, StringComparison.OrdinalIgnoreCase)
-                             || e.Display.Tags.Any(t => t.Contains(_search, StringComparison.OrdinalIgnoreCase)));
-        if (_tag > 0)
-        {
-            var tag = tags[_tag];
-            q = q.Where(e => e.Display.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase));
-        }
-        q = S.Sort switch
-        {
-            "Status" => q.OrderBy(StatusRank).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
-            "Author" => q.OrderBy(e => e.Display.Author, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
-            _ => q.OrderBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
-        };
-        var list = q.ToList();
+        var list = Cards(tags);
 
         Ui.PushStyleColor(StyleColor.ChildBg, Clear);
         Ui.BeginChild("##cards", Vector2.Zero);
@@ -472,8 +450,63 @@ internal static unsafe partial class Installer
         Ui.EndChild();
     }
 
+    private static List<PluginEntry> _cards = new();
+    private static (Page Page, string Search, int Tag, string TagText, string Sort, int Scan, int Epoch) _cardsKey;
+    private static (PluginEntry Entry, PluginManifest Display, int State)[] _cardsState = Array.Empty<(PluginEntry, PluginManifest, int)>();
+    private static int _cardsCount = -1;
+
+    // The filtered, sorted card list, rebuilt only when the page, a filter or anything the filters and sort read changed.
+    private static List<PluginEntry> Cards(string[] tags)
+    {
+        var key = (_page, _search, _tag, tags[_tag], S.Sort, PluginManager.ScanCount, PluginManager.OfferEpoch);
+        var same = key == _cardsKey;
+        var n = 0;
+        foreach (var e in PluginManager.Entries.Values)
+        {
+            var state = (e.Installed != null ? 1 : 0) | (e.Error != null ? 2 : 0) | (PluginManager.HoldOf(e) != null ? 4 : 0)
+                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.StartPending(e) ? 32 : 0);
+            var display = e.Display;
+            if (n == _cardsState.Length)
+                Array.Resize(ref _cardsState, Math.Max(16, n * 2));
+            ref var was = ref _cardsState[n++];
+            if (!ReferenceEquals(was.Entry, e) || !ReferenceEquals(was.Display, display) || was.State != state)
+            {
+                was = (e, display, state);
+                same = false;
+            }
+        }
+        if (same && n == _cardsCount)
+            return _cards;
+        _cardsKey = key;
+        _cardsCount = n;
+        IEnumerable<PluginEntry> q = PluginManager.Entries.Values;
+        q = _page switch
+        {
+            Page.Installed => q.Where(e => e.Installed != null),
+            Page.Updates => q.Where(e => e.UpdateAvailable),
+            _ => q,
+        };
+        if (_search.Length > 0)
+            q = q.Where(e => e.Display.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || e.Display.Description.Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || e.Display.Tags.Any(t => t.Contains(_search, StringComparison.OrdinalIgnoreCase)));
+        if (_tag > 0)
+        {
+            var tag = tags[_tag];
+            q = q.Where(e => e.Display.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase));
+        }
+        q = S.Sort switch
+        {
+            "Status" => q.OrderBy(StatusRank).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
+            "Author" => q.OrderBy(e => e.Display.Author, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
+            _ => q.OrderBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
+        };
+        _cards = q.ToList();
+        return _cards;
+    }
+
     private static int StatusRank(PluginEntry e) =>
-        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable ? 1 : e.Loaded ? 2 : e.Installed != null ? 3 : 4;
+        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable ? 1 : e.Loaded || PluginManager.StartPending(e) ? 2 : e.Installed != null ? 3 : 4;
 
     private static (string Text, Vector4 Color) Status(PluginEntry e) =>
         e.Error != null ? ("ERROR", T.Bad)
@@ -483,6 +516,7 @@ internal static unsafe partial class Installer
         : e.Installed == null && e.Offer == null && e.Newest is { } n && PluginManager.RevokedBy(n) != null ? ("REVOKED", T.Bad)
         : e.UpdateAvailable ? ("UPDATE", T.Warn)
         : e.Loaded ? ("ACTIVE", T.Good)
+        : PluginManager.StartPending(e) ? ("LOADING", T.Accent2)
         : e.Installed != null ? ("OFF", T.TextDim)
         : e.Offer == null && e.Remote is { Verified: false } ? ("REFUSED", T.Bad)
         : ("AVAILABLE", T.Accent);
@@ -618,7 +652,7 @@ internal static unsafe partial class Installer
                     _deleteSettings = false;
                     if (e.Installed != null && e.Error != null)
                     {
-                        Notifications.Add("Not uninstalled", e.Error, NotifyKind.Error);
+                        Notifications.Add("Not uninstalled", $"{m.Name}: {e.Error}", NotifyKind.Error);
                     }
                     else
                     {
@@ -753,7 +787,7 @@ internal static unsafe partial class Installer
                 if (missing.Count == 0)
                     Notifications.Add("Profile applied", name, NotifyKind.Success);
                 else
-                    Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing)}.", NotifyKind.Warning);
+                    Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing.Select(p => PluginManager.Entries.TryGetValue(p, out var x) ? x.Display.Name : p))}.", NotifyKind.Warning);
             }
             Ui.SameLine();
             if (Ui.Button("Replace with current"))

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "log.h"
+#include "perf.h"
 #include "safemem.h"
 #include "textpage.h"
 
@@ -453,6 +454,10 @@ std::atomic<uint32_t> g_regCount{0};
 std::atomic<uint64_t> g_regGen{0};
 std::atomic<bool> g_refusalLogged{false};
 std::atomic<size_t> g_liveBytes{0};
+// Exact key hash -> {prefix bytes, hash state after them}, learned when an upload matched the key. Under g_regLock.
+// A different state proves different content, so the filter can only turn away uploads that would not match.
+std::unordered_map<uint64_t, std::pair<size_t, uint64_t>> g_prefixes;
+constexpr size_t kMaxPrefixes = 4096, kMaxPrefixKeys = 16;
 
 std::mutex g_logLock;
 std::unordered_map<uint64_t, uint32_t> g_seen;
@@ -486,10 +491,14 @@ struct TextCounters {
         freed{0}, budget{0}, blank{0}, quick{0};
     std::atomic<uint64_t> ringBytes{0}, ringFull{0}, blockAllocs{0}, blockFrees{0}, slotWaits{0}, deferred{0};
     std::atomic<int64_t> slowestUs{0};
+    // Per-minute maxima (us) of the phases of a new page, and of the Vulkan allocations made for pages.
+    std::atomic<uint64_t> minuteSlowestUs{0}, readUs{0}, composeUs{0}, slotUs{0}, imageUs{0}, pumpUs{0}, allocUs{0};
+    std::atomic<uint64_t> ringInits{0}, slotAdds{0};
 };
 TextCounters g_tc;
 std::atomic<uint64_t> g_textLogNext{0};
 uint64_t g_textLogged[13]{};
+uint64_t g_textLoggedAllocs[3]{};
 
 std::shared_ptr<const TextCfg> TextSnapshot()
 {
@@ -562,16 +571,28 @@ bool WidthOpen(uint32_t width)
     return it == g_perWidth.end() || it->second < kDistinctPerWidth;
 }
 
-void HashCopy(const uint8_t* p, size_t n, bool alphaMask, uint64_t* exact, uint64_t* mask)
+uint64_t MaskHash(const uint8_t* p, size_t n)
 {
-    uint64_t e = kFnvOffset, m = kFnvOffset;
-    for (size_t i = 0; i < n; ++i)
-        e = (e ^ p[i]) * kFnvPrime;
-    if (alphaMask)
-        for (size_t i = 3; i < n; i += 4)
-            m = (m ^ (p[i] ? 1u : 0u)) * kFnvPrime;
-    *exact = e;
-    *mask = alphaMask ? m : 0;
+    uint64_t m = kFnvOffset;
+    for (size_t i = 3; i < n; i += 4)
+        m = (m ^ (p[i] ? 1u : 0u)) * kFnvPrime;
+    return m;
+}
+
+// *prefixState is the exact hash's state after the first `prefix` bytes.
+void HashCopy(const uint8_t* p, size_t n, size_t prefix, bool alphaMask, uint64_t* exact, uint64_t* mask, uint64_t* prefixState)
+{
+    prefix = std::min(prefix, n);
+    *prefixState = Fnv(kFnvOffset, p, prefix);
+    *exact = Fnv(*prefixState, p + prefix, n - prefix);
+    *mask = alphaMask ? MaskHash(p, n) : 0;
+}
+
+// Bytes of an upload hashed before the prefix filter decides; whole rows.
+size_t PrefixBytes(size_t rowBytes, uint32_t h)
+{
+    const size_t rows = std::min<size_t>(h, std::max<size_t>(1, (4096 + rowBytes - 1) / rowBytes));
+    return rows * rowBytes;
 }
 
 int64_t MicrosSince(const LARGE_INTEGER& t0)
@@ -1304,6 +1325,7 @@ const char* RingInit(Dev* d, uint32_t idx)
     if (r.failed)
         return "staging ring unavailable";
     r.failed = true;
+    const int64_t t0 = perf::Now();
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = RingBytes();
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -1357,6 +1379,8 @@ const char* RingInit(Dev* d, uint32_t idx)
     r.failed = false;
     r.emptySince = GetTickCount64();
     d->textIdleWork.store(true, std::memory_order_relaxed);
+    g_tc.ringInits++;
+    perf::Max(g_tc.allocUs, perf::Since(t0));
     return nullptr;
 }
 
@@ -1514,8 +1538,10 @@ const char* PoolAlloc(Dev* d, const VkMemoryRequirements& req, PoolSlot* out, Vk
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.allocationSize = bytes;
         ai.memoryTypeIndex = type;
+        const int64_t t0 = perf::Now();
         if (d->AllocateMemory(d->device, &ai, nullptr, &nb->mem) != VK_SUCCESS || !nb->mem)
             return "HD text memory allocation failed";
+        perf::Max(g_tc.allocUs, perf::Since(t0));
         nb->type = type;
         nb->slot = slot;
         nb->slots = slots;
@@ -1588,6 +1614,7 @@ void TrimTextResLocked(Dev* d)
 // Called with d->resLock held. Adds a slot for the family; false when Vulkan refused.
 bool AddTextSlotLocked(Dev* d, uint32_t family)
 {
+    const int64_t t0 = perf::Now();
     TextSlot t;
     t.family = family;
     VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -1617,6 +1644,8 @@ bool AddTextSlotLocked(Dev* d, uint32_t family)
         return false;
     }
     d->textSlots.push_back(t);
+    g_tc.slotAdds++;
+    perf::Max(g_tc.allocUs, perf::Since(t0));
     return true;
 }
 
@@ -1673,6 +1702,72 @@ const char* CreateTextImage(Dev* d, const Img& img, TextPage& p)
     if (d->BindImageMemory(d->device, p.hd, mem, off) != VK_SUCCESS)
         return "HD text image bind failed";
     return nullptr;
+}
+
+// Requirements of an HD page image the size of the client's text pages, for a pool block made ahead of them.
+bool PageRequirements(Dev* d, uint32_t w, uint32_t h, VkMemoryRequirements* req)
+{
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    if (d->CreateImage(d->device, &ci, nullptr, &img) != VK_SUCCESS || !img)
+        return false;
+    d->GetImageMemoryRequirements(d->device, img, req);
+    d->DestroyImage(d->device, img, nullptr);
+    return true;
+}
+
+// Makes the staging ring, the command slot and pool blocks for 128x128 and 128x512 pages before the first page,
+// so no page pays for them. Unused blocks go with the idle trim.
+void PrewarmText(Dev* d, uint32_t k)
+{
+    if (!d->setLoaderData || !d->CmdClearColorImage)
+        return;
+    const int64_t t0 = perf::Now();
+    {
+        std::lock_guard<std::mutex> lk(d->resLock);
+        if (!d->rings[0].map && !d->rings[0].failed)
+            RingInit(d, 0);
+    }
+    ReserveTextSlot(d);
+    for (const uint32_t h : {128u, textpage::kMaxPageH}) {
+        VkMemoryRequirements req{};
+        if (textpage::kPageW * k > d->maxSide || h * k > d->maxSide || !PageRequirements(d, textpage::kPageW * k, h * k, &req))
+            continue;
+        std::lock_guard<std::mutex> lk(d->resLock);
+        PoolSlot slot;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkDeviceSize off = 0;
+        if (!PoolAlloc(d, req, &slot, &mem, &off))
+            PoolFree(d, slot);
+    }
+    Log("texswap: text resources ready at %ux in %llu us", k, (unsigned long long)perf::Since(t0));
+}
+
+std::atomic<uint32_t> g_prewarmedK{0};
+
+// Called with no lock held, after the text config changed.
+void MaybePrewarm()
+{
+    const auto cfg = TextSnapshot();
+    if (!cfg || !cfg->font || cfg->mode < TextUpscale) {
+        g_prewarmedK = 0;
+        return;
+    }
+    if (g_prewarmedK.exchange(cfg->k) == cfg->k)
+        return;
+    std::lock_guard<std::mutex> dl(g_devLock);
+    for (auto& kv : g_devs)
+        PrewarmText(kv.second, cfg->k);
 }
 
 // No GPU work may still use p.
@@ -1758,6 +1853,7 @@ int64_t TextSpent(Dev* d, const LARGE_INTEGER& t0)
     int64_t prev = g_tc.slowestUs.load(std::memory_order_relaxed);
     while (us > prev && !g_tc.slowestUs.compare_exchange_weak(prev, us)) {
     }
+    perf::Max(g_tc.minuteSlowestUs, us > 0 ? (uint64_t)us : 0);
     return us;
 }
 
@@ -1875,6 +1971,7 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
         return TextResult::NotText;
     }
     g_tc.text++;
+    perf::Max(g_tc.readUs, (uint64_t)MicrosSince(t0));
     const uint32_t used = UsedLines(levels, s.h);
     if (!used) {
         // A blank page looks the same either way.
@@ -1962,14 +2059,20 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
             return vanilla("memory limit for text pages reached");
     }
     // The view made next is redirected to the HD image, so its first write must be able to go out at the next submit.
+    int64_t phase = perf::Now();
     if (!ReserveTextSlot(d))
         return vanilla("no layer command buffer for text writes yet");
+    perf::Max(g_tc.slotUs, perf::Since(phase));
     TextWrite w;
     w.first = true;
     Counts c;
+    phase = perf::Now();
     if (!ComposeWrite(d, cfg.get(), p, &w, true, &c, quick))
         return vanilla("staging ring full");
+    perf::Max(g_tc.composeUs, perf::Since(phase));
+    phase = perf::Now();
     const char* why = CreateTextImage(d, img, *p);
+    perf::Max(g_tc.imageUs, perf::Since(phase));
     if (!why) {
         std::lock_guard<std::mutex> lk(d->lock);
         auto ii = d->imgs.find(dstImage);
@@ -2126,16 +2229,33 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
             return;
 
     bool wantExact = false, wantMask = false;
+    // Learned prefix states of every exact key of this size, when all of them are known.
+    const size_t prefixBytes = PrefixBytes(rowBytes, h);
+    uint64_t prefixStates[kMaxPrefixKeys];
+    size_t prefixCount = 0;
+    bool prefixKnown = true;
+    auto notePrefix = [&](const Key& k) {
+        if (k.match == AlphaMask || !prefixKnown)
+            return;
+        auto it = g_prefixes.find(k.hash);
+        if (it == g_prefixes.end() || it->second.first != prefixBytes || prefixCount == kMaxPrefixKeys)
+            prefixKnown = false;
+        else
+            prefixStates[prefixCount++] = it->second.second;
+    };
     if (swap && !promo && !live) {
         std::lock_guard<std::mutex> lk(g_regLock);
         for (auto& e : g_entries) {
             if (e->key.width != w || e->key.height != h || !FormatAccepts(e->key.format, f))
                 continue;
             (e->key.match == AlphaMask ? wantMask : wantExact) = true;
+            notePrefix(e->key);
         }
         for (const PromoteKey& p : g_cfg.promote)
-            if (p.key.width == w && p.key.height == h && FormatAccepts(p.key.format, f))
+            if (p.key.width == w && p.key.height == h && FormatAccepts(p.key.format, f)) {
                 (p.key.match == AlphaMask ? wantMask : wantExact) = true;
+                notePrefix(p.key);
+            }
     }
     if ((wantExact || wantMask) && img.misses >= kMaxMisses)
         wantExact = wantMask = false;
@@ -2150,19 +2270,53 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     const size_t bytes = rowBytes * h;
     if (bytes > kMaxHashBytes)
         return fail("too large to hash");
-    LARGE_INTEGER t0;
-    QueryPerformanceCounter(&t0);
+    const int64_t t0 = perf::Now();
     try {
         if (t_copy.size() < bytes)
             t_copy.resize(bytes);
     } catch (...) {
         return fail("out of memory");
     }
+    auto countMiss = [&] {
+        bool last = false;
+        {
+            std::lock_guard<std::mutex> lk2(d->lock);
+            auto ii = d->imgs.find(dstImage);
+            last = ii != d->imgs.end() && ++ii->second.misses == kMaxMisses;
+        }
+        if (last && log)
+            Log("texswap: image %p (%ux%u) matched no key %u times; no longer checked", (void*)dstImage, w, h, kMaxMisses);
+    };
+    // Only exact keys can match and each one's prefix is known: the first rows alone can rule them all out.
+    const bool exactOnly = wantExact && !wantMask && !logThis && !promo && !live;
+    if (exactOnly && prefixKnown && prefixCount) {
+        const uint32_t rows = (uint32_t)(prefixBytes / rowBytes);
+        if (safemem::CopyRows(t_copy.data(), src, rows, rowBytes, rowBytes, pitch)) {
+            const uint64_t state = Fnv(kFnvOffset, t_copy.data(), prefixBytes);
+            bool possible = false;
+            for (size_t i = 0; i < prefixCount && !possible; ++i)
+                possible = prefixStates[i] == state;
+            if (!possible) {
+                perf::prefixRejects.fetch_add(1, std::memory_order_relaxed);
+                if (FirstSighting(Fnv(kFnvOffset, "prefix", 6)))
+                    Log("texswap: an upload of %ux%u was ruled out by its first rows; matches still get the full hash", w, h);
+                countMiss();
+                return;
+            }
+        }
+    }
     if (!safemem::CopyRows(t_copy.data(), src, h, rowBytes, rowBytes, pitch))
         return fail("staging memory unreadable");
-    uint64_t exact = 0, mask = 0;
-    HashCopy(t_copy.data(), bytes, bpp == 4, &exact, &mask);
-    const long long us = (long long)MicrosSince(t0);
+    const int64_t t1 = perf::Now();
+    uint64_t exact = 0, mask = 0, prefixState = 0;
+    // The mask pass runs here only when a mask key, the log, or a known image needs it; otherwise below, on a match.
+    const bool maskNow = bpp == 4 && (wantMask || logThis || promo || live);
+    const bool maskDone = maskNow || bpp != 4;
+    HashCopy(t_copy.data(), bytes, prefixBytes, maskNow, &exact, &mask, &prefixState);
+    const int64_t t2 = perf::Now();
+    perf::hashCopy.Add(perf::Us(t0, t1));
+    perf::hashFnv.Add(perf::Us(t1, t2));
+    const long long us = (long long)perf::Us(t0, t2);
 
     if (promo)
         return PromotedUpload(d, cmd, dstImage, promo, exact, mask, w, h, f);
@@ -2219,21 +2373,38 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
         return;
 
     std::lock_guard<std::mutex> lk(g_regLock);
+    if (!maskDone) {
+        // Same lock as the match, so a mask key added meanwhile is seen; a match keeps the mask hash for later registry changes.
+        bool need = false;
+        auto check = [&](const Key& k) {
+            if (k.width == w && k.height == h && FormatAccepts(k.format, f))
+                need = need || k.match == AlphaMask || k.hash == exact;
+        };
+        for (auto& e : g_entries)
+            check(e->key);
+        for (const PromoteKey& p : g_cfg.promote)
+            check(p.key);
+        if (need)
+            mask = MaskHash(t_copy.data(), bytes);
+    }
     Entry* hit = Desired(w, h, f, exact, mask);
     bool matched = hit != nullptr;
     for (auto& e : g_entries)
         matched = matched || KeyMatches(e->key, w, h, f, exact, mask);
     const uint32_t pk = PromoteScale(w, h, f, exact, mask);
     if (!matched && !pk) {
-        bool last = false;
-        {
-            std::lock_guard<std::mutex> lk2(d->lock);
-            auto ii = d->imgs.find(dstImage);
-            last = ii != d->imgs.end() && ++ii->second.misses == kMaxMisses;
-        }
-        if (last && log)
-            Log("texswap: image %p (%ux%u) matched no key %u times; no longer checked", (void*)dstImage, w, h, kMaxMisses);
+        countMiss();
         return;
+    }
+    if (g_prefixes.size() < kMaxPrefixes) {
+        auto learn = [&](const Key& k) {
+            if (k.match != AlphaMask && KeyMatches(k, w, h, f, exact, mask))
+                g_prefixes[k.hash] = {prefixBytes, prefixState};
+        };
+        for (auto& e : g_entries)
+            learn(e->key);
+        for (const PromoteKey& p : g_cfg.promote)
+            learn(p.key);
     }
     if (bpp != 4)
         return;
@@ -2772,7 +2943,9 @@ void PumpText(Dev* d, VkQueue queue)
         work.push_back(w);
     }
     auto finish = [&] {
-        d->textFrameUs += MicrosSince(t0);
+        const int64_t us = MicrosSince(t0);
+        d->textFrameUs += us;
+        perf::Max(g_tc.pumpUs, us > 0 ? (uint64_t)us : 0);
         if (retry)
             d->textRetry = true;
         else
@@ -2873,7 +3046,7 @@ void TextLogTick()
 {
     const uint64_t now = GetTickCount64();
     uint64_t next = g_textLogNext.load(std::memory_order_relaxed);
-    if (now < next || !g_textLogNext.compare_exchange_strong(next, now + 60000))
+    if (now < next || !g_textLogNext.compare_exchange_strong(next, now + perf::IntervalMs()))
         return;
     if (next == 0)
         return;
@@ -2887,14 +3060,28 @@ void TextLogTick()
         any = any || dl[i];
         g_textLogged[i] = cur[i];
     }
+    const unsigned long long slowest = perf::Take(g_tc.minuteSlowestUs), readUs = perf::Take(g_tc.readUs),
+                             composeUs = perf::Take(g_tc.composeUs), slotUs = perf::Take(g_tc.slotUs),
+                             imageUs = perf::Take(g_tc.imageUs), pumpUs = perf::Take(g_tc.pumpUs),
+                             allocUs = perf::Take(g_tc.allocUs);
+    const uint64_t blocks = g_tc.blockAllocs.load(), rings = g_tc.ringInits.load(), slots = g_tc.slotAdds.load();
+    const unsigned long long dBlocks = blocks - g_textLoggedAllocs[0], dRings = rings - g_textLoggedAllocs[1],
+                             dSlots = slots - g_textLoggedAllocs[2];
+    g_textLoggedAllocs[0] = blocks;
+    g_textLoggedAllocs[1] = rings;
+    g_textLoggedAllocs[2] = slots;
     if (any)
         Log("texswap: text pages in the last minute: %llu seen, %llu text, %llu not text, %llu blank, %llu promoted, %llu shared, "
             "%llu left as drawn (%llu over the frame cap), %llu upscaled first, %llu glyphs, %llu unknown cells, %llu rewritten, %llu freed; slowest "
-            "%lld us",
+            "%llu us (session %lld us)",
             (unsigned long long)dl[0], (unsigned long long)dl[1], (unsigned long long)dl[2], (unsigned long long)dl[3],
             (unsigned long long)dl[4], (unsigned long long)dl[5], (unsigned long long)dl[6], (unsigned long long)dl[7],
             (unsigned long long)dl[12], (unsigned long long)dl[8], (unsigned long long)dl[9], (unsigned long long)dl[10],
-            (unsigned long long)dl[11], (long long)g_tc.slowestUs.load());
+            (unsigned long long)dl[11], slowest, (long long)g_tc.slowestUs.load());
+    if (any || pumpUs || dBlocks || dRings || dSlots)
+        Log("texswap: text page phases in the last minute, max us: read and levels %llu, slot %llu, compose %llu, image %llu, "
+            "submit pass %llu; allocations: %llu rings, %llu pool blocks, %llu slots, max %llu us",
+            readUs, slotUs, composeUs, imageUs, pumpUs, dRings, dBlocks, dSlots, allocUs);
 }
 
 // Called with d->lock held. Applies what a submitted command buffer did to live images.
@@ -3475,6 +3662,7 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit(VkQueue queue, uint32_t n, const Vk
     Dev* d = FindDev(DispatchKey(queue));
     if (!d)
         return VK_ERROR_DEVICE_LOST;
+    perf::gameSubmits.fetch_add(1, std::memory_order_relaxed);
     try {
         TextSubmit(d, queue);
         if (LiveBusy(d))
@@ -3496,6 +3684,7 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit2(VkQueue queue, uint32_t n, const V
     Dev* d = FindDev(DispatchKey(queue));
     if (!d)
         return VK_ERROR_DEVICE_LOST;
+    perf::gameSubmits.fetch_add(1, std::memory_order_relaxed);
     try {
         TextSubmit(d, queue);
         if (LiveBusy(d))
@@ -3947,6 +4136,7 @@ uint8_t SetTextFont(const TextFont* f)
         Log("texswap: text font set (%u half-width, %u full-width glyphs)", f->halfCount, f->fullCount);
     else
         Log("texswap: text font cleared");
+    MaybePrewarm();
     return 1;
 }
 
@@ -4025,6 +4215,7 @@ uint8_t SetTextMode(uint32_t mode, uint32_t scale)
         Log("texswap: text pages %s at %ux", ModeName(mode), scale);
     else
         Log("texswap: text pages %s", ModeName(mode));
+    MaybePrewarm();
     return 1;
 }
 

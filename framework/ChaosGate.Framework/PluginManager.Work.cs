@@ -42,6 +42,8 @@ internal static partial class PluginManager
             try { FinishCopy(j); }
             catch (Exception ex) { Host.Log($"{j.Name}: install finish failed: {ex}"); }
         }
+        if (Preparing.Count > 0)
+            FinishPrepared();
         if (_scan != null)
         {
             if (!_scan.IsCompleted)
@@ -140,17 +142,55 @@ internal static partial class PluginManager
             {
                 AutoUpdate(e);
             }
-            else if (e.Loaded && State.HotReload && e.Installed != null && Hash(e.Installed) != e.LoadedHash)
+            else if (e.Loaded && State.HotReload && e.Installed != null && Hash(e.Installed) is var h && h != e.LoadedHash)
             {
                 Host.Log($"reloading {e.InternalName}: files changed");
-                Unload(e);
-                Load(e);
+                StartPrepare(e, h);
             }
-            else if (!e.Loaded && e.Error != null && e.Installed != null && State.HotReload && IsEnabled(e) && Hash(e.Installed) != e.LoadedHash)
+            else if (!e.Loaded && e.Error != null && e.Installed != null && State.HotReload && IsEnabled(e) && Hash(e.Installed) is var h2 && h2 != e.LoadedHash)
             {
                 Host.Log($"retrying {e.InternalName}: its files changed");
-                Load(e);
+                StartPrepare(e, h2);
             }
+        }
+    }
+
+    private static readonly List<(PluginEntry Entry, Task<PreparedLoad> Task)> Preparing = new();
+
+    // Hot reload and retry read the new assembly on a worker; a loaded old copy keeps running until it is ready.
+    private static void StartPrepare(PluginEntry e, string hash)
+    {
+        var m = e.Installed!;
+        if (!Accepts(m.ApiLevel) || HoldOf(e) != null)
+        {
+            if (e.Loaded)
+                Unload(e);
+            Load(e);
+            return;
+        }
+        Preparing.Add((e, Task.Run(() => Prepare(m, hash))));
+    }
+
+    // A result whose manifest was replaced by a later scan is dropped; that scan started its own round.
+    private static void FinishPrepared()
+    {
+        for (var i = 0; i < Preparing.Count; i++)
+        {
+            var (e, task) = Preparing[i];
+            if (!task.IsCompleted)
+                continue;
+            Preparing.RemoveAt(i--);
+            var p = task.Result;
+            if (!ReferenceEquals(e.Installed, p.Manifest) || !State.HotReload || !Entries.TryGetValue(e.InternalName, out var cur) || cur != e
+                || Copies.ContainsKey(e.InternalName) || (!e.Loaded && !IsEnabled(e)))
+            {
+                p.Discard();
+                continue;
+            }
+            Unload(e);
+            DiscardPrepared(e);
+            e.Prepared = p;
+            Load(e);
         }
     }
 
@@ -287,7 +327,7 @@ internal static partial class PluginManager
                     const string problem = "unpacked files changed before install";
                     Host.Log($"{j.Name} {j.Version}: not installed: {problem}");
                     e.InstallError = "Not installed: " + problem;
-                    Notifications.Add("Plugin not installed", $"{j.Name} {j.Version}: {problem}", NotifyKind.Error);
+                    Notifications.Add("Plugin not installed", $"{e.Display.Name} {j.Version}: {problem}", NotifyKind.Error);
                 }
                 else
                 {
