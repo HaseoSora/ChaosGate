@@ -26,4 +26,4 @@ See [docs/PLUGINS.md](docs/PLUGINS.md) to write one. To build ChaosGate, see [do
 
 [Mozilla Public License 2.0](LICENSE). Plugins can use any license. Code in `third_party/` keeps its own.
 
-Not affiliated with the Re-Fragmented team or the owners of .hack.
+Not affiliated with the Re-Epitaph team or the owners of .hack.
