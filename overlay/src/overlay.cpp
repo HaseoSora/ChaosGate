@@ -383,6 +383,8 @@ void CreateContextOnce()
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     if (g_viewports)
         io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+    // Owned by the game window, so handing focus back to the game never puts it above them.
+    io.ConfigViewportsNoDefaultParent = false;
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 6.0f;
