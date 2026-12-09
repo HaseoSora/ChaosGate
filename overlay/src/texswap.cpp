@@ -128,7 +128,8 @@ void ReadConfig()
     g_cfg.dumpMin = GetPrivateProfileIntW(L"texswap", L"dump_min", 0, ini.c_str());
     if (g_cfg.enabled) {
         wchar_t promote[1024] = L"";
-        GetPrivateProfileStringW(L"texswap", L"promote", L"", promote, 1024, ini.c_str());
+        // Missing before the framework's first write: hold its default keys (PluginManager.DefaultKeys) already.
+        GetPrivateProfileStringW(L"texswap", L"promote", L"256x256 exact 07a96b822b7f00c6 x1", promote, 1024, ini.c_str());
         try {
             ParsePromote(promote);
         } catch (...) {
