@@ -1,6 +1,6 @@
 # Builds everything into -Out. Out\data (settings, saved login, logs, plugins) is kept.
 # -PluginsOnly works while the game runs: installed plugins pick up the new version without a restart.
-# -Package makes a clean public build in a temp folder and zips it next to -Out, with only the $Shared plugins.
+# -Package makes a clean public build in a temp folder and zips it next to -Out, with only the $Shared plugins (none by default).
 # -Release -Plugins A,B builds those plugins public, signs them and updates pluginmaster.json in -ReleaseOut (-SeedList: start from this list when none is published yet). A version that is in the
 # published testing list is promoted as tested (same zip). With -Testing it updates pluginmaster-testing.json in -TestingOut instead.
 # -ReleaseApp -Notes "..." builds the package, signs it and writes ChaosGate-<version>.zip and chaosgate-release.json to -AppReleaseOut.
@@ -53,7 +53,8 @@ $TestingList = 'pluginmaster-testing.json'
 $BetaReleaseUrl = "https://github.com/$Repo/releases/download/beta/chaosgate-release.json"
 $root = $PSScriptRoot
 $AppReleaseUrl = "https://github.com/$Repo/releases/latest/download/chaosgate-release.json"
-$Shared = @('BackgroundController', 'PartyHud', 'Ping')
+# Plugins bundled in the package; empty: every plugin installs from the plugin list.
+$Shared = @()
 # Never built public: these ship art that is not ours to distribute. A LOCAL-ONLY file in a plugin folder does the same.
 $LocalOnly = @('MenuSkin')
 $LocalArtDir = Join-Path $root '..\menu-skin\out'
@@ -168,7 +169,7 @@ function Build-PackageStaging([string[]]$needles) {
         Build-Overlay
         Publish-Core $staging
         Copy-Item (Join-Path $root 'overlay\build-public\chaosgate_overlay.dll') (Join-Path $staging 'overlay') -Force
-        Publish-Plugins $staging $Shared
+        if ($Shared.Count) { Publish-Plugins $staging $Shared }
     }
     finally {
         Remove-Item Env:CHAOSGATE_PUBLIC -ErrorAction SilentlyContinue

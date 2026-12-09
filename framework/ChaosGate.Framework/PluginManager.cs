@@ -312,6 +312,9 @@ internal static partial class PluginManager
         foreach (var e in Entries.Values.Where(e => !e.Loaded && !attempted.Contains(e) && e.Installed != null && IsEnabled(e)).ToList())
             Load(e);
         Watch(InstalledRoot);
+        // Packages ship no plugins, so the folder may be missing; create it so a plugin dropped in later is seen.
+        try { Directory.CreateDirectory(AvailableRoot); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         Watch(AvailableRoot);
         if (RemoteActive)
             CheckForUpdates();
@@ -738,6 +741,7 @@ internal static partial class PluginManager
             s.Enabled = (s.Enabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TextureSwap = (s.TextureSwap ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TestingPlugins = (s.TestingPlugins ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
+            s.RemoteUrl = PluginSignature.SavedPluginListUrl(s.RemoteUrl, DefaultRemoteUrl);
             var profiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var (name, list) in s.Profiles ?? new Dictionary<string, List<string>>())
                 if (list != null)

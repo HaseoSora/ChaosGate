@@ -108,6 +108,10 @@ internal static partial class PluginSignature
     /// <summary>A plugins repository release address (plugin lists and downloads).</summary>
     public static bool PluginUrl(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) && UnderHome(u, PluginReleaseHome);
 
+    /// <summary>A saved plugin list address, or fallback when it is not a plugins repository address (older versions saved the old home).</summary>
+    public static string SavedPluginListUrl(string? saved, string fallback) =>
+        !string.IsNullOrEmpty(saved) && PluginUrl(saved) ? saved : fallback;
+
     private static bool UnderHome(Uri u, string home)
     {
 #if CHAOSGATE_TEST
