@@ -62,6 +62,7 @@ internal static unsafe class Host
 
     public static void Draw()
     {
+        Style.FollowDisplay(Ui.DisplaySize.Y);
         Style.ApplyIfDirty();
         Ui.ResetDisabled();
         Ui.ResetWindows(0);

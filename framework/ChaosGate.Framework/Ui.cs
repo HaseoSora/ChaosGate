@@ -473,7 +473,7 @@ public static unsafe class Ui
     }
 
     // Same factor the "Text and UI size" setting applies to fonts.
-    internal static float Scale => Math.Clamp(Style.Settings.UiScale, 0.75f, 2f);
+    internal static float Scale => Style.Scale;
 
     public static bool ToggleButton(string label, ref bool value)
     {

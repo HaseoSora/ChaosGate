@@ -134,11 +134,14 @@ internal sealed class FrameworkSettings
     public float[]? CustomAccent { get; set; }
     public float Opacity { get; set; } = 0.98f;
     public float UiScale { get; set; } = 1f;
+    public bool? UiScaleAuto { get; set; }
     public float PluginTextSize { get; set; } = 15f;
     public bool Decorations { get; set; } = true;
     public bool Notifications { get; set; } = true;
     public bool CompactCards { get; set; }
     public string Sort { get; set; } = "Name";
+
+    [JsonIgnore] internal bool AutoScale => UiScaleMath.IsAuto(UiScaleAuto, UiScale);
 
     [JsonIgnore] private static string Path => System.IO.Path.Combine(Host.HomeDir, "chaosgate.json");
 
@@ -163,6 +166,7 @@ internal sealed class FrameworkSettings
     // An accent picked over a preset becomes a Custom theme on that preset's background.
     private static FrameworkSettings Migrate(FrameworkSettings s)
     {
+        s.UiScaleAuto = s.AutoScale;
         if (Colour(s.AccentOverride) is not { } accent)
             return s;
         if (!s.Theme.Equals(Presets.CustomName, StringComparison.OrdinalIgnoreCase))
@@ -194,8 +198,24 @@ internal static unsafe class Style
 {
     public static FrameworkSettings Settings = new();
     private static bool _dirty = true;
+    private static int _autoPercent = 100;
 
     public static void Invalidate() => _dirty = true;
+
+    public static float Scale => Settings.AutoScale ? _autoPercent / 100f : UiScaleMath.Manual(Settings.UiScale);
+
+    // Restyles only when the rounded size changes, not every frame while the game window is dragged.
+    public static void FollowDisplay(float height)
+    {
+        if (UiScaleMath.AutoPercent(height) is not int p || p == _autoPercent)
+            return;
+        var before = Scale;
+        _autoPercent = p;
+        if (Scale == before)
+            return;
+        _dirty = true;
+        Host.Log($"UI size auto {p}% at {height:0} px window height");
+    }
 
     public static void ApplyIfDirty()
     {
@@ -291,7 +311,7 @@ internal static unsafe class Style
             ItemSpacing = new Vec2(8, 6),
             ItemInnerSpacing = new Vec2(6, 4),
             WindowTitleAlign = new Vec2(0f, 0.5f),
-            FontScale = Math.Clamp(s.UiScale, 0.75f, 2f),
+            FontScale = Scale,
         };
         Native.Api->StyleSetParams(&p);
     }

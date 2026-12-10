@@ -913,14 +913,24 @@ internal static unsafe partial class Installer
         Ui.SetNextItemWidth(260 * Ui.Scale);
         if (Ui.SliderInt("Opacity", ref opacity, 40, 100, "%d%%")) { S.Opacity = opacity / 100f; changed = true; }
         // Applied on release: resizing while dragging moves the slider under the mouse.
-        var scale = _pendingScale ?? (int)MathF.Round(S.UiScale * 100);
+        var scale = _pendingScale ?? (int)MathF.Round(Style.Scale * 100);
         Ui.SetNextItemWidth(260 * Ui.Scale);
-        if (Ui.SliderInt("UI size", ref scale, 75, 200, "%d%%"))
+        if (Ui.SliderInt("UI size", ref scale, UiScaleMath.MinPercent, UiScaleMath.MaxPercent, "%d%%"))
             _pendingScale = scale;
         if (_pendingScale is int pending && !Keys.LeftButtonDown)
         {
             _pendingScale = null;
             S.UiScale = pending / 100f;
+            S.UiScaleAuto = false;
+            changed = true;
+        }
+        Ui.SameLine(0, 12 * k);
+        var auto = S.AutoScale;
+        if (Ui.Checkbox("Auto##uiscale", ref auto))
+        {
+            // Off keeps the size on screen; on stores 1 so a framework without the flag still reads Auto.
+            S.UiScale = auto ? 1f : Style.Scale;
+            S.UiScaleAuto = auto;
             changed = true;
         }
         var deco = S.Decorations;
