@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Reflection;
 using System.Text;
@@ -19,13 +20,15 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
+        if (args.Length == 3 && args[0] == "probe" && (args[1] == "--root" || args[1] == "--exe"))
+            return RunProbe(args[1] == "--exe" ? args[2] : Worker.FindOfficial(args[2]) ?? Path.Combine(args[2], Worker.OfficialExes[0]));
         if (args.Length != 3 || args[1] != "--root")
         {
-            Console.WriteLine("ERROR usage: ChaosGate.Bridge <check-patcher|update|settings|notes> --root <install>");
+            Console.WriteLine("ERROR usage: ChaosGate.Bridge <check-patcher|update|settings|notes|probe> --root <install> | probe --exe <launcher>");
             return Failed;
         }
         string root = Path.GetFullPath(args[2]);
-        if (!File.Exists(Path.Combine(root, Worker.OfficialExe)) || !File.Exists(Path.Combine(root, "Data", "launcher.json")))
+        if (Worker.FindOfficial(root) == null || !File.Exists(Path.Combine(root, "Data", "launcher.json")))
         {
             Console.WriteLine("ERROR Official launcher not found in " + root);
             return Failed;
@@ -50,11 +53,36 @@ internal static class Program
             catch (CannotUnloadAppDomainException) { }
         }
     }
+
+    private static int RunProbe(string exe)
+    {
+        exe = Path.GetFullPath(exe);
+        if (!File.Exists(exe))
+        {
+            Console.WriteLine("ERROR Official launcher not found: " + exe);
+            return Failed;
+        }
+        try
+        {
+            string hash = Worker.Sha256(exe);
+            Console.WriteLine("RESULT patcher=" + FileVersionInfo.GetVersionInfo(exe).FileVersion);
+            Console.WriteLine("RESULT sha256=" + hash);
+            Console.WriteLine("RESULT allowlisted=" + (Array.IndexOf(Worker.Supported, hash) >= 0 ? "1" : "0"));
+            return Probe.Run(exe);
+        }
+        catch (Exception ex)
+        {
+            Exception inner = ex is TargetInvocationException && ex.InnerException != null ? ex.InnerException : ex;
+            Console.WriteLine("ERROR " + inner.GetType().Name + ": " + inner.Message);
+            return Failed;
+        }
+    }
 }
 
 public sealed class Worker : MarshalByRefObject
 {
-    internal const string OfficialExe = "Re-Fragment Launcher.exe";
+    // An install keeps the old launcher name until the official launcher updates itself.
+    internal static readonly string[] OfficialExes = { "Epitaph Launcher.exe", "Re-Fragment Launcher.exe" };
     private const BindingFlags Any = BindingFlags.Public | BindingFlags.NonPublic;
 
     private Assembly _official;
@@ -63,7 +91,7 @@ public sealed class Worker : MarshalByRefObject
     {
         try
         {
-            string exe = Path.Combine(root, OfficialExe);
+            string exe = FindOfficial(root) ?? throw new FileNotFoundException("Official launcher not found in " + root);
             Out("RESULT patcher=" + FileVersionInfo.GetVersionInfo(exe).FileVersion);
             string hash = Sha256(exe);
             if (Array.IndexOf(Supported, hash) < 0)
@@ -91,8 +119,9 @@ public sealed class Worker : MarshalByRefObject
             Exception inner = ex;
             while ((inner is TargetInvocationException || inner is TypeInitializationException) && inner.InnerException != null)
                 inner = inner.InnerException;
-            if (inner is MissingMemberException || inner is TargetParameterCountException || inner is AmbiguousMatchException
-                || inner is InvalidCastException || (inner is ArgumentException && inner == ex))
+            // Only our own reflection failures mean an unsupported layout; errors thrown inside official code are failures.
+            if (inner == ex && (inner is MissingMemberException || inner is TargetParameterCountException || inner is AmbiguousMatchException
+                || inner is InvalidCastException || inner is ArgumentException))
             {
                 Out("ERROR This version of the official launcher is not supported yet (" + inner.Message + "). Use the official launcher.");
                 return Program.Unsupported;
@@ -103,12 +132,17 @@ public sealed class Worker : MarshalByRefObject
     }
 
     // Official launcher builds whose Launcher.Execute public path this bridge mirrors.
-    private static readonly string[] Supported =
+    internal static readonly string[] Supported =
     {
         "d3ed607036df9ef3fc1971e4e2589e41de9e30dbb01d72b8d411aa3a4922a416", // 0.1.10.0
+        "bc7e7684b22856102e69582610e8be6611b2ecf9fe578038eeaec421b60c633a", // 0.1.16.0
+        "3360cb7b38971e826cefbab870b2893920058060bf345df728830e55c5196d44", // 0.1.20.0
     };
 
-    private static string Sha256(string path)
+    internal static string FindOfficial(string root) =>
+        OfficialExes.Select(n => Path.Combine(root, n)).FirstOrDefault(File.Exists);
+
+    internal static string Sha256(string path)
     {
         using (var sha = System.Security.Cryptography.SHA256.Create())
         using (var f = File.OpenRead(path))
@@ -133,7 +167,9 @@ public sealed class Worker : MarshalByRefObject
     private int Update()
     {
         Type updates = T("Updates");
-        object config = Static(T("LauncherConfig"), "Load");
+        object config = LoadConfig();
+        if (updates.GetMethod("BrandClient", BindingFlags.Static | Any) != null)
+            return UpdateBranded(updates, config);
         var client = (string)Field(config, "public_client");
         if (!File.Exists(client))
         {
@@ -172,9 +208,68 @@ public sealed class Worker : MarshalByRefObject
         return Program.Ok;
     }
 
+    // 0.1.20+: Launcher.Execute public path. With server discovery the client gets the connection's arguments
+    // (--connect, --server-name, --tls-ca), so they are passed back for ChaosGate's own Process.Start.
+    private int UpdateBranded(Type updates, object config)
+    {
+        object deployment = Field(config, "deployment");
+        string client = (string)Field(config, "public_client");
+        object version = null;
+        if (deployment == null || (string)Field(deployment, "GameUpdates") != "")
+        {
+            Action<int, string> progress = (pct, label) => Out("PROGRESS " + pct + " " + label);
+            object feed = Static(updates, "EnsurePublicCurrent", config, progress);
+            var releases = (Array)Field(feed, "releases");
+            version = Field(releases.GetValue(releases.Length - 1), "version");
+            if (deployment == null && (bool)Field(feed, "discover_server"))
+            {
+                config = LoadConfig();
+                client = (string)Field(config, "public_client");
+            }
+            else
+            {
+                SetField(config, "public_sha256", Static(updates, "Hash", client));
+                SetField(config, "public_version", version);
+                SetField(config, "public_endpoint", Field(feed, "endpoint"));
+                SetField(config, "public_split_settings", true);
+                Instance(config, "Save");
+            }
+        }
+        string endpoint = (string)Field(config, "public_endpoint");
+
+        string gate = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(client)), ".grunty");
+        FileStream held;
+        try
+        {
+            held = new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException)
+        {
+            Out("ERROR The official launcher is busy (update or launch in progress).");
+            return Program.Failed;
+        }
+        string args;
+        using (held)
+        {
+            File.SetAttributes(gate, File.GetAttributes(gate) | FileAttributes.Hidden);
+            client = (string)Static(updates, "BrandClient", client);
+            var psi = (ProcessStartInfo)Static(updates, "PreparePlay", client, false, endpoint);
+            args = psi.Arguments ?? "";
+            if (endpoint != null && Static(T("Deployment"), "Read") == null)
+                args = "--connect " + (string)Static(updates, "Quote", endpoint);
+        }
+        // The discovery branch does not record the client hash, so ChaosGate checks the client against this one.
+        Out("RESULT client=" + client);
+        Out("RESULT sha256=" + (string)Static(updates, "Hash", client));
+        Out("RESULT args=" + args);
+        if (version != null)
+            Out("RESULT version=" + version);
+        return Program.Ok;
+    }
+
     private int Settings()
     {
-        object config = Static(T("LauncherConfig"), "Load");
+        object config = LoadConfig();
         Type store = T("SettingsStore");
         SetStatic(store, "Client", (string)Field(config, "public_client"));
         if ((bool)Static(store, "Running"))
@@ -182,7 +277,9 @@ public sealed class Worker : MarshalByRefObject
             Out("ERROR Close the game before changing its settings.");
             return Program.Failed;
         }
-        object model = (bool)Field(config, "public_split_settings")
+        // A server deployment also reads the split settings.
+        FieldInfo deployment = config.GetType().GetField("deployment", BindingFlags.Instance | Any);
+        object model = (bool)Field(config, "public_split_settings") || deployment?.GetValue(config) != null
             ? Static(store, "Read")
             : Static(store, "ReadPublic", (string)Field(config, "public_endpoint"));
 
@@ -207,7 +304,17 @@ public sealed class Worker : MarshalByRefObject
     }
 
     private Type T(string name) =>
-        _official.GetType("ReFragmentedLauncher." + name) ?? throw new MissingMemberException("type " + name);
+        _official.GetType("Launcher." + name) ?? _official.GetType("ReFragmentedLauncher." + name)
+        ?? throw new MissingMemberException("type " + name);
+
+    // The official launcher loads through LoadBound when it has one; it pins the public patch URL.
+    private object LoadConfig()
+    {
+        Type config = T("LauncherConfig");
+        return config.GetMethods(BindingFlags.Static | Any).Any(m => m.Name == "LoadBound")
+            ? Static(config, "LoadBound")
+            : Static(config, "Load");
+    }
 
     private static MethodInfo Method(Type t, string name) =>
         t.GetMethod(name, BindingFlags.Static | Any) ?? throw new MissingMemberException(t.Name + "." + name);

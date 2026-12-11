@@ -2,6 +2,9 @@ using System.Diagnostics;
 
 namespace ChaosGate.Launcher;
 
+// Client and command line the official launcher would use, as the bridge reported them after an update.
+public sealed record OfficialLaunch(string Client, string Sha256, string Arguments);
+
 public static class GameLauncher
 {
     public const string LayerName = "VK_LAYER_CHAOSGATE_overlay";
@@ -29,9 +32,9 @@ public static class GameLauncher
 
     // Same command line, working directory and update lock as the official launcher's public launch.
     // install must come from GameInstall.Load just before this call.
-    public static Process StartDirect(GameInstall install, bool overlay, bool autoLogin)
+    public static Process StartDirect(GameInstall install, bool overlay, bool autoLogin, OfficialLaunch? official = null)
     {
-        if (!install.CanLaunchDirect)
+        if (!install.CanLaunchWith(official))
             throw new IOException("The client is not in the state the official launcher left it. Use Play instead.");
 
         var clientDir = Path.GetDirectoryName(install.Client)!;
@@ -39,7 +42,7 @@ public static class GameLauncher
         {
             WorkingDirectory = clientDir,
             UseShellExecute = false,
-            Arguments = "--connect " + Quote(install.Endpoint),
+            Arguments = official?.Arguments ?? "--connect " + Quote(install.Endpoint),
         };
         if (install.IsoDirectory.Length > 0)
         {
@@ -73,7 +76,7 @@ public static class GameLauncher
     }
 
     // Public and PTR clients read the same controller, so either one counts as a running game.
-    private static readonly string[] KnownClients = { "Re-Fragment", "Re-Fragment PTR" };
+    private static readonly string[] KnownClients = { "Epitaph", "Epitaph PTR", "Re-Fragment", "Re-Fragment PTR" };
 
     /// <summary>Process names that count as a running game: the configured client plus the known ones.</summary>
     public static string[] ClientNames(string client)
@@ -92,6 +95,25 @@ public static class GameLauncher
             else
                 p.Dispose();
         return found.ToArray();
+    }
+
+    // Keeps the processes that are still running and disposes the rest; a process that cannot be queried is dropped.
+    public static Process[] StillRunning(Process[] watched)
+    {
+        if (watched.Length == 0)
+            return watched;
+        var alive = new List<Process>(watched.Length);
+        foreach (var p in watched)
+        {
+            bool keep;
+            try { keep = !p.HasExited; }
+            catch (Exception) { keep = false; }
+            if (keep)
+                alive.Add(p);
+            else
+                p.Dispose();
+        }
+        return alive.Count == watched.Length ? watched : alive.ToArray();
     }
 
     private static void ApplyEnvironment(ProcessStartInfo psi, GameInstall install, bool overlay, bool autoLogin)

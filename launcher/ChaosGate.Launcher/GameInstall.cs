@@ -12,7 +12,7 @@ public sealed class GameInstall
 {
     public string Root { get; }
     public string DataDir => Under("Data");
-    public string OfficialLauncher => Under(InstallLocator.OfficialLauncherName);
+    public string OfficialLauncher => Root.Length == 0 ? "" : InstallLocator.OfficialLauncherIn(Root) ?? Under(InstallLocator.OfficialLauncherName);
     public string ConfigPath => Path.Combine(DataDir, "launcher.json");
     public string ConnectionPath => Under("Settings", "connection.xml");
     public string SettingsPath => Under("Settings", "Public", "settings.xml");
@@ -41,6 +41,13 @@ public sealed class GameInstall
     public bool BackendSupportsOverlay =>
         Backend.Length == 0 || Backend.Equals("auto", StringComparison.OrdinalIgnoreCase)
                             || Backend.Equals("vulkan", StringComparison.OrdinalIgnoreCase);
+
+    // With server discovery the official code picks the arguments; the client must still be the recorded one.
+    public bool CanLaunchWith(OfficialLaunch? official) =>
+        official == null ? CanLaunchDirect
+        : string.Equals(Path.GetFullPath(official.Client), Client, StringComparison.OrdinalIgnoreCase)
+          && (State == ClientState.Current
+              || State == ClientState.Changed && official.Sha256.Length > 0 && official.Sha256.Equals(ClientSha256, StringComparison.OrdinalIgnoreCase));
 
     public bool CanLaunchDirect =>
         State == ClientState.Current && Endpoint.Length > 0
@@ -92,11 +99,11 @@ public sealed class GameInstall
                 return;
             }
 
-            // The paths above follow the packaged layout: Data\Re-Fragment.exe.
+            // The paths above follow the packaged layout: Data\Epitaph.exe or Data\Re-Fragment.exe.
             if (!IsPackaged(Client))
             {
                 State = ClientState.Unknown;
-                Problem = "This install uses the old folder layout. Select Data\\Re-Fragment.exe in the official launcher.";
+                Problem = "This install uses the old folder layout. Select Data\\Epitaph.exe in the official launcher's settings.";
                 return;
             }
 
@@ -118,7 +125,9 @@ public sealed class GameInstall
 
     private bool IsPackaged(string client) =>
         string.Equals(Path.GetDirectoryName(client), DataDir, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(Path.GetFileName(client), "Re-Fragment.exe", StringComparison.OrdinalIgnoreCase);
+        && PackagedNames.Contains(Path.GetFileName(client), StringComparer.OrdinalIgnoreCase);
+
+    private static readonly string[] PackagedNames = { "Epitaph.exe", "Re-Fragment.exe" };
 
     private string Resolve(string path) =>
         path.Length == 0 ? "" : Path.GetFullPath(Path.Combine(Root, path));
@@ -135,9 +144,23 @@ public sealed class GameInstall
         return doc.SelectSingleNode(xpath)?.InnerText.Trim() ?? "";
     }
 
+    // Hashed again only when the file's size or times change; a patch rewrites the file.
+    private static readonly Dictionary<string, (long Length, DateTime Written, DateTime Created, string Hash)> HashCache = new(StringComparer.OrdinalIgnoreCase);
+
     private static string Sha256(string path)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        var info = new FileInfo(path);
+        var key = (info.Length, info.LastWriteTimeUtc, info.CreationTimeUtc);
+        lock (HashCache)
+            if (HashCache.TryGetValue(info.FullName, out var c) && (c.Length, c.Written, c.Created) == key)
+                return c.Hash;
+        string hash;
+        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            hash = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        info.Refresh();
+        if ((info.Length, info.LastWriteTimeUtc, info.CreationTimeUtc) == key)
+            lock (HashCache)
+                HashCache[info.FullName] = (key.Length, key.LastWriteTimeUtc, key.CreationTimeUtc, hash);
+        return hash;
     }
 }

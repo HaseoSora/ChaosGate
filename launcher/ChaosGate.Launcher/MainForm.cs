@@ -76,10 +76,17 @@ public sealed class MainForm : Form
     private int _progress = -1;
     private bool _busy;
     private bool _running;
+    private Process[] _watched = Array.Empty<Process>();
     private CancellationTokenSource? _cancel;
     private Process? _startingVia;
     private DateTime _startingUntil;
     private bool _starting;
+
+    private const int ServerProbeSeconds = 60;
+    private bool? _serverUp;
+    private string _serverProbed = "";
+    private DateTime _serverProbeAt;
+    private bool _serverProbing;
 
     public MainForm()
     {
@@ -121,7 +128,7 @@ public sealed class MainForm : Form
         _overlayCheck.CheckedChanged += (_, _) => { _settings.OverlayEnabled = _overlayCheck.Checked; SaveSettings(); UpdateAll(); };
         _closeCheck.CheckedChanged += (_, _) => { _settings.CloseAfterLaunch = _closeCheck.Checked; SaveSettings(); };
         _autoLoginCheck.CheckedChanged += (_, _) => { _settings.AutoLogin = _autoLoginCheck.Checked; SaveSettings(); UpdateLoginLine(); };
-        _watch.Tick += (_, _) => UpdateGameLine();
+        _watch.Tick += (_, _) => { UpdateGameLine(); ProbeServerIfDue(); };
 
         Shown += async (_, _) =>
         {
@@ -147,7 +154,7 @@ public sealed class MainForm : Form
             if (!refreshed)
                 await RefreshAsync();
             if (!_install.HasOfficialLauncher)
-                SetStatus("Pick the folder with Re-Fragment Launcher.exe.");
+                SetStatus("Pick the folder with Epitaph Launcher.exe.");
             else if (updateNote != null)
                 SetStatus(updateNote);
             if (!_settings.NoticeSeen)
@@ -573,7 +580,7 @@ public sealed class MainForm : Form
     {
         using var dlg = new FolderBrowserDialog
         {
-            Description = "Game folder (with Re-Fragment Launcher.exe)",
+            Description = "Game folder (with Epitaph Launcher.exe)",
             UseDescriptionForTitle = true,
             SelectedPath = _install.Root,
         };
@@ -582,7 +589,7 @@ public sealed class MainForm : Form
         var root = InstallLocator.Normalize(dlg.SelectedPath);
         if (root == null)
         {
-            MessageBox.Show(this, "That folder has no Re-Fragment Launcher.exe and Data folder.",
+            MessageBox.Show(this, "That folder has no Epitaph Launcher.exe and Data folder.",
                 "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -616,8 +623,11 @@ public sealed class MainForm : Form
             await LaunchAsync(direct: false);
             return;
         }
+        _bridgeRefused = false;
         if (await UpdateAsync())
-            await LaunchAsync(direct: true);
+            await LaunchAsync(direct: true, official: _official);
+        else if (_bridgeRefused)
+            await LaunchAsync(direct: false, "This official launcher version is not supported yet.");
     }
 
     // Returns true when the game is current and ready to start.
@@ -630,6 +640,7 @@ public sealed class MainForm : Form
         var cancel = BeginCancellable();
         try
         {
+            _official = null;
             var root = _install.Root;
             var patcher = await BridgeClient.RunAsync("check-patcher", root, cancel: cancel);
             if (patcher.Status == BridgeStatus.PatcherUpdate)
@@ -659,7 +670,9 @@ public sealed class MainForm : Form
             var install = await ReloadInstallAsync();
             UpdateAll();
             var version = update.Values.TryGetValue("version", out var v) ? v : install.ClientVersion;
-            if (!install.CanLaunchDirect)
+            if (update.Values.TryGetValue("client", out var client) && update.Values.TryGetValue("args", out var args))
+                _official = new OfficialLaunch(client, update.Values.TryGetValue("sha256", out var sha) ? sha : "", args);
+            if (!install.CanLaunchWith(_official))
             {
                 SetBusy(false, install.Problem ?? "Update finished, but the install is not as expected. Use the official launcher.");
                 return false;
@@ -693,6 +706,12 @@ public sealed class MainForm : Form
         }
     }
 
+    // Set when the bridge refused the official launcher, so Play can hand over to it.
+    private bool _bridgeRefused;
+
+    // Launch arguments from the last successful bridge update, used by the Play that follows it.
+    private OfficialLaunch? _official;
+
     private bool CheckBridge(BridgeResult r, string what)
     {
         switch (r.Status)
@@ -700,6 +719,7 @@ public sealed class MainForm : Form
             case BridgeStatus.Ok:
                 return true;
             case BridgeStatus.Unsupported:
+                _bridgeRefused = BridgeClient.Available;
                 SetBusy(false, (r.Error ?? "This official launcher version is not supported yet.") + " Use \"Official launcher\".");
                 return false;
             default:
@@ -809,7 +829,7 @@ public sealed class MainForm : Form
         switch (i.State)
         {
             case ClientState.Current:
-                _clientRow.Set($"{i.ClientVersion}, current", Level.Good);
+                _clientRow.Set($"{i.ClientVersion}, installed", Level.Good);
                 break;
             case ClientState.Changed:
                 _clientRow.Set($"{i.ClientVersion}, update waiting", Level.Warn);
@@ -822,13 +842,8 @@ public sealed class MainForm : Form
                 break;
         }
 
-        // The server address is never shown, only whether the connection is set up.
-        if (i.Endpoint.Length == 0)
-            _serverRow.Set("Unknown", Level.Off);
-        else if (i.Endpoint.Equals(i.ConnectionEndpoint, StringComparison.OrdinalIgnoreCase))
-            _serverRow.Set("Public, ready", Level.Good);
-        else
-            _serverRow.Set("Public, set up on next Play", Level.Warn);
+        UpdateServerLine();
+        ProbeServerIfDue();
 
         var backend = i.Backend.Length == 0 ? "auto" : i.Backend;
         if (i.State == ClientState.Missing)
@@ -843,6 +858,61 @@ public sealed class MainForm : Form
         UpdateLoginLine();
         UpdatePluginsLine();
         UpdateGameLine();
+    }
+
+    // The server address is never shown, only whether it answers and whether the connection is set up.
+    private void UpdateServerLine()
+    {
+        var i = _install;
+        var setUp = i.Endpoint.Equals(i.ConnectionEndpoint, StringComparison.OrdinalIgnoreCase);
+        if (i.Endpoint.Length == 0)
+            _serverRow.Set("Unknown", Level.Off);
+        else if (!ServerProbe.TryParse(i.Endpoint, out _, out _))
+            _serverRow.Set(setUp ? "Public, ready" : "Public, set up on next Play", setUp ? Level.Good : Level.Warn);
+        else if (_serverUp == null ||!_serverProbed.Equals(i.Endpoint, StringComparison.OrdinalIgnoreCase))
+            _serverRow.Set("Checking...", Level.Off);
+        else if (_serverUp == false)
+            _serverRow.Set("Offline", Level.Bad, "The game server does not answer. It may be down or in maintenance.");
+        else if (setUp)
+            _serverRow.Set("Reachable", Level.Good, ReachableTip);
+        else
+            _serverRow.Set("Reachable, set up on next Play", Level.Warn, ReachableTip);
+    }
+
+    // A connection only shows the server is up; the game asks for the login state itself.
+    private const string ReachableTip = "The game server answers. Logins can still be closed, for example during maintenance.";
+
+    private async void ProbeServerIfDue()
+    {
+        var endpoint = _install.Endpoint;
+        if (_serverProbing || endpoint.Length == 0 || WindowState == FormWindowState.Minimized)
+            return;
+        var same = _serverProbed.Equals(endpoint, StringComparison.OrdinalIgnoreCase);
+        if (same && DateTime.UtcNow - _serverProbeAt < TimeSpan.FromSeconds(ServerProbeSeconds))
+            return;
+        _serverProbing = true;
+        try
+        {
+            var up = await ServerProbe.ReachableAsync(endpoint);
+            if (IsDisposed)
+                return;
+            if (up == null)
+                Program.Log("server probe: endpoint not in host:port form");
+            else if (up != _serverUp || !same)
+                Program.Log("server probe: " + (up == true ? "reachable" : "offline"));
+            _serverUp = up;
+            _serverProbed = endpoint;
+            _serverProbeAt = DateTime.UtcNow;
+            UpdateServerLine();
+        }
+        catch (Exception ex)
+        {
+            Program.Log("server probe: " + ex.Message);
+        }
+        finally
+        {
+            _serverProbing = false;
+        }
     }
 
     private void UpdateOverlayLine()
@@ -930,7 +1000,7 @@ public sealed class MainForm : Form
         var user = LoginStore.LoadUsername();
         if (user != null)
         {
-            _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, automatic" : $"{user}, automatic login off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
+            _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, saved, automatic" : $"{user}, automatic login off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
             _loginValue.Text = "Login saved for " + user;
             _loginValue.ForeColor = Fore;
         }
@@ -950,13 +1020,15 @@ public sealed class MainForm : Form
         _loginForgetButton.Enabled = LoginStore.Exists;
     }
 
+    // Lists processes only while no client is held; a held client is checked through its own handle.
     private void UpdateGameLine()
     {
-        var running = GameLauncher.FindRunningClients(_install);
-        foreach (var p in running)
-            p.Dispose();
-        var exited = _running && running.Length == 0;
-        _running = running.Length > 0;
+        _watched = GameLauncher.StillRunning(_watched);
+        if (_watched.Length == 0 && (WindowState != FormWindowState.Minimized || _starting || _running))
+            _watched = GameLauncher.FindRunningClients(_install);
+        var running = _watched.Length > 0;
+        var exited = _running && !running;
+        _running = running;
         if (_starting && (_running || DateTime.UtcNow >= _startingUntil || StartingLauncherExited()))
             EndStarting();
         if (exited)
@@ -995,7 +1067,7 @@ public sealed class MainForm : Form
         _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : ready ? GateMode.Idle : GateMode.Offline;
     }
 
-    private async Task LaunchAsync(bool direct)
+    private async Task LaunchAsync(bool direct, string? note = null, OfficialLaunch? official = null)
     {
         if (_busy || _starting)
             return;
@@ -1029,7 +1101,7 @@ public sealed class MainForm : Form
         try
         {
             if (direct)
-                GameLauncher.StartDirect(install, overlay, autoLogin).Dispose();
+                GameLauncher.StartDirect(install, overlay, autoLogin, official).Dispose();
             else
             {
                 // The client starts later from the official launcher, so PLAY waits for it.
@@ -1037,7 +1109,7 @@ public sealed class MainForm : Form
                 _startingUntil = DateTime.UtcNow + TimeSpan.FromSeconds(45);
                 _starting = true;
             }
-            SetStatus((direct ? "Game started" : "Official launcher started") + (overlay ? " with the overlay." : " without the overlay.")
+            SetStatus((note != null ? note + " " : "") + (direct ? "Game started" : "Official launcher started") + (overlay ? " with the overlay." : " without the overlay.")
                       + (block != null ? " " + OverlayOffText(block) : ""));
             if (block != null)
                 Program.Log($"overlay off for client {install.ClientVersion}: {block.Reason}");

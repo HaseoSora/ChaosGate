@@ -2,11 +2,16 @@ namespace ChaosGate.Launcher;
 
 public static class InstallLocator
 {
-    public const string OfficialLauncherName = "Re-Fragment Launcher.exe";
+    // An install keeps the old launcher name until the official launcher updates itself.
+    public static readonly string[] OfficialLauncherNames = { "Epitaph Launcher.exe", "Re-Fragment Launcher.exe" };
+    public const string OfficialLauncherName = "Epitaph Launcher.exe";
+
+    public static string? OfficialLauncherIn(string root) =>
+        OfficialLauncherNames.Select(n => Path.Combine(root, n)).FirstOrDefault(File.Exists);
 
     public static bool LooksValid(string? root) =>
         !string.IsNullOrWhiteSpace(root)
-        && File.Exists(Path.Combine(root, OfficialLauncherName))
+        && OfficialLauncherIn(root) != null
         && Directory.Exists(Path.Combine(root, "Data"));
 
     // Accepts the install folder itself, its Data folder, or a folder that holds the install.
@@ -58,7 +63,7 @@ public static class InstallLocator
         for (var i = 0; i < 3 && dir != null; i++, dir = dir.Parent)
             yield return dir.FullName;
 
-        string[] names = { "Re-Fragmented", "Re-Fragment", "ReFragmented", "Re-Epitaph" };
+        string[] names = { "Re-Fragmented", "Re-Fragment", "ReFragmented", "Re-Epitaph", "Epitaph", "Dothack Epitaph" };
         var bases = new List<string>
         {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs"),
@@ -91,7 +96,7 @@ public static class InstallLocator
     private static IEnumerable<string> FromRunningLauncher()
     {
         var found = new List<string>();
-        foreach (var p in System.Diagnostics.Process.GetProcessesByName(Path.GetFileNameWithoutExtension(OfficialLauncherName)))
+        foreach (var p in OfficialLauncherNames.SelectMany(n => System.Diagnostics.Process.GetProcessesByName(Path.GetFileNameWithoutExtension(n))))
         {
             using (p)
             {
