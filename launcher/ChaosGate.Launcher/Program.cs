@@ -16,10 +16,13 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
-        _instance = new Mutex(true, @"Local\ChaosGate.Launcher", out var first);
         var restored = args.Contains(LauncherUpdate.RestoredArg);
         var restoredAgain = args.Contains(LauncherUpdate.RestoredAgainArg);
         var handoff = args.Contains(LauncherUpdate.UpdatedArg) || restored || restoredAgain;
+        // An updater's restart must stay in this process: older updaters roll back when it exits early.
+        if (!handoff && HandOverToNamedExe(args))
+            return;
+        _instance = new Mutex(true, @"Local\ChaosGate.Launcher", out var first);
         if (!first && !(handoff && WaitForInstance()))
         {
             ActivateExisting();
@@ -55,6 +58,29 @@ static class Program
         Application.Run(new MainForm());
     }
 
+    private static bool HandOverToNamedExe(string[] args)
+    {
+        try
+        {
+            var self = Environment.ProcessPath;
+            if (self == null || !Path.GetFileName(self).Equals(LauncherUpdate.LegacyExeName, StringComparison.OrdinalIgnoreCase))
+                return false;
+            var named = Path.Combine(Path.GetDirectoryName(self)!, LauncherUpdate.ExeName);
+            if (!File.Exists(named))
+                return false;
+            var psi = new ProcessStartInfo(named) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(self)! };
+            foreach (var a in args)
+                psi.ArgumentList.Add(a);
+            using var p = Process.Start(psi);
+            return p != null;
+        }
+        catch (Exception ex)
+        {
+            Log("hand-over to " + LauncherUpdate.ExeName + ": " + ex.Message);
+            return false;
+        }
+    }
+
     // The previous launcher lets go of the instance lock just before it starts this one.
     private static bool WaitForInstance()
     {
@@ -85,7 +111,8 @@ static class Program
     private static void ActivateExisting()
     {
         using var self = Process.GetCurrentProcess();
-        foreach (var p in Process.GetProcessesByName(self.ProcessName))
+        var names = new[] { Path.GetFileNameWithoutExtension(LauncherUpdate.ExeName), Path.GetFileNameWithoutExtension(LauncherUpdate.LegacyExeName) };
+        foreach (var p in names.SelectMany(Process.GetProcessesByName))
         {
             using (p)
             {

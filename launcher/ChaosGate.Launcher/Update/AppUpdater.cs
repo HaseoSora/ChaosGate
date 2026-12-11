@@ -35,7 +35,11 @@ internal sealed class AppUpdater
     public const string Applying = "applying", Trial = "trial", Ok = "ok", Restoring = "restoring", Restored = "restored";
 
     private static readonly string[] OwnedDirs = { "bridge", "framework", "overlay" };
-    private static readonly string[] RootFiles = { "ChaosGate.exe", "ChaosGate.dll", "ChaosGate.deps.json", "ChaosGate.runtimeconfig.json", "ChaosGate.pdb" };
+    // Discord lists ChaosGate.exe as another game, so the launcher runs as "ChaosGate Launcher.exe".
+    // ChaosGate.exe stays for shortcuts and for older updaters, which restart it by that name.
+    public const string ExeName = "ChaosGate Launcher.exe", LegacyExeName = "ChaosGate.exe";
+
+    private static readonly string[] RootFiles = { ExeName, LegacyExeName, "ChaosGate.dll", "ChaosGate.deps.json", "ChaosGate.runtimeconfig.json", "ChaosGate.pdb" };
     private static readonly string[] InUseChecks = { "overlay/chaosgate_overlay.dll", "framework/ChaosGate.Framework.dll", "bridge/ChaosGate.Bridge.exe" };
 
     public string AppDir { get; }
@@ -559,14 +563,15 @@ internal sealed class AppUpdater
         var count = 0;
         try
         {
-            // The exe goes last out and first in, so the folder is without a ChaosGate.exe for as short as possible.
+            // The exes go last out and first in, so the folder is without a launcher exe for as short as possible.
             foreach (var rel in moves.Where(m => !IsExe(m)))
                 Move(Full(rel), Path.Combine(PreviousDir, rel), ref count);
             foreach (var f in r.Files.Where(f => !IsExe(f.Path)))
                 Move(Path.Combine(staging, f.Path), Full(f.Path), ref count);
-            if (moves.Any(IsExe))
-                Move(Full("ChaosGate.exe"), Path.Combine(PreviousDir, "ChaosGate.exe"), ref count);
-            Move(Path.Combine(staging, "ChaosGate.exe"), Full("ChaosGate.exe"), ref count);
+            foreach (var rel in moves.Where(IsExe))
+                Move(Full(rel), Path.Combine(PreviousDir, rel), ref count);
+            foreach (var f in r.Files.Where(f => IsExe(f.Path)))
+                Move(Path.Combine(staging, f.Path), Full(f.Path), ref count);
 
             var placed = r.Files.Select(f => AppReleases.Describe(AppDir, f.Path));
             if (AppReleases.FilesTreeHash(placed) != r.TreeSha256)
@@ -600,7 +605,8 @@ internal sealed class AppUpdater
         }
     }
 
-    private static bool IsExe(string rel) => rel.Equals("ChaosGate.exe", StringComparison.OrdinalIgnoreCase);
+    private static bool IsExe(string rel) =>
+        rel.Equals(LegacyExeName, StringComparison.OrdinalIgnoreCase) || rel.Equals(ExeName, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Existing files the new version replaces or that belong to ChaosGate: they move to the rollback copy.</summary>
     public List<string> PlanMoves(IEnumerable<string> newFiles, AppRelease? installed)

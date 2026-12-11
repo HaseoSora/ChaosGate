@@ -977,7 +977,7 @@ public sealed class MainForm : Form
         if (!_overlayCheck.Checked)
             _overlayRow.Set("Off", Level.Off);
         else if (!GameLauncher.OverlayFilesPresent)
-            _overlayRow.Set("Files missing next to ChaosGate.exe", Level.Bad);
+            _overlayRow.Set("Overlay files missing in the ChaosGate folder", Level.Bad);
         else if (!_install.BackendSupportsOverlay)
             _overlayRow.Set("Won't load with this renderer", Level.Warn);
         else if (OverlayBlock() is { } block)

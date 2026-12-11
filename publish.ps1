@@ -499,7 +499,7 @@ if ($PluginsOnly) {
     return
 }
 
-if (Get-Process Epitaph, Re-Fragment, ChaosGate -ErrorAction SilentlyContinue) {
+if (Get-Process Epitaph, Re-Fragment, ChaosGate, 'ChaosGate Launcher' -ErrorAction SilentlyContinue) {
     throw 'Close the game and the ChaosGate launcher first; Windows locks the overlay DLL while they run.'
 }
 

@@ -12,6 +12,9 @@ internal static class AppReleaseTool
         var deps = Path.Combine(dir, "ChaosGate.deps.json");
         if (!File.Exists(dll) || !File.Exists(Path.Combine(dir, "ChaosGate.exe")) || !File.Exists(deps))
             throw new InvalidOperationException("not a ChaosGate package folder (ChaosGate.exe, ChaosGate.dll or ChaosGate.deps.json missing)");
+        var named = Path.Combine(dir, "ChaosGate Launcher.exe");
+        if (!File.Exists(named) || !File.ReadAllBytes(named).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(dir, "ChaosGate.exe"))))
+            throw new InvalidOperationException("ChaosGate Launcher.exe is missing or differs from ChaosGate.exe");
         var m = Regex.Match(File.ReadAllText(deps), "\"ChaosGate/([0-9.]+)\"");
         if (!m.Success)
             throw new InvalidOperationException("ChaosGate.deps.json names no ChaosGate version");

@@ -6,13 +6,51 @@ public static class InstallLocator
     public static readonly string[] OfficialLauncherNames = { "Epitaph Launcher.exe", "Re-Fragment Launcher.exe" };
     public const string OfficialLauncherName = "Epitaph Launcher.exe";
 
-    public static string? OfficialLauncherIn(string root) =>
-        OfficialLauncherNames.Select(n => Path.Combine(root, n)).FirstOrDefault(File.Exists);
+    // Known names first; a renamed file is found by its version info, only next to Data\launcher.json.
+    public static string? OfficialLauncherIn(string root)
+    {
+        var known = OfficialLauncherNames.Select(n => Path.Combine(root, n)).FirstOrDefault(File.Exists);
+        if (known != null || !File.Exists(Path.Combine(root, "Data", "launcher.json")))
+            return known;
+        IEnumerable<string> files;
+        try
+        {
+            files = Directory.EnumerateFiles(root, "*.exe").ToList();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        foreach (var exe in files)
+        {
+            if (!Path.GetExtension(exe).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                var v = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
+                if (IsOfficialLauncher(v.ProductName, v.OriginalFilename, v.InternalName))
+                    return exe;
+            }
+            catch (Exception)
+            {
+            }
+        }
+        return null;
+    }
+
+    public static bool IsOfficialLauncher(string? product, string? originalName, string? internalName)
+    {
+        if (OfficialLauncherNames.Any(n => n.Equals(originalName, StringComparison.OrdinalIgnoreCase) || n.Equals(internalName, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        var p = product ?? "";
+        return p.Contains("Launcher", StringComparison.OrdinalIgnoreCase)
+               && (p.Contains("Epitaph", StringComparison.OrdinalIgnoreCase) || p.Contains("Re-Fragment", StringComparison.OrdinalIgnoreCase));
+    }
 
     public static bool LooksValid(string? root) =>
         !string.IsNullOrWhiteSpace(root)
-        && OfficialLauncherIn(root) != null
-        && Directory.Exists(Path.Combine(root, "Data"));
+        && Directory.Exists(Path.Combine(root, "Data"))
+        && OfficialLauncherIn(root) != null;
 
     // Accepts the install folder itself, its Data folder, or a folder that holds the install.
     public static string? Normalize(string picked)

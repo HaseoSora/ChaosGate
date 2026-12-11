@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ChaosGate</AssemblyName>
     <RootNamespace>ChaosGate.Launcher</RootNamespace>
-    <Version>0.8.23</Version>
+    <Version>0.8.24</Version>
     <Product>ChaosGate</Product>
     <Description>Plugin launcher for Re-Epitaph</Description>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
@@ -42,6 +42,14 @@
 
   <Target Name="BuildBridge" BeforeTargets="BeforeBuild">
     <MSBuild Projects="$(BridgeProject)" Targets="Restore;Build" Properties="Configuration=Release" />
+  </Target>
+
+  <Target Name="NamedExe" AfterTargets="Build">
+    <Copy SourceFiles="$(OutDir)ChaosGate.exe" DestinationFiles="$(OutDir)ChaosGate Launcher.exe" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="NamedExePublish" AfterTargets="Publish">
+    <Copy SourceFiles="$(PublishDir)ChaosGate.exe" DestinationFiles="$(PublishDir)ChaosGate Launcher.exe" SkipUnchangedFiles="true" />
   </Target>
 
   <Target Name="CopyBridge" AfterTargets="Build;Publish">

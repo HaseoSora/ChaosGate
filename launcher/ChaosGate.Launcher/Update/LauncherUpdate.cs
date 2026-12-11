@@ -44,9 +44,20 @@ internal static class LauncherUpdate
         }
     }
 
+    public const string ExeName = AppUpdater.ExeName, LegacyExeName = AppUpdater.LegacyExeName;
+
+    public static string LauncherExe
+    {
+        get
+        {
+            var named = Path.Combine(LauncherSettings.AppDir, ExeName);
+            return File.Exists(named) ? named : Path.Combine(LauncherSettings.AppDir, LegacyExeName);
+        }
+    }
+
     public static Process? StartLauncher(string arg)
     {
-        var exe = Path.Combine(LauncherSettings.AppDir, "ChaosGate.exe");
+        var exe = LauncherExe;
         var psi = new ProcessStartInfo(exe) { UseShellExecute = false, WorkingDirectory = LauncherSettings.AppDir };
         psi.ArgumentList.Add(arg);
         return Process.Start(psi);

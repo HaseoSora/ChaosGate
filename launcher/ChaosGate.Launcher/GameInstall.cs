@@ -12,7 +12,19 @@ public sealed class GameInstall
 {
     public string Root { get; }
     public string DataDir => Under("Data");
-    public string OfficialLauncher => Root.Length == 0 ? "" : InstallLocator.OfficialLauncherIn(Root) ?? Under(InstallLocator.OfficialLauncherName);
+    public string OfficialLauncher
+    {
+        get
+        {
+            if (Root.Length == 0)
+                return "";
+            if (_officialLauncher == null || !File.Exists(_officialLauncher))
+                _officialLauncher = InstallLocator.OfficialLauncherIn(Root);
+            return _officialLauncher ?? Under(InstallLocator.OfficialLauncherName);
+        }
+    }
+
+    private string? _officialLauncher;
     public string ConfigPath => Path.Combine(DataDir, "launcher.json");
     public string ConnectionPath => Under("Settings", "connection.xml");
     public string SettingsPath => Under("Settings", "Public", "settings.xml");
@@ -99,7 +111,7 @@ public sealed class GameInstall
                 return;
             }
 
-            // The paths above follow the packaged layout: Data\Epitaph.exe or Data\Re-Fragment.exe.
+            // The paths above follow the packaged layout: the client sits directly in Data.
             if (!IsPackaged(Client))
             {
                 State = ClientState.Unknown;
@@ -125,9 +137,8 @@ public sealed class GameInstall
 
     private bool IsPackaged(string client) =>
         string.Equals(Path.GetDirectoryName(client), DataDir, StringComparison.OrdinalIgnoreCase)
-        && PackagedNames.Contains(Path.GetFileName(client), StringComparer.OrdinalIgnoreCase);
-
-    private static readonly string[] PackagedNames = { "Epitaph.exe", "Re-Fragment.exe" };
+        && Path.GetExtension(client).Equals(".exe", StringComparison.OrdinalIgnoreCase)
+        && !Path.GetFileName(client).Equals("hpatchz.exe", StringComparison.OrdinalIgnoreCase);
 
     private string Resolve(string path) =>
         path.Length == 0 ? "" : Path.GetFullPath(Path.Combine(Root, path));

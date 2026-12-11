@@ -10,7 +10,7 @@ Game files are never changed. A saved login is encrypted for your Windows user.
 
 1. Install the [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0).
 2. Unzip the [latest release](https://github.com/dotChaosGate/ChaosGate/releases/latest) anywhere.
-3. Start `ChaosGate.exe`.
+3. Start `ChaosGate Launcher.exe`.
 
 Plugins install from the plugin manager in game (Insert).
 

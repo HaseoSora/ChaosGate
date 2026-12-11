@@ -137,10 +137,49 @@ public sealed class Worker : MarshalByRefObject
         "d3ed607036df9ef3fc1971e4e2589e41de9e30dbb01d72b8d411aa3a4922a416", // 0.1.10.0
         "bc7e7684b22856102e69582610e8be6611b2ecf9fe578038eeaec421b60c633a", // 0.1.16.0
         "3360cb7b38971e826cefbab870b2893920058060bf345df728830e55c5196d44", // 0.1.20.0
+        "b3e8b94a6f5bbb07add36f5f3fffe097edb2a335497d726a8b82191c95d73b8c", // 0.1.21.0
     };
 
-    internal static string FindOfficial(string root) =>
-        OfficialExes.Select(n => Path.Combine(root, n)).FirstOrDefault(File.Exists);
+    // Same rule as the launcher's InstallLocator; the hash allowlist still decides support.
+    internal static string FindOfficial(string root)
+    {
+        string known = OfficialExes.Select(n => Path.Combine(root, n)).FirstOrDefault(File.Exists);
+        if (known != null || !File.Exists(Path.Combine(root, "Data", "launcher.json")))
+            return known;
+        string[] files;
+        try
+        {
+            files = Directory.GetFiles(root, "*.exe");
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        foreach (string exe in files)
+        {
+            if (!string.Equals(Path.GetExtension(exe), ".exe", StringComparison.OrdinalIgnoreCase))
+                continue;
+            try
+            {
+                FileVersionInfo v = FileVersionInfo.GetVersionInfo(exe);
+                if (IsOfficial(v.ProductName, v.OriginalFilename, v.InternalName))
+                    return exe;
+            }
+            catch (Exception)
+            {
+            }
+        }
+        return null;
+    }
+
+    private static bool IsOfficial(string product, string originalName, string internalName)
+    {
+        if (OfficialExes.Any(n => string.Equals(n, originalName, StringComparison.OrdinalIgnoreCase) || string.Equals(n, internalName, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        string p = product ?? "";
+        return p.IndexOf("Launcher", StringComparison.OrdinalIgnoreCase) >= 0
+               && (p.IndexOf("Epitaph", StringComparison.OrdinalIgnoreCase) >= 0 || p.IndexOf("Re-Fragment", StringComparison.OrdinalIgnoreCase) >= 0);
+    }
 
     internal static string Sha256(string path)
     {
