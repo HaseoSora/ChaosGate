@@ -11,13 +11,16 @@ OUT="$HERE/build"
 mkdir -p "$OUT/obj"
 
 DEFS=(-DIMGUI_USER_CONFIG='"cg_imconfig.h"' -DIMGUI_IMPL_VULKAN_NO_PROTOTYPES -DVK_NO_PROTOTYPES -DVK_USE_PLATFORM_WIN32_KHR
-      -DIMGUI_IMPL_WIN32_DISABLE_GAMEPAD -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -DNDEBUG)
+      -DIMGUI_IMPL_WIN32_DISABLE_GAMEPAD -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -DNDEBUG
+      -DWIDL_EXPLICIT_AGGREGATE_RETURNS)
 INCS=(-I"$HERE/src" -I"$TP/imgui" -I"$TP/imgui/backends" -I"$TP/Vulkan-Headers/include")
 FLAGS=(-ffile-prefix-map="$HERE/.."=/chaosgate -std=c++20 -O2 -g0 -Wall -Wno-unused-function -ffunction-sections -fdata-sections)
 
-SRCS=("$HERE/src/layer.cpp" "$HERE/src/overlay.cpp" "$HERE/src/log.cpp" "$HERE/src/login.cpp" "$HERE/src/api.cpp" "$HERE/src/host.cpp" "$HERE/src/memory.cpp" "$HERE/src/graphics.cpp" "$HERE/src/textures.cpp" "$HERE/src/texswap.cpp" "$HERE/src/textpage.cpp" "$HERE/src/safemem.cpp" "$HERE/src/rawmem.cpp"
+SRCS=("$HERE/src/layer.cpp" "$HERE/src/overlay.cpp" "$HERE/src/log.cpp" "$HERE/src/login.cpp" "$HERE/src/api.cpp" "$HERE/src/host.cpp" "$HERE/src/memory.cpp" "$HERE/src/graphics.cpp" "$HERE/src/textures.cpp" "$HERE/src/texswap.cpp" "$HERE/src/texswap_core.cpp" "$HERE/src/texswap_dx12.cpp" "$HERE/src/textpage.cpp" "$HERE/src/safemem.cpp" "$HERE/src/rawmem.cpp"
+      "$HERE/src/renderer.cpp" "$HERE/src/dx12.cpp" "$HERE/src/textures_dx12.cpp" "$HERE/src/guard.cpp"
       "$TP/imgui/imgui.cpp" "$TP/imgui/imgui_draw.cpp" "$TP/imgui/imgui_tables.cpp" "$TP/imgui/imgui_widgets.cpp"
-      "$TP/imgui/imgui_demo.cpp" "$TP/imgui/backends/imgui_impl_vulkan.cpp" "$TP/imgui/backends/imgui_impl_win32.cpp")
+      "$TP/imgui/imgui_demo.cpp" "$TP/imgui/backends/imgui_impl_vulkan.cpp" "$TP/imgui/backends/imgui_impl_win32.cpp"
+      "$TP/imgui/backends/imgui_impl_dx12.cpp")
 
 [ -n "${CHAOSGATE_TEST:-}" ] && DEFS+=(-DCG_TEST)
 if [ -d "$HERE/src/ext" ] && [ -z "${CHAOSGATE_PUBLIC:-}" ]; then
@@ -30,8 +33,12 @@ PIDS=()
 for s in "${SRCS[@]}"; do
   o="$OUT/obj/$(basename "${s%.cpp}").o"
   extra=()
-  case "$s" in "$TP"/*) extra=(-w) ;;
-        *memory.cpp|*graphics.cpp|*texswap.cpp|*safemem.cpp|*/ext/*.cpp) extra=(-fms-extensions) ;; esac
+  case "$s" in
+    # d3d12.dll, dxgi.dll and d3dcompiler_47.dll stay out of the import table; dx12.cpp resolves these at run time.
+    *imgui_impl_dx12.cpp) extra=(-w -DCreateDXGIFactory1=cg_CreateDXGIFactory1 -DD3DCompile=cg_D3DCompile) ;;
+    "$TP"/*) extra=(-w) ;;
+    *memory.cpp|*graphics.cpp|*texswap*.cpp|*safemem.cpp|*guard.cpp|*/ext/*.cpp) extra=(-fms-extensions) ;;
+  esac
   rm -f "$o"
   "$CXX" "${FLAGS[@]}" "${extra[@]}" "${DEFS[@]}" "${INCS[@]}" -c "$s" -o "$o" &
   PIDS+=($!)

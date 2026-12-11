@@ -7,12 +7,14 @@
 #include <unordered_map>
 #include <vector>
 
+#include "dx12.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "log.h"
 #include "memory.h"
 #include "overlay.h"
 #include "perf.h"
+#include "renderer.h"
 #include "texswap.h"
 
 namespace {
@@ -633,7 +635,10 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_QueuePresentKHR(VkQueue queue, const VkPresent
     cg::stats.presents++;
     cg::perf::MinuteTick();
     cg::memory::NewFrame();
-    if (info->swapchainCount == 1 && !cg::overlay::Disabled()) {
+    // A loader that skipped vkNegotiateLoaderLayerInterfaceVersion leaves the process unclaimed until the first present.
+    if (cg::renderer::Active() == cg::renderer::None)
+        cg::renderer::Claim(cg::renderer::Vulkan);
+    if (info->swapchainCount == 1 && !cg::overlay::Disabled() && cg::renderer::Active() == cg::renderer::Vulkan) {
         SwapchainData* s = FindSwapchain(info->pSwapchains[0]);
         if (s && s->dev == d) {
             VkSemaphore wait = RenderOverlay(d, queue, s, info->pImageIndices[0], info);
@@ -783,16 +788,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion
     p->pfnGetDeviceProcAddr = &CG_GetDeviceProcAddr;
     p->pfnGetPhysicalDeviceProcAddr = nullptr;
     cg::Log("layer negotiated (interface 2)");
+    if (!cg::renderer::Claim(cg::renderer::Vulkan))
+        cg::Log("the DX12 overlay is active in this process; the Vulkan layer only passes calls through");
     return VK_SUCCESS;
 }
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         // The loader unloads layers on vkDestroyInstance; the window subclass must outlive that.
         HMODULE pinned = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&DllMain), &pinned);
+        cg::dx12::OnAttach(self);
     } else if (reason == DLL_THREAD_ATTACH) {
         // Thread attach stays on: new threads get the root breakpoints from memory.cpp's worker.
         cg::memory::OnThreadAttach();

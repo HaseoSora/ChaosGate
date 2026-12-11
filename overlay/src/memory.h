@@ -20,6 +20,11 @@ uint32_t Read(uint64_t addr, void* out, uint32_t len);
 // 1 when the whole range is readable right now.
 uint8_t Probe(uint64_t addr, uint32_t len);
 
+// Interlocked compare-exchange of the aligned u32 at addr: value is stored when it holds expected. Only committed private
+// PAGE_READWRITE memory outside every loaded image is accepted. Returns 1 with *observed = the value found there (the
+// exchange happened when it equals expected), 0 when refused or the access faulted.
+uint8_t CompareExchange(uint64_t addr, uint32_t value, uint32_t expected, uint32_t* observed);
+
 // Arms an execute breakpoint at an address inside any loaded PE image. Each hit
 // records the Win-x64 integer argument registers plus RSP and counts one hit.
 uint8_t Arm(int32_t slot, uint64_t address);

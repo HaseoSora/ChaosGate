@@ -16,7 +16,9 @@ public static class GameLauncher
         && File.Exists(Path.Combine(LauncherSettings.OverlayDir, LayerLibrary));
 
     // The official launcher doesn't shell-execute the client, so the client inherits this environment.
-    public static Process StartThroughOfficialLauncher(GameInstall install, bool overlay, bool autoLogin)
+    // layerPath: also set VK_LAYER_PATH, for loaders older than VK_ADD_LAYER_PATH. envSet receives the names set.
+    public static Process StartThroughOfficialLauncher(GameInstall install, bool overlay, bool autoLogin, bool layerPath = false,
+                                                       List<string>? envSet = null)
     {
         if (!install.HasOfficialLauncher)
             throw new IOException("Official launcher not found.");
@@ -26,13 +28,14 @@ public static class GameLauncher
             WorkingDirectory = install.Root,
             UseShellExecute = false,
         };
-        ApplyEnvironment(psi, install, overlay, autoLogin);
+        ApplyEnvironment(psi, install, overlay, autoLogin, layerPath, envSet);
         return Process.Start(psi) ?? throw new IOException("Official launcher did not start.");
     }
 
     // Same command line, working directory and update lock as the official launcher's public launch.
     // install must come from GameInstall.Load just before this call.
-    public static Process StartDirect(GameInstall install, bool overlay, bool autoLogin, OfficialLaunch? official = null)
+    public static Process StartDirect(GameInstall install, bool overlay, bool autoLogin, OfficialLaunch? official = null,
+                                      bool layerPath = false, List<string>? envSet = null)
     {
         if (!install.CanLaunchWith(official))
             throw new IOException("The client is not in the state the official launcher left it. Use Play instead.");
@@ -56,7 +59,7 @@ public static class GameLauncher
             if (extra.Length > 0)
                 psi.Arguments += " " + extra;
         }
-        ApplyEnvironment(psi, install, overlay, autoLogin);
+        ApplyEnvironment(psi, install, overlay, autoLogin, layerPath, envSet);
 
         var lockPath = Path.Combine(clientDir, ".grunty");
         FileStream gate;
@@ -77,6 +80,11 @@ public static class GameLauncher
 
     // Public and PTR clients read the same controller, so either one counts as a running game.
     private static readonly string[] KnownClients = { "Epitaph", "Epitaph PTR", "Re-Fragment", "Re-Fragment PTR" };
+
+    /// <summary>Loads the overlay into the DX12 client once its window is up; pid when the launcher started it.</summary>
+    public static Task<InjectResult> InjectDx12Async(GameInstall install, int? pid, DateTime startedUtc) =>
+        Dx12Loader.RunAsync(install.DataDir, ClientNames(install.Client), pid, startedUtc,
+                            Path.Combine(LauncherSettings.OverlayDir, LayerLibrary));
 
     /// <summary>Process names that count as a running game: the configured client plus the known ones.</summary>
     public static string[] ClientNames(string client)
@@ -116,17 +124,34 @@ public static class GameLauncher
         return alive.Count == watched.Length ? watched : alive.ToArray();
     }
 
-    private static void ApplyEnvironment(ProcessStartInfo psi, GameInstall install, bool overlay, bool autoLogin)
+    private static void ApplyEnvironment(ProcessStartInfo psi, GameInstall install, bool overlay, bool autoLogin, bool layerPath = false,
+                                         List<string>? envSet = null)
     {
         var env = psi.Environment;
-        env["CHAOSGATE_HOME"] = LauncherSettings.HomeDir;
-        env["CHAOSGATE_CLIENT"] = install.Client;
-        env["CHAOSGATE_AUTO_LOGIN"] = autoLogin ? "1" : "0";
+        void Set(string name, string value)
+        {
+            env[name] = value;
+            envSet?.Add(name);
+        }
+        Set("CHAOSGATE_HOME", LauncherSettings.HomeDir);
+        Set("CHAOSGATE_CLIENT", install.Client);
+        Set("CHAOSGATE_AUTO_LOGIN", autoLogin ? "1" : "0");
+        // An inherited value would start the DX12 entry in a Vulkan start or with the overlay off.
+        env.Remove("CHAOSGATE_RENDERER");
         if (!overlay)
             return;
         Directory.CreateDirectory(LauncherSettings.HomeDir);
-        env["VK_ADD_LAYER_PATH"] = Prepend(LauncherSettings.OverlayDir, env.TryGetValue("VK_ADD_LAYER_PATH", out var p) ? p : null);
-        env["VK_INSTANCE_LAYERS"] = Prepend(LayerName, env.TryGetValue("VK_INSTANCE_LAYERS", out var l) ? l : null);
+        if (install.IsDx12)
+        {
+            Set("CHAOSGATE_RENDERER", "dx12");
+            return;
+        }
+        Set("VK_ADD_LAYER_PATH", Prepend(LauncherSettings.OverlayDir, env.TryGetValue("VK_ADD_LAYER_PATH", out var p) ? p : null));
+        // Replaces the loader's explicit-layer search for this process: explicit layers found only through the registry are
+        // not found while it is set. Only for loaders that ignore VK_ADD_LAYER_PATH.
+        if (layerPath)
+            Set("VK_LAYER_PATH", Prepend(LauncherSettings.OverlayDir, env.TryGetValue("VK_LAYER_PATH", out var lp) ? lp : null));
+        Set("VK_INSTANCE_LAYERS", Prepend(LayerName, env.TryGetValue("VK_INSTANCE_LAYERS", out var l) ? l : null));
     }
 
     private static string Prepend(string value, string? existing) =>

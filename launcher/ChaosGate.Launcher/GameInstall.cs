@@ -52,7 +52,10 @@ public sealed class GameInstall
 
     public bool BackendSupportsOverlay =>
         Backend.Length == 0 || Backend.Equals("auto", StringComparison.OrdinalIgnoreCase)
-                            || Backend.Equals("vulkan", StringComparison.OrdinalIgnoreCase);
+                            || Backend.Equals("vulkan", StringComparison.OrdinalIgnoreCase) || IsDx12;
+
+    // DX12 has no layer mechanism: the overlay is loaded into the running client instead (test mode).
+    public bool IsDx12 => Backend.Equals("dx12", StringComparison.OrdinalIgnoreCase);
 
     // With server discovery the official code picks the arguments; the client must still be the recorded one.
     public bool CanLaunchWith(OfficialLaunch? official) =>

@@ -1,0 +1,91 @@
+using System.Diagnostics;
+using System.Text;
+
+namespace ChaosGate.Launcher;
+
+public sealed record InjectResult(int Code, string Status, string Log)
+{
+    public bool Ok => Code == Dx12Loader.Ok;
+}
+
+// Runs dx12\ChaosGate.Dx12Loader.exe, which loads the overlay into the DX12 client; the launcher itself never writes
+// into another process.
+public static class Dx12Loader
+{
+    public const int Ok = 0, Failed = 1, Inactive = 2;
+
+    public static string LoaderPath => Path.Combine(LauncherSettings.AppDir, "dx12", "ChaosGate.Dx12Loader.exe");
+    public static bool Available => File.Exists(LoaderPath);
+
+    // Above the loader's own limits (4 min to find the client, 15 s load, 10 s ready).
+    private static readonly TimeSpan Limit = TimeSpan.FromMinutes(6);
+
+    public static async Task<InjectResult> RunAsync(string dataDir, string[] names, int? pid, DateTime startedUtc, string dllPath,
+                                                    string? loaderPath = null)
+    {
+        var exe = loaderPath ?? LoaderPath;
+        if (!File.Exists(exe))
+            return new(Failed, "DX12 mode needs the test version of ChaosGate.", "dx12 overlay: ChaosGate.Dx12Loader.exe missing");
+        var psi = new ProcessStartInfo(exe)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = new UTF8Encoding(false),
+        };
+        psi.ArgumentList.Add("--data");
+        psi.ArgumentList.Add(dataDir);
+        foreach (var n in names)
+        {
+            psi.ArgumentList.Add("--name");
+            psi.ArgumentList.Add(n);
+        }
+        if (pid is { } id)
+        {
+            psi.ArgumentList.Add("--pid");
+            psi.ArgumentList.Add(id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        psi.ArgumentList.Add("--since");
+        psi.ArgumentList.Add(new DateTimeOffset(startedUtc, TimeSpan.Zero).ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
+        psi.ArgumentList.Add("--dll");
+        psi.ArgumentList.Add(dllPath);
+
+        Process p;
+        try
+        {
+            p = Process.Start(psi) ?? throw new IOException("did not start");
+        }
+        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception)
+        {
+            return new(Failed, "The DX12 overlay loader did not start. See the launcher log.", "dx12 overlay: loader did not start: " + ex.Message);
+        }
+        using (p)
+        {
+            using var limit = new CancellationTokenSource(Limit);
+            using var kill = limit.Token.Register(() =>
+            {
+                try { p.Kill(); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            });
+            var stderr = p.StandardError.ReadToEndAsync();
+            string status = "", log = "";
+            while (await p.StandardOutput.ReadLineAsync() is { } line)
+            {
+                if (line.StartsWith("STATUS ", StringComparison.Ordinal))
+                    status = line[7..];
+                else if (line.StartsWith("LOG ", StringComparison.Ordinal))
+                    log = log.Length == 0 ? line[4..] : log + "; " + line[4..];
+            }
+            await p.WaitForExitAsync();
+            await stderr;
+            if (limit.IsCancellationRequested)
+                return new(Failed, "The DX12 overlay loader stopped responding.", "dx12 overlay: loader stopped after 6 min");
+            if (status.Length == 0)
+                status = "The DX12 overlay could not be loaded. See the launcher log.";
+            if (log.Length == 0)
+                log = $"dx12 overlay: loader exit code {p.ExitCode}";
+            return new(p.ExitCode is Ok or Inactive ? p.ExitCode : Failed, status, log);
+        }
+    }
+}

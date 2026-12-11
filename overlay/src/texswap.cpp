@@ -1,3 +1,4 @@
+// Vulkan backend of texture swap.
 #include "texswap.h"
 
 #include <algorithm>
@@ -16,157 +17,16 @@
 #include "log.h"
 #include "perf.h"
 #include "safemem.h"
+#include "texswap_core.h"
 #include "textpage.h"
 
 namespace cg::texswap {
 namespace {
 
-constexpr uint32_t kMaxSide = 2048;
-constexpr size_t kMaxRegistryBytes = size_t(64) << 20;
-// Pixels of remembered game uploads, kept so a live change can be undone.
-constexpr size_t kMaxLiveBytes = size_t(64) << 20;
-constexpr int kMaxLogLines = 512;
-constexpr int kMaxSwapLogs = 64;
-constexpr uint32_t kMaxDumps = 64;
-constexpr uint32_t kMaxDumpSide = 512;
-// Log hashing stops at UI-atlas sizes; a 2048x2048 BAR read stalls the recording thread for ~50 ms.
-constexpr uint32_t kMaxLogSide = 512;
-// An image uploaded more often than this is treated as streamed and no longer hashed for the log.
-constexpr uint32_t kStreamedAfter = 8;
-// Repeat uploads of one content are logged this many times, to show when the game re-uploads it.
-constexpr uint32_t kRepeatLogs = 16;
-constexpr uint32_t kDistinctPerWidth = 32;
-// Swap mode stops hashing an image after this many size-matching uploads that matched no key.
-constexpr uint32_t kMaxMisses = 4;
-constexpr size_t kMaxHashBytes = size_t(16) << 20;
-constexpr uint32_t kMinScale = 2, kMaxScale = 8;
-// An HD image is refreshed after its view exists (the game re-uploads other content) at most this often.
-constexpr uint32_t kMaxReuploads = 4;
-constexpr size_t kMaxPromoteKeys = 16;
-// Pump passes a live write may wait for its image to settle before it is given up.
-constexpr uint32_t kMaxLiveWaits = 2000;
-// Shown id of a live image whose recorded upload has not been submitted yet.
-constexpr uint32_t kShownUnknown = UINT32_MAX;
-
-// Text pages: time a submit interval may spend on them. New pages over it stay vanilla; rewrites wait for a later submit.
-constexpr int64_t kTextFrameBudgetUs = 4000;
-// Past the budget a new page is still promoted with a plain upscale and sharpened by a later sweep; past this cap it
-// stays as drawn.
-constexpr int64_t kTextFrameCapUs = 32000;
-constexpr VkDeviceSize kRingBytes = VkDeviceSize(16) << 20;
-// Staging rings: the first is kept, extra ones absorb bursts and are freed when idle.
-constexpr uint32_t kMaxRings = 4;
-constexpr ULONGLONG kIdleMs = 30000, kTrimEveryMs = 2000;
-constexpr uint32_t kMaxTextSlots = 8;
-constexpr VkDeviceSize kPoolBlockTarget = VkDeviceSize(8) << 20;
-constexpr VkDeviceSize kPoolMaxBytes = VkDeviceSize(256) << 20;
-constexpr size_t kTextLevelBytes = size_t(32) << 20;
-constexpr size_t kMaxGlyphBytes = size_t(64) << 20;
-constexpr uint32_t kMaxRewritesPerSubmit = 48;
-constexpr VkDeviceSize kRingAlign = 256;
-
-constexpr uint64_t kFnvOffset = 0xCBF29CE484222325ull;
-constexpr uint64_t kFnvPrime = 0x100000001B3ull;
+using namespace core;
 
 template <typename T> void* DispatchKey(T handle) { return *reinterpret_cast<void**>(handle); }
 
-// A key the layer prepares at its upload whether or not an entry exists: scale >= 2 promotes it to HD with the game's
-// pixels upscaled, scale 1 only remembers it for live changes.
-struct PromoteKey {
-    Key key;
-    uint32_t scale;
-};
-
-struct Config {
-    bool enabled = true;
-    bool log = false;
-    uint32_t dump = 0;
-    uint32_t dumpMin = 0;
-    bool forceNonCoherent = false, textHazard = false, tight = false;
-    std::vector<PromoteKey> promote;
-};
-
-Config g_cfg;
-std::once_flag g_cfgOnce;
-std::atomic<int32_t> g_state{Off};
-
-// "WxH exact|mask hash xK", separated by ';'.
-void ParsePromote(const wchar_t* text)
-{
-    std::wstring all(text);
-    size_t pos = 0;
-    while (pos <= all.size() && g_cfg.promote.size() < kMaxPromoteKeys) {
-        size_t end = all.find(L';', pos);
-        if (end == std::wstring::npos)
-            end = all.size();
-        std::wstring tok = all.substr(pos, end - pos);
-        pos = end + 1;
-        PromoteKey p{};
-        wchar_t kind[8] = L"";
-        unsigned long long hash = 0;
-        if (swscanf(tok.c_str(), L" %ux%u %5[a-z] %16llx x%u", &p.key.width, &p.key.height, kind, &hash, &p.scale) != 5)
-            continue;
-        if (wcscmp(kind, L"exact") != 0 && wcscmp(kind, L"mask") != 0)
-            continue;
-        p.key.match = kind[0] == L'm' ? AlphaMask : Exact;
-        p.key.hash = hash;
-        if (!p.key.width || !p.key.height || p.scale < 1 || p.scale > kMaxScale || p.key.width * p.scale > kMaxSide ||
-            p.key.height * p.scale > kMaxSide)
-            continue;
-        g_cfg.promote.push_back(p);
-    }
-}
-
-void ReadConfig()
-{
-    std::wstring ini = HomeDir() + L"\\overlay.ini";
-    // On unless enabled=0 is set by hand, so texture plugins work in the session they are installed.
-    g_cfg.enabled = GetPrivateProfileIntW(L"texswap", L"enabled", 1, ini.c_str()) == 1;
-    g_cfg.log = GetPrivateProfileIntW(L"texswap", L"log", 0, ini.c_str()) == 1;
-    UINT dump = GetPrivateProfileIntW(L"texswap", L"dump", 0, ini.c_str());
-    g_cfg.dump = g_cfg.log ? (dump > kMaxDumps ? kMaxDumps : dump) : 0;
-    // Smallest side worth dumping; text pages are 128 wide and would use up the dump budget.
-    g_cfg.dumpMin = GetPrivateProfileIntW(L"texswap", L"dump_min", 0, ini.c_str());
-    if (g_cfg.enabled) {
-        wchar_t promote[1024] = L"";
-        // Missing before the framework's first write: hold its default keys (PluginManager.DefaultKeys) already.
-        GetPrivateProfileStringW(L"texswap", L"promote", L"256x256 exact 07a96b822b7f00c6 x1", promote, 1024, ini.c_str());
-        try {
-            ParsePromote(promote);
-        } catch (...) {
-            g_cfg.promote.clear();
-        }
-    }
-#ifdef CG_TEST
-    // Runs the flush path on coherent memory.
-    wchar_t v[4] = L"";
-    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NONCOHERENT", v, 4);
-    g_cfg.forceNonCoherent = v[0] == L'1';
-    // Positive control for sync validation: drops the barrier between a text page's clear and its copies.
-    v[0] = 0;
-    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_HAZARD", v, 4);
-    g_cfg.textHazard = v[0] == L'1';
-    // One command slot, 8 MB rings, a 0.5 ms frame budget and a short idle time, so slot waits, ring growth, quick first
-    // writes and the idle trim run offline.
-    v[0] = 0;
-    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_TIGHT", v, 4);
-    g_cfg.tight = v[0] == L'1';
-#endif
-}
-
-#ifdef CG_TEST
-VkDeviceSize RingBytes() { return g_cfg.tight ? kRingBytes / 2 : kRingBytes; }
-ULONGLONG IdleMs() { return g_cfg.tight ? 400 : kIdleMs; }
-ULONGLONG TrimEveryMs() { return g_cfg.tight ? 50 : kTrimEveryMs; }
-uint32_t MaxTextSlots() { return g_cfg.tight ? 1 : kMaxTextSlots; }
-int64_t TextBudgetUs() { return g_cfg.tight ? 500 : kTextFrameBudgetUs; }
-#else
-constexpr VkDeviceSize RingBytes() { return kRingBytes; }
-constexpr ULONGLONG IdleMs() { return kIdleMs; }
-constexpr ULONGLONG TrimEveryMs() { return kTrimEveryMs; }
-constexpr uint32_t MaxTextSlots() { return kMaxTextSlots; }
-constexpr int64_t TextBudgetUs() { return kTextFrameBudgetUs; }
-#endif
 
 #define CG_TS_NEXT(X) \
     X(AllocateMemory) X(FreeMemory) X(MapMemory) X(MapMemory2) X(MapMemory2KHR) X(UnmapMemory) X(UnmapMemory2) \
@@ -176,7 +36,8 @@ constexpr int64_t TextBudgetUs() { return kTextFrameBudgetUs; }
     X(GetBufferMemoryRequirements) X(CmdPipelineBarrier) X(CmdPipelineBarrier2) X(CmdPipelineBarrier2KHR) \
     X(BeginCommandBuffer) X(EndCommandBuffer) X(QueueSubmit) X(QueueSubmit2) X(QueueSubmit2KHR) X(CreateCommandPool) \
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(CreateFence) X(DestroyFence) X(GetFenceStatus) \
-    X(WaitForFences) X(CmdClearColorImage) X(ResetFences) X(ResetCommandPool)
+    X(WaitForFences) X(CmdClearColorImage) X(ResetFences) X(ResetCommandPool) X(CmdBlitImage) X(CmdCopyBuffer) \
+    X(InvalidateMappedMemoryRanges)
 
 struct Mem {
     VkDeviceSize size = 0;
@@ -305,6 +166,9 @@ struct TextSlot {
     VkFence fence = VK_NULL_HANDLE;
     uint32_t family = 0;
     bool busy = false;
+    // 1x images (RGBA, BGRA) the slot's GPU upscales copy the staged page into before blitting it to the HD image.
+    VkImage scratch[2]{};
+    VkDeviceMemory scratchMem[2]{};
 };
 
 // An HD image showing a decoded text page; game images with the same content share it.
@@ -325,9 +189,15 @@ struct TextPage {
     // Fields below: d->lock.
     uint32_t games = 0, views = 0, inflight = 0;
     bool uploaded = false, queued = false;
+    // levels, key and the content listing are set; until then the page only shows its GPU upscale. Set once.
+    std::atomic<bool> decoded{false};
+    // Under d->opLock: the staged pixels a GPU first write copies for decoding, released once decoded. A page that is
+    // never decoded keeps its upscale.
+    RingSpan rb;
 };
 
-// A composed page waiting for the layer's next command buffer. first: the image has never been written.
+// A composed page waiting for the layer's next command buffer. first: the image has never been written. gpu: a first
+// write that upscales the game's staged page on the GPU; src is valid only until the game submits gameCmd (then lost).
 struct TextWrite {
     std::shared_ptr<TextPage> page;
     RingSpan span;
@@ -335,6 +205,15 @@ struct TextWrite {
     uint32_t blocks = 0;
     uint64_t look = 0;
     bool first = false;
+    bool gpu = false, lost = false;
+    VkBuffer src = VK_NULL_HANDLE;
+    VkDeviceSize srcOff = 0;
+    uint32_t srcRow = 0;
+    VkCommandBuffer gameCmd = VK_NULL_HANDLE;
+    // The staged rows on the CPU side, read if the GPU write cannot be sent.
+    VkDeviceMemory srcMem = VK_NULL_HANDLE;
+    VkDeviceSize srcStart = 0;
+    size_t srcPitch = 0;
 };
 
 // A layer-owned command buffer in flight on the app's queue.
@@ -400,10 +279,14 @@ struct Dev {
     std::unordered_map<uint64_t, TextPage*> textByContent;
     std::vector<TextWrite> textQueue;
     std::vector<std::shared_ptr<TextPage>> textDead;
+    // Pages whose GPU first write finished: their staged pixels wait in rb for decoding.
+    std::vector<std::shared_ptr<TextPage>> textReads;
     // Under d->opLock: pages a write may still use after a wait timed out; freed at device close.
     std::vector<std::shared_ptr<TextPage>> textStuck;
     size_t textLevelBytes = 0;
-    std::atomic<uint32_t> textCount{0}, textQueued{0}, textDeadCount{0};
+    std::atomic<uint32_t> textCount{0}, textQueued{0}, textDeadCount{0}, textReadCount{0}, textGpuQueued{0};
+    // Under resLock.
+    Ring rb;
     std::atomic<uint64_t> textSeenLook{0}, hdBytes{0};
     std::atomic<bool> textRetry{false};
     std::atomic<int64_t> textFrameUs{0};
@@ -434,345 +317,10 @@ void RefreshOneDev()
     }
 }
 
-struct Entry {
-    uint32_t id = 0;
-    Key key{};
-    uint32_t artW = 0, artH = 0, scale = 1;
-    std::vector<uint8_t> rgba;
-    std::string name;
-    bool enabled = true;
-    uint64_t hits = 0;
-    uint32_t lastFormat = 0;
-};
 
-std::mutex g_regLock;
-std::vector<std::unique_ptr<Entry>> g_entries;
-uint32_t g_nextId = 1;
-size_t g_regBytes = 0;
-std::atomic<uint32_t> g_regCount{0};
-// Bumped on every registry change; each device brings its live images in line at its next submit.
-std::atomic<uint64_t> g_regGen{0};
-std::atomic<bool> g_refusalLogged{false};
-std::atomic<size_t> g_liveBytes{0};
-// Exact key hash -> {prefix bytes, hash state after them}, learned when an upload matched the key. Under g_regLock.
-// A different state proves different content, so the filter can only turn away uploads that would not match.
-std::unordered_map<uint64_t, std::pair<size_t, uint64_t>> g_prefixes;
-constexpr size_t kMaxPrefixes = 4096, kMaxPrefixKeys = 16;
-
-std::mutex g_logLock;
-std::unordered_map<uint64_t, uint32_t> g_seen;
-std::unordered_map<uint32_t, uint32_t> g_perWidth;
-int g_logLines = 0;
-std::atomic<bool> g_logFull{false};
-uint32_t g_dumps = 0;
-std::atomic<int> g_swapLogs{0};
-std::atomic<uint64_t> g_uploads{0}, g_replaced{0};
-std::atomic<uint64_t> g_promoted{0}, g_hdFreed{0}, g_liveWrites{0};
-
-// Text config, replaced as a whole under g_textLock; readers keep their snapshot.
-struct TextCfg {
-    uint64_t gen = 0;
-    // Changes with mode, font or glyphs, not with the scale: pages composed with an older look are rewritten.
-    uint64_t look = 0;
-    uint32_t mode = TextOff, k = 2;
-    std::shared_ptr<const textpage::Font> font;
-    std::shared_ptr<const textpage::Glyphs> glyphs;
-};
-std::mutex g_textLock;
-std::shared_ptr<const TextCfg> g_textCfg;
-// Mode is not off and a font is set: uploads 128 wide are checked.
-std::atomic<bool> g_textActive{false};
-std::atomic<uint64_t> g_textGen{0}, g_textLook{0};
-std::atomic<bool> g_textRefusalLogged{false};
-
-// Counters for TextStats and the once-a-minute log line. Never strings: pages hold chat and login names.
-struct TextCounters {
-    std::atomic<uint64_t> seen{0}, text{0}, notText{0}, promoted{0}, shared{0}, vanilla{0}, glyphs{0}, unknown{0}, rewrites{0},
-        freed{0}, budget{0}, blank{0}, quick{0};
-    std::atomic<uint64_t> ringBytes{0}, ringFull{0}, blockAllocs{0}, blockFrees{0}, slotWaits{0}, deferred{0};
-    std::atomic<int64_t> slowestUs{0};
-    // Per-minute maxima (us) of the phases of a new page, and of the Vulkan allocations made for pages.
-    std::atomic<uint64_t> minuteSlowestUs{0}, readUs{0}, composeUs{0}, slotUs{0}, imageUs{0}, pumpUs{0}, allocUs{0};
-    std::atomic<uint64_t> ringInits{0}, slotAdds{0};
-};
-TextCounters g_tc;
-std::atomic<uint64_t> g_textLogNext{0};
-uint64_t g_textLogged[13]{};
-uint64_t g_textLoggedAllocs[3]{};
-
-std::shared_ptr<const TextCfg> TextSnapshot()
-{
-    std::lock_guard<std::mutex> lk(g_textLock);
-    return g_textCfg;
-}
-
-uint64_t Fnv(uint64_t h, const void* data, size_t n)
-{
-    auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0; i < n; ++i)
-        h = (h ^ p[i]) * kFnvPrime;
-    return h;
-}
-
-// Counts sightings of a key; returns the count when this one may be logged (within maxRepeats and the line budget), else 0.
-// width != 0 caps distinct contents per width: the client uploads every text string as its own 128-wide texture.
-uint32_t Sighting(uint64_t key, uint32_t maxRepeats, uint32_t width = 0)
-{
-    std::lock_guard<std::mutex> lk(g_logLock);
-    if (g_logLines > kMaxLogLines)
-        return 0;
-    auto it = g_seen.find(key);
-    if (it == g_seen.end()) {
-        try {
-            it = g_seen.emplace(key, 0).first;
-        } catch (...) {
-            return 0;
-        }
-    }
-    uint32_t& n = it->second;
-    if (n == 0 && width) {
-        auto wi = g_perWidth.find(width);
-        if (wi == g_perWidth.end()) {
-            try {
-                wi = g_perWidth.emplace(width, 0).first;
-            } catch (...) {
-                return 0;
-            }
-        }
-        uint32_t& distinct = wi->second;
-        if (distinct == kDistinctPerWidth && g_logLines < kMaxLogLines) {
-            g_logLines++;
-            Log("texswap: more than %u distinct uploads %u texels wide; the rest of that width is not logged",
-                kDistinctPerWidth, width);
-        }
-        if (distinct++ >= kDistinctPerWidth) {
-            n = UINT32_MAX / 2;
-            return 0;
-        }
-    }
-    if (++n > maxRepeats)
-        return 0;
-    if (g_logLines++ < kMaxLogLines)
-        return n;
-    g_logFull = true;
-    Log("texswap: log limit (%d lines) reached; later uploads are not logged", kMaxLogLines);
-    return 0;
-}
-
-bool FirstSighting(uint64_t key) { return Sighting(key, 1) != 0; }
-
-// Whether a new content of this width could still be logged; checked before any copy or hash.
-bool WidthOpen(uint32_t width)
-{
-    std::lock_guard<std::mutex> lk(g_logLock);
-    if (g_logLines >= kMaxLogLines)
-        return false;
-    auto it = g_perWidth.find(width);
-    return it == g_perWidth.end() || it->second < kDistinctPerWidth;
-}
-
-uint64_t MaskHash(const uint8_t* p, size_t n)
-{
-    uint64_t m = kFnvOffset;
-    for (size_t i = 3; i < n; i += 4)
-        m = (m ^ (p[i] ? 1u : 0u)) * kFnvPrime;
-    return m;
-}
-
-// *prefixState is the exact hash's state after the first `prefix` bytes.
-void HashCopy(const uint8_t* p, size_t n, size_t prefix, bool alphaMask, uint64_t* exact, uint64_t* mask, uint64_t* prefixState)
-{
-    prefix = std::min(prefix, n);
-    *prefixState = Fnv(kFnvOffset, p, prefix);
-    *exact = Fnv(*prefixState, p + prefix, n - prefix);
-    *mask = alphaMask ? MaskHash(p, n) : 0;
-}
-
-// Bytes of an upload hashed before the prefix filter decides; whole rows.
-size_t PrefixBytes(size_t rowBytes, uint32_t h)
-{
-    const size_t rows = std::min<size_t>(h, std::max<size_t>(1, (4096 + rowBytes - 1) / rowBytes));
-    return rows * rowBytes;
-}
-
-int64_t MicrosSince(const LARGE_INTEGER& t0)
-{
-    LARGE_INTEGER t1, f;
-    QueryPerformanceCounter(&t1);
-    QueryPerformanceFrequency(&f);
-    return (t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart;
-}
-
-uint32_t BytesPerTexel(VkFormat f)
-{
-    if (f >= VK_FORMAT_R8_UNORM && f <= VK_FORMAT_R8_SRGB) return 1;
-    if (f >= VK_FORMAT_R8G8_UNORM && f <= VK_FORMAT_R8G8_SRGB) return 2;
-    if (f >= VK_FORMAT_R8G8B8A8_UNORM && f <= VK_FORMAT_A8B8G8R8_SRGB_PACK32) return 4;
-    if (f >= VK_FORMAT_R16_UNORM && f <= VK_FORMAT_R16_SFLOAT) return 2;
-    if (f >= VK_FORMAT_R16G16B16A16_UNORM && f <= VK_FORMAT_R16G16B16A16_SFLOAT) return 8;
-    if (f >= VK_FORMAT_R32_UINT && f <= VK_FORMAT_R32_SFLOAT) return 4;
-    if (f >= VK_FORMAT_R32G32B32A32_UINT && f <= VK_FORMAT_R32G32B32A32_SFLOAT) return 16;
-    return 0;
-}
-
-bool IsRgba8(VkFormat f) { return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_R8G8B8A8_SRGB; }
-bool IsBgra8(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_UNORM || f == VK_FORMAT_B8G8R8A8_SRGB; }
-
-bool FormatAccepts(uint32_t keyFormat, VkFormat f)
-{
-    return keyFormat == 0 ? (IsRgba8(f) || IsBgra8(f)) : keyFormat == (uint32_t)f;
-}
-
-bool KeyMatches(const Key& k, uint32_t w, uint32_t h, VkFormat f, uint64_t exact, uint64_t mask)
-{
-    return k.width == w && k.height == h && FormatAccepts(k.format, f) && k.hash == (k.match == AlphaMask ? mask : exact);
-}
-
-// Called with g_regLock held. The first enabled entry for this content, which is what the texture should show.
-Entry* Desired(uint32_t w, uint32_t h, VkFormat f, uint64_t exact, uint64_t mask)
-{
-    for (auto& e : g_entries)
-        if (e->enabled && KeyMatches(e->key, w, h, f, exact, mask))
-            return e.get();
-    return nullptr;
-}
-
-uint32_t PromoteScale(uint32_t w, uint32_t h, VkFormat f, uint64_t exact, uint64_t mask)
-{
-    for (const PromoteKey& p : g_cfg.promote)
-        if (KeyMatches(p.key, w, h, f, exact, mask))
-            return p.scale;
-    return 0;
-}
-
-// Log mode only, at most kMaxDumps files of at most 1 MB, written on the recording thread.
-void Dump(const uint8_t* bytes, size_t n, uint32_t w, uint32_t h, VkFormat f, uint64_t exact)
-{
-    try {
-        wchar_t name[96];
-        swprintf(name, 96, L"\\%ux%u-fmt%d-%016llx.rgba", w, h, (int)f, (unsigned long long)exact);
-        std::wstring dir = HomeDir() + L"\\texswap-dump";
-        CreateDirectoryW(dir.c_str(), nullptr);
-        if (FILE* fp = _wfopen((dir + name).c_str(), L"wb")) {
-            fwrite(bytes, 1, n, fp);
-            fclose(fp);
-        }
-    } catch (...) {
-    }
-}
-
-void Skip(const char* why, uint32_t w, uint32_t h, VkFormat f, uint32_t regions)
-{
-    if (!g_cfg.log)
-        return;
-    uint64_t k = Fnv(kFnvOffset, why, strlen(why));
-    k = Fnv(k, &w, 4);
-    k = Fnv(k, &h, 4);
-    k = Fnv(k, &f, 4);
-    if (FirstSighting(k))
-        Log("texswap: upload %ux%u fmt=%d regions=%u not inspected (%s)", w, h, (int)f, regions, why);
-}
-
-// ---------------------------------------------------------------- pixels
-
-thread_local std::vector<uint8_t> t_copy;
-thread_local std::vector<uint8_t> t_base;
-thread_local std::vector<uint32_t> t_sum;
-
-// Writes src (sw x sh RGBA8) into dst (dw x dh at pitch), scaled by a whole factor either way: nearest when enlarging,
-// an alpha-weighted box average when shrinking. Rows are built in cached memory first; dst may be write-combined.
-bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb)
-{
-    if (!dw || !dh || !sw || !sh || dw > kMaxSide || sw > kMaxSide)
-        return false;
-    uint8_t row[4 * kMaxSide];
-    const size_t rowBytes = size_t(dw) * 4;
-    auto emit = [&](uint32_t y) {
-        if (swapRb)
-            for (size_t x = 0; x < rowBytes; x += 4)
-                std::swap(row[x], row[x + 2]);
-        memcpy(dst + y * pitch, row, rowBytes);
-    };
-    if (dw >= sw) {
-        if (dw % sw || dh % sh || dw / sw != dh / sh)
-            return false;
-        const uint32_t m = dw / sw;
-        for (uint32_t y = 0; y < dh; ++y) {
-            const uint8_t* s = src + size_t(y / m) * sw * 4;
-            if (m == 1) {
-                memcpy(row, s, rowBytes);
-            } else {
-                for (uint32_t x = 0; x < dw; ++x)
-                    memcpy(row + size_t(x) * 4, s + size_t(x / m) * 4, 4);
-            }
-            emit(y);
-        }
-        return true;
-    }
-    if (sw % dw || sh % dh || sw / dw != sh / dh)
-        return false;
-    const uint32_t m = sw / dw, n = m * m;
-    try {
-        t_sum.resize(size_t(dw) * 4);
-    } catch (...) {
-        return false;
-    }
-    for (uint32_t y = 0; y < dh; ++y) {
-        std::fill(t_sum.begin(), t_sum.end(), 0u);
-        for (uint32_t by = 0; by < m; ++by) {
-            const uint8_t* s = src + size_t(y * m + by) * sw * 4;
-            for (uint32_t x = 0; x < dw; ++x) {
-                uint32_t* acc = &t_sum[size_t(x) * 4];
-                for (uint32_t bx = 0; bx < m; ++bx, s += 4) {
-                    const uint32_t a = s[3];
-                    acc[0] += s[0] * a;
-                    acc[1] += s[1] * a;
-                    acc[2] += s[2] * a;
-                    acc[3] += a;
-                }
-            }
-        }
-        // Fully transparent blocks keep the plain colour average, so later filtering sees no black fringe.
-        for (uint32_t x = 0; x < dw; ++x) {
-            uint32_t* acc = &t_sum[size_t(x) * 4];
-            uint8_t* o = row + size_t(x) * 4;
-            const uint32_t a = acc[3];
-            if (a) {
-                o[0] = (uint8_t)((acc[0] + a / 2) / a);
-                o[1] = (uint8_t)((acc[1] + a / 2) / a);
-                o[2] = (uint8_t)((acc[2] + a / 2) / a);
-            } else {
-                uint32_t c[3] = {0, 0, 0};
-                for (uint32_t by = 0; by < m; ++by) {
-                    const uint8_t* s = src + (size_t(y * m + by) * sw + size_t(x) * m) * 4;
-                    for (uint32_t bx = 0; bx < m; ++bx, s += 4) {
-                        c[0] += s[0];
-                        c[1] += s[1];
-                        c[2] += s[2];
-                    }
-                }
-                o[0] = (uint8_t)((c[0] + n / 2) / n);
-                o[1] = (uint8_t)((c[1] + n / 2) / n);
-                o[2] = (uint8_t)((c[2] + n / 2) / n);
-            }
-            o[3] = (uint8_t)((a + n / 2) / n);
-        }
-        emit(y);
-    }
-    return true;
-}
 
 // ---------------------------------------------------------------- HD promotion
 
-void HdNote(const char* what, const char* why, uint32_t w, uint32_t h)
-{
-    uint64_t k = Fnv(kFnvOffset, what, strlen(what));
-    k = Fnv(k, why, strlen(why));
-    k = Fnv(k, &w, 4);
-    k = Fnv(k, &h, 4);
-    if (FirstSighting(k))
-        Log("texswap: %s %ux%u (%s)", what, w, h, why);
-}
 
 uint32_t MemType(const Dev* d, uint32_t bits, VkMemoryPropertyFlags want)
 {
@@ -1308,13 +856,6 @@ void PollOps(Dev* d);
 
 VkDeviceSize AlignUp(VkDeviceSize v, VkDeviceSize a) { return a > 1 ? (v + a - 1) / a * a : v; }
 
-void TextNote(const char* why)
-{
-    uint64_t k = Fnv(kFnvOffset, "text", 4);
-    k = Fnv(k, why, strlen(why));
-    if (FirstSighting(k))
-        Log("texswap: HD text not used; page stays as the game drew it (%s)", why);
-}
 
 // Called with d->resLock held.
 const char* RingInit(Dev* d, uint32_t idx)
@@ -1412,7 +953,6 @@ bool RingAllocIn(Ring& r, VkDeviceSize len, RingSpan* out)
         if (off == r.size)
             return false;
     }
-    g_tc.ringBytes += len;
     try {
         r.live.emplace_back(RingSpan{off, len, r.nextId, 0}, false);
     } catch (...) {
@@ -1436,10 +976,27 @@ const char* RingAlloc(Dev* d, VkDeviceSize len, RingSpan* out)
         if (RingAllocIn(r, len, out)) {
             out->ring = i;
             r.live.back().first.ring = i;
+            g_tc.ringBytes += len;
             return nullptr;
         }
     }
     return "staging ring full";
+}
+
+// Called with d->resLock held. True when r is empty now.
+bool ReleaseIn(Ring& r, const RingSpan& s)
+{
+    for (auto& e : r.live)
+        if (e.first.id == s.id) {
+            e.second = true;
+            break;
+        }
+    while (!r.live.empty() && r.live.front().second)
+        r.live.pop_front();
+    if (!r.live.empty())
+        return false;
+    r.head = 0;
+    return true;
 }
 
 // Called with d->resLock held.
@@ -1448,15 +1005,7 @@ void RingRelease(Dev* d, const RingSpan& s)
     if (!s.len || s.ring >= kMaxRings)
         return;
     Ring& r = d->rings[s.ring];
-    for (auto& e : r.live)
-        if (e.first.id == s.id) {
-            e.second = true;
-            break;
-        }
-    while (!r.live.empty() && r.live.front().second)
-        r.live.pop_front();
-    if (r.live.empty()) {
-        r.head = 0;
+    if (ReleaseIn(r, s)) {
         r.emptySince = GetTickCount64();
         d->textIdleWork.store(true, std::memory_order_relaxed);
     }
@@ -1483,6 +1032,141 @@ void FlushSpan(Dev* d, const RingSpan& s)
     range.size = hi >= r.size ? VK_WHOLE_SIZE : hi - range.offset;
     if (d->FlushMappedMemoryRanges(d->device, 1, &range) != VK_SUCCESS)
         TextNote("staging ring flush failed");
+}
+
+// Called with d->resLock held. The readback ring: host-cached system memory, so decoding reads at cache speed.
+const char* RbInit(Dev* d)
+{
+    Ring& r = d->rb;
+    if (r.map)
+        return nullptr;
+    if (r.failed)
+        return "readback ring unavailable";
+    r.failed = true;
+    const int64_t t0 = perf::Now();
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = ReadbackBytes();
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (d->CreateBuffer(d->device, &bi, nullptr, &r.buf) != VK_SUCCESS || !r.buf) {
+        r.buf = VK_NULL_HANDLE;
+        return "readback ring creation failed";
+    }
+    VkMemoryRequirements req{};
+    d->GetBufferMemoryRequirements(d->device, r.buf, &req);
+    const VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t type = UINT32_MAX;
+    for (uint32_t i = 0; i < d->memProps.memoryTypeCount && i < 32 && type == UINT32_MAX; ++i) {
+        const VkMemoryPropertyFlags fl = d->memProps.memoryTypes[i].propertyFlags;
+        if ((req.memoryTypeBits & (1u << i)) && (fl & cached) == cached && !(fl & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            type = i;
+    }
+    if (type == UINT32_MAX)
+        type = MemType(d, req.memoryTypeBits, cached);
+    if (type == UINT32_MAX)
+        type = MemType(d, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    const char* why = nullptr;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    void* map = nullptr;
+    if (type == UINT32_MAX)
+        why = "no host-visible memory for the readback ring";
+    else if (d->AllocateMemory(d->device, &ai, nullptr, &r.mem) != VK_SUCCESS || !r.mem)
+        why = (r.mem = VK_NULL_HANDLE, "readback ring allocation failed");
+    else if (d->BindBufferMemory(d->device, r.buf, r.mem, 0) != VK_SUCCESS)
+        why = "readback ring bind failed";
+    else if (d->MapMemory(d->device, r.mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS || !map)
+        why = "readback ring map failed";
+    if (why) {
+        d->DestroyBuffer(d->device, r.buf, nullptr);
+        if (r.mem)
+            d->FreeMemory(d->device, r.mem, nullptr);
+        r.buf = VK_NULL_HANDLE;
+        r.mem = VK_NULL_HANDLE;
+        return why;
+    }
+    r.coherent = (d->memProps.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    r.map = static_cast<uint8_t*>(map);
+    r.size = ReadbackBytes();
+    r.failed = false;
+    perf::Max(g_tc.allocUs, perf::Since(t0));
+    return nullptr;
+}
+
+// Called with d->resLock held.
+bool RbAlloc(Dev* d, VkDeviceSize len, RingSpan* out)
+{
+    if (RbInit(d))
+        return false;
+    return RingAllocIn(d->rb, AlignUp(len, kRingAlign), out);
+}
+
+void RbRelease(Dev* d, RingSpan& s)
+{
+    if (!s.len)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(d->resLock);
+        ReleaseIn(d->rb, s);
+    }
+    s = RingSpan{};
+}
+
+// Makes the GPU's writes to s visible to the CPU when the ring is not coherent.
+void RbInvalidate(Dev* d, const RingSpan& s)
+{
+    const Ring& r = d->rb;
+    if (r.coherent || !s.len)
+        return;
+    const VkDeviceSize atom = d->atom ? d->atom : 1;
+    VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+    range.memory = r.mem;
+    range.offset = s.off / atom * atom;
+    const VkDeviceSize hi = AlignUp(s.off + s.len, atom);
+    range.size = hi >= r.size ? VK_WHOLE_SIZE : hi - range.offset;
+    d->InvalidateMappedMemoryRanges(d->device, 1, &range);
+}
+
+// Called with d->resLock held. The slot's 1x image of the format for GPU upscales, made on first use.
+bool EnsureScratch(Dev* d, TextSlot& t, VkFormat f)
+{
+    const int i = IsBgra8(f) ? 1 : 0;
+    if (t.scratch[i])
+        return true;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = i ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {textpage::kPageW, textpage::kMaxPageH, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    if (d->CreateImage(d->device, &ci, nullptr, &img) != VK_SUCCESS || !img)
+        return false;
+    VkMemoryRequirements req{};
+    d->GetImageMemoryRequirements(d->device, img, &req);
+    uint32_t type = MemType(d, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == UINT32_MAX)
+        type = MemType(d, req.memoryTypeBits, 0);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (type == UINT32_MAX || d->AllocateMemory(d->device, &ai, nullptr, &mem) != VK_SUCCESS || !mem ||
+        d->BindImageMemory(d->device, img, mem, 0) != VK_SUCCESS) {
+        d->DestroyImage(d->device, img, nullptr);
+        if (mem)
+            d->FreeMemory(d->device, mem, nullptr);
+        return false;
+    }
+    t.scratch[i] = img;
+    t.scratchMem[i] = mem;
+    return true;
 }
 
 // Called with d->resLock held.
@@ -1753,26 +1437,11 @@ void PrewarmText(Dev* d, uint32_t k)
     Log("texswap: text resources ready at %ux in %llu us", k, (unsigned long long)perf::Since(t0));
 }
 
-std::atomic<uint32_t> g_prewarmedK{0};
-
-// Called with no lock held, after the text config changed.
-void MaybePrewarm()
-{
-    const auto cfg = TextSnapshot();
-    if (!cfg || !cfg->font || cfg->mode < TextUpscale) {
-        g_prewarmedK = 0;
-        return;
-    }
-    if (g_prewarmedK.exchange(cfg->k) == cfg->k)
-        return;
-    std::lock_guard<std::mutex> dl(g_devLock);
-    for (auto& kv : g_devs)
-        PrewarmText(kv.second, cfg->k);
-}
 
 // No GPU work may still use p.
 void FreeTextPage(Dev* d, TextPage& p)
 {
+    RbRelease(d, p.rb);
     if (p.hd)
         d->DestroyImage(d->device, p.hd, nullptr);
     p.hd = VK_NULL_HANDLE;
@@ -1894,9 +1563,121 @@ bool ComposeWrite(Dev* d, const TextCfg* cfg, const std::shared_ptr<TextPage>& p
 
 enum class TextResult { NotText, Done };
 
+// Null when the game image can show an HD page at k, else why not.
+const char* PageUnfit(Dev* d, const Img& img, const Staged& s, uint32_t k)
+{
+    if (!d->setLoaderData || !d->CmdClearColorImage)
+        return "no layer command buffers on this device";
+    if (img.viewed)
+        return "a view of the image existed before the upload";
+    if (s.f != VK_FORMAT_R8G8B8A8_UNORM && s.f != VK_FORMAT_B8G8R8A8_UNORM)
+        return "format is not 8-bit UNORM RGBA or BGRA";
+    if ((img.usage & ~kPlainUsage) || !(img.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (img.flags & ~kPlainFlags))
+        return "image is not a plain sampled texture";
+    if (img.tiling != VK_IMAGE_TILING_OPTIMAL || img.sharing != VK_SHARING_MODE_EXCLUSIVE)
+        return "image is not optimal-tiled and exclusive";
+    if (textpage::kPageW * k > d->maxSide || s.h * k > d->maxSide)
+        return "HD size is over the device's image limit";
+    return nullptr;
+}
+
+// Where the game's copy reads the staged page, for a GPU first write.
+struct StagedSrc {
+    VkCommandBuffer cmd;
+    VkBuffer buf;
+    VkDeviceSize off;
+    uint32_t rowTexels;
+};
+
+// A page past the frame budget: its HD image is made now and first written on the GPU (nearest upscale of the staged
+// page, plus a copy into the readback ring); its levels are decoded and the page sharpened a submit or two later. False
+// when the readback ring has no room, so the caller reads the page on the CPU instead.
+bool GpuFirst(Dev* d, VkImage dstImage, const Img& img, const Staged& s, const textpage::Font& font, uint32_t k,
+              const StagedSrc& src, const char** why)
+{
+    const VkImageUsageFlags usage = img.usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!ReserveTextSlot(d)) {
+        *why = "no layer command buffer for text writes yet";
+        return true;
+    }
+    RingSpan rb;
+    {
+        std::lock_guard<std::mutex> lk(d->resLock);
+        if (!RbAlloc(d, VkDeviceSize(textpage::kPageW) * 4 * s.h, &rb))
+            return false;
+    }
+    std::shared_ptr<TextPage> p;
+    try {
+        p = std::make_shared<TextPage>();
+    } catch (...) {
+        RbRelease(d, rb);
+        *why = "out of memory";
+        return true;
+    }
+    p->h = s.h;
+    p->k = k;
+    p->format = s.f;
+    p->usage = usage;
+    p->rb = rb;
+    memcpy(p->pal, font.pal, sizeof p->pal);
+    const int64_t phase = perf::Now();
+    *why = CreateTextImage(d, img, *p);
+    perf::Max(g_tc.imageUs, perf::Since(phase));
+    TextWrite w;
+    w.page = p;
+    w.first = true;
+    w.gpu = true;
+    w.src = src.buf;
+    w.srcOff = src.off;
+    w.srcRow = src.rowTexels;
+    w.gameCmd = src.cmd;
+    w.srcMem = s.memory;
+    w.srcStart = s.start;
+    w.srcPitch = s.pitch;
+    if (!*why) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        auto ii = d->imgs.find(dstImage);
+        if (ii == d->imgs.end() || ii->second.viewed || d->textOf.count(dstImage))
+            *why = "the image changed while its HD copy was made";
+        else
+            try {
+                d->textQueue.push_back(w);
+                try {
+                    d->textPages.emplace(p.get(), p);
+                    try {
+                        d->textOf.emplace(dstImage, p);
+                    } catch (...) {
+                        d->textPages.erase(p.get());
+                        throw;
+                    }
+                } catch (...) {
+                    d->textQueue.pop_back();
+                    throw;
+                }
+            } catch (...) {
+                *why = "out of memory";
+            }
+        if (!*why) {
+            p->games = 1;
+            p->queued = true;
+            d->textCount = (uint32_t)d->textPages.size();
+            d->textQueued = (uint32_t)d->textQueue.size();
+            d->textGpuQueued++;
+        }
+    }
+    if (*why) {
+        FreeTextPage(d, *p);
+        return true;
+    }
+    g_tc.promoted++;
+    g_tc.gpuFirst++;
+    return true;
+}
+
 // A 128-wide upload while text pages are on, or a re-upload of a page shown in HD. Called with no lock held; t_copy is
 // free to use. Pages are read rows-first: a texture that is not text costs about 4 KB of reads.
-TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s, const std::shared_ptr<TextPage>& existing)
+TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s, const std::shared_ptr<TextPage>& existing,
+                       const StagedSrc& src)
 {
     using namespace textpage;
     const auto cfg = TextSnapshot();
@@ -1915,7 +1696,10 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
 
     if (existing) {
         // The client never re-uploads a cached page; this only keeps a stale HD image from showing other text.
-        bool same = existing->h == s.h && safemem::CopyRows(t_copy.data(), s.src, s.h, rowBytes, rowBytes, s.pitch);
+        bool same = existing->decoded.load(std::memory_order_acquire) && existing->h == s.h &&
+                    safemem::CopyRows(t_copy.data(), s.src, s.h, rowBytes, rowBytes, s.pitch);
+        if (same)
+            SlowRead(bytes);
         for (size_t i = 0; same && i < size_t(kPageW) * s.h; ++i) {
             uint32_t v;
             memcpy(&v, t_copy.data() + i * 4, 4);
@@ -1953,18 +1737,52 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
     const Font& font = *cfg->font;
     g_tc.seen++;
     const int64_t spent = d->textFrameUs.load(std::memory_order_relaxed);
-    if (spent >= kTextFrameCapUs) {
+    // Past the budget the CPU reads only a few probe rows: staging can be uncached BAR memory at tens of MB/s.
+    bool gpu = spent >= TextBudgetUs() && cfg->mode != TextCount && !g_cfg.noGpuFirst && d->CmdBlitImage && d->CmdCopyBuffer &&
+               d->InvalidateMappedMemoryRanges && src.buf && src.cmd;
+    if (!gpu && spent >= kTextFrameCapUs) {
         g_tc.budget++;
         g_tc.vanilla++;
         return TextResult::NotText;
     }
-    const bool quick = spent >= TextBudgetUs() && cfg->mode == TextGlyphs;
-    const uint32_t probe = std::min<uint32_t>(8, s.h);
+    const uint32_t probe = std::min<uint32_t>(gpu ? 4 : 8, s.h);
     uint8_t* levels = t_levels.data();
     if (!safemem::CopyRows(t_copy.data(), s.src, probe, rowBytes, rowBytes, s.pitch) ||
-        !ToLevels(font, t_copy.data(), probe, bgra, levels) ||
-        (s.h > probe && (!safemem::CopyRows(t_copy.data() + probe * rowBytes, s.src + probe * s.pitch, s.h - probe, rowBytes, rowBytes,
-                                            s.pitch) ||
+        (SlowRead(probe * rowBytes), !ToLevels(font, t_copy.data(), probe, bgra, levels))) {
+        g_tc.notText++;
+        TextSpent(d, t0);
+        return TextResult::NotText;
+    }
+    const uint32_t k = cfg->k;
+    if (gpu) {
+        const char* why = PageUnfit(d, img, s, k);
+        if (!why && GpuFirst(d, dstImage, img, s, font, k, src, &why)) {
+            if (why) {
+                TextNote(why);
+                g_tc.vanilla++;
+            }
+            TextSpent(d, t0);
+            return TextResult::Done;
+        }
+        if (why) {
+            TextNote(why);
+            g_tc.vanilla++;
+            TextSpent(d, t0);
+            return TextResult::Done;
+        }
+        // The readback ring is full: read on the CPU as without the GPU upscale.
+        gpu = false;
+        if (spent >= kTextFrameCapUs) {
+            g_tc.budget++;
+            g_tc.vanilla++;
+            TextSpent(d, t0);
+            return TextResult::Done;
+        }
+    }
+    const bool quick = spent >= TextBudgetUs() && cfg->mode == TextGlyphs;
+    if (s.h > probe && (!safemem::CopyRows(t_copy.data() + probe * rowBytes, s.src + probe * s.pitch, s.h - probe, rowBytes, rowBytes,
+                                           s.pitch) ||
+                        (SlowRead((s.h - probe) * rowBytes),
                          !ToLevels(font, t_copy.data() + probe * rowBytes, s.h - probe, bgra, levels + size_t(probe) * kPageW)))) {
         g_tc.notText++;
         TextSpent(d, t0);
@@ -1987,25 +1805,14 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
         return TextResult::Done;
     }
 
-    const uint32_t k = cfg->k;
     auto vanilla = [&](const char* why) {
         TextNote(why);
         g_tc.vanilla++;
         TextSpent(d, t0);
         return TextResult::Done;
     };
-    if (!d->setLoaderData || !d->CmdClearColorImage)
-        return vanilla("no layer command buffers on this device");
-    if (img.viewed)
-        return vanilla("a view of the image existed before the upload");
-    if (s.f != VK_FORMAT_R8G8B8A8_UNORM && s.f != VK_FORMAT_B8G8R8A8_UNORM)
-        return vanilla("format is not 8-bit UNORM RGBA or BGRA");
-    if ((img.usage & ~kPlainUsage) || !(img.usage & VK_IMAGE_USAGE_SAMPLED_BIT) || (img.flags & ~kPlainFlags))
-        return vanilla("image is not a plain sampled texture");
-    if (img.tiling != VK_IMAGE_TILING_OPTIMAL || img.sharing != VK_SHARING_MODE_EXCLUSIVE)
-        return vanilla("image is not optimal-tiled and exclusive");
-    if (kPageW * k > d->maxSide || s.h * k > d->maxSide)
-        return vanilla("HD size is over the device's image limit");
+    if (const char* why = PageUnfit(d, img, s, k))
+        return vanilla(why);
 
     const size_t levelBytes = size_t(kPageW) * s.h;
     const VkImageUsageFlags usage = img.usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -2053,6 +1860,7 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
     p->format = s.f;
     p->usage = usage;
     memcpy(p->pal, font.pal, sizeof p->pal);
+    p->decoded.store(true, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(d->lock);
         if (d->textLevelBytes + levelBytes > kTextLevelBytes)
@@ -2225,38 +2033,18 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
 
     if (textPage || (text && !promo && !live && w == textpage::kPageW && h % textpage::kCellH == 0 && h >= textpage::kCellH &&
                      h <= textpage::kMaxPageH && bpp == 4 && (IsRgba8(f) || IsBgra8(f))))
-        if (InspectText(d, dstImage, img, staged, textPage) == TextResult::Done)
+        if (InspectText(d, dstImage, img, staged, textPage, StagedSrc{cmd, srcBuffer, r->bufferOffset, rowTexels}) == TextResult::Done)
             return;
 
-    bool wantExact = false, wantMask = false;
     // Learned prefix states of every exact key of this size, when all of them are known.
     const size_t prefixBytes = PrefixBytes(rowBytes, h);
-    uint64_t prefixStates[kMaxPrefixKeys];
-    size_t prefixCount = 0;
-    bool prefixKnown = true;
-    auto notePrefix = [&](const Key& k) {
-        if (k.match == AlphaMask || !prefixKnown)
-            return;
-        auto it = g_prefixes.find(k.hash);
-        if (it == g_prefixes.end() || it->second.first != prefixBytes || prefixCount == kMaxPrefixKeys)
-            prefixKnown = false;
-        else
-            prefixStates[prefixCount++] = it->second.second;
-    };
+    Wants wants;
     if (swap && !promo && !live) {
         std::lock_guard<std::mutex> lk(g_regLock);
-        for (auto& e : g_entries) {
-            if (e->key.width != w || e->key.height != h || !FormatAccepts(e->key.format, f))
-                continue;
-            (e->key.match == AlphaMask ? wantMask : wantExact) = true;
-            notePrefix(e->key);
-        }
-        for (const PromoteKey& p : g_cfg.promote)
-            if (p.key.width == w && p.key.height == h && FormatAccepts(p.key.format, f)) {
-                (p.key.match == AlphaMask ? wantMask : wantExact) = true;
-                notePrefix(p.key);
-            }
+        CollectWants(w, h, f, prefixBytes, &wants);
     }
+    bool& wantExact = wants.exact;
+    bool& wantMask = wants.mask;
     if ((wantExact || wantMask) && img.misses >= kMaxMisses)
         wantExact = wantMask = false;
     const bool logThis = !promo && log && img.uploads <= kStreamedAfter && !g_logFull.load(std::memory_order_relaxed) &&
@@ -2289,13 +2077,13 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     };
     // Only exact keys can match and each one's prefix is known: the first rows alone can rule them all out.
     const bool exactOnly = wantExact && !wantMask && !logThis && !promo && !live;
-    if (exactOnly && prefixKnown && prefixCount) {
+    if (exactOnly && wants.prefixKnown && wants.prefixCount) {
         const uint32_t rows = (uint32_t)(prefixBytes / rowBytes);
         if (safemem::CopyRows(t_copy.data(), src, rows, rowBytes, rowBytes, pitch)) {
             const uint64_t state = Fnv(kFnvOffset, t_copy.data(), prefixBytes);
             bool possible = false;
-            for (size_t i = 0; i < prefixCount && !possible; ++i)
-                possible = prefixStates[i] == state;
+            for (size_t i = 0; i < wants.prefixCount && !possible; ++i)
+                possible = wants.prefixStates[i] == state;
             if (!possible) {
                 perf::prefixRejects.fetch_add(1, std::memory_order_relaxed);
                 if (FirstSighting(Fnv(kFnvOffset, "prefix", 6)))
@@ -2321,31 +2109,8 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     if (promo)
         return PromotedUpload(d, cmd, dstImage, promo, exact, mask, w, h, f);
 
-    if (logThis) {
-        uint64_t k = Fnv(kFnvOffset, &w, 4);
-        k = Fnv(k, &h, 4);
-        k = Fnv(k, &f, 4);
-        k = Fnv(k, &exact, 8);
-        const uint32_t seen = Sighting(k, kRepeatLogs, w);
-        if (seen > 1)
-            Log("texswap: upload again %ux%u fmt=%d exact=%016llx image=%p (sighting %u)", w, h, (int)f,
-                (unsigned long long)exact, (void*)dstImage, seen);
-        if (seen == 1) {
-            Log("texswap: upload %ux%u fmt=%d exact=%016llx mask=%016llx pitch=%zu mem=0x%x us=%lld image=%p uploads=%u", w,
-                h, (int)f, (unsigned long long)exact, (unsigned long long)mask, pitch, (unsigned)mem.flags, us,
-                (void*)dstImage, img.uploads);
-            bool dump = false;
-            {
-                std::lock_guard<std::mutex> lk(g_logLock);
-                if (g_dumps < g_cfg.dump && bpp == 4 && w <= kMaxDumpSide && h <= kMaxDumpSide && w >= g_cfg.dumpMin && h >= g_cfg.dumpMin) {
-                    g_dumps++;
-                    dump = true;
-                }
-            }
-            if (dump)
-                Dump(t_copy.data(), bytes, w, h, f, exact);
-        }
-    }
+    if (logThis)
+        LogUpload(w, h, f, exact, mask, pitch, mem.flags, us, (void*)dstImage, img.uploads, bytes, bpp);
 
     if (live) {
         if (exact == live->exact) {
@@ -2373,39 +2138,13 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
         return;
 
     std::lock_guard<std::mutex> lk(g_regLock);
-    if (!maskDone) {
-        // Same lock as the match, so a mask key added meanwhile is seen; a match keeps the mask hash for later registry changes.
-        bool need = false;
-        auto check = [&](const Key& k) {
-            if (k.width == w && k.height == h && FormatAccepts(k.format, f))
-                need = need || k.match == AlphaMask || k.hash == exact;
-        };
-        for (auto& e : g_entries)
-            check(e->key);
-        for (const PromoteKey& p : g_cfg.promote)
-            check(p.key);
-        if (need)
-            mask = MaskHash(t_copy.data(), bytes);
-    }
-    Entry* hit = Desired(w, h, f, exact, mask);
-    bool matched = hit != nullptr;
-    for (auto& e : g_entries)
-        matched = matched || KeyMatches(e->key, w, h, f, exact, mask);
-    const uint32_t pk = PromoteScale(w, h, f, exact, mask);
-    if (!matched && !pk) {
+    const MatchResult m = MatchLocked(w, h, f, exact, &mask, maskDone, bytes, prefixBytes, prefixState);
+    if (!m.matched) {
         countMiss();
         return;
     }
-    if (g_prefixes.size() < kMaxPrefixes) {
-        auto learn = [&](const Key& k) {
-            if (k.match != AlphaMask && KeyMatches(k, w, h, f, exact, mask))
-                g_prefixes[k.hash] = {prefixBytes, prefixState};
-        };
-        for (auto& e : g_entries)
-            learn(e->key);
-        for (const PromoteKey& p : g_cfg.promote)
-            learn(p.key);
-    }
+    Entry* hit = m.hit;
+    const uint32_t pk = m.promoteScale;
     if (bpp != 4)
         return;
     const uint32_t k = pk >= kMinScale ? pk : (hit && hit->scale > 1 ? hit->scale : 1);
@@ -2470,9 +2209,16 @@ void FreeOp(Dev* d, Op& op)
         for (auto& lv : op.lives)
             if (lv->inflight)
                 lv->inflight--;
-        for (auto& p : op.pages)
+        for (auto& p : op.pages) {
             if (p->inflight)
                 p->inflight--;
+            if (p->rb.len && !p->inflight && p->uploaded && !p->dead.load())
+                try {
+                    d->textReads.push_back(p);
+                } catch (...) {
+                }
+        }
+        d->textReadCount = (uint32_t)d->textReads.size();
     }
     op = Op{};
 }
@@ -2732,8 +2478,54 @@ void Pump(Dev* d, VkQueue queue)
 
 // Clear, copy of the composed lines, and the move to SHADER_READ_ONLY for each write, batched per step. The previous
 // contents are discarded; ALL_COMMANDS as first scope orders the write after earlier samples of a rewritten page.
+void RecordGpuFirst(Dev* d, VkCommandBuffer cmd, const TextWrite& w, VkImage scratch)
+{
+    const TextPage& p = *w.page;
+    const VkDeviceSize row = VkDeviceSize(textpage::kPageW) * 4;
+    VkBufferCopy rows[textpage::kMaxPageH];
+    uint32_t n = 0;
+    if (w.srcRow == textpage::kPageW) {
+        rows[n++] = VkBufferCopy{w.srcOff, p.rb.off, row * p.h};
+    } else {
+        for (uint32_t y = 0; y < p.h; ++y)
+            rows[n++] = VkBufferCopy{w.srcOff + VkDeviceSize(w.srcRow) * 4 * y, p.rb.off + row * y, row};
+    }
+    d->CmdCopyBuffer(cmd, w.src, d->rb.buf, n, rows);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = scratch;
+    b.subresourceRange = range;
+    // The scratch image is reused for every GPU first write of the slot: the previous blit must have read it.
+    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkBufferImageCopy r{};
+    r.bufferOffset = w.srcOff;
+    r.bufferRowLength = w.srcRow;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {textpage::kPageW, p.h, 1};
+    d->CmdCopyBufferToImage(cmd, w.src, scratch, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {int32_t(textpage::kPageW), int32_t(p.h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {int32_t(textpage::kPageW * p.k), int32_t(p.h * p.k), 1};
+    d->CmdBlitImage(cmd, scratch, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, p.hd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                    VK_FILTER_NEAREST);
+}
+
+// scratch: the slot's 1x images (RGBA, BGRA) for GPU first writes.
 void RecordTextWrites(Dev* d, VkCommandBuffer cmd, const std::vector<TextWrite>& work, std::vector<VkImageMemoryBarrier>& bars,
-                      std::vector<VkBufferImageCopy>& regions)
+                      std::vector<VkBufferImageCopy>& regions, const VkImage scratch[2])
 {
     const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     bars.clear();
@@ -2751,7 +2543,12 @@ void RecordTextWrites(Dev* d, VkCommandBuffer cmd, const std::vector<TextWrite>&
     }
     d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
                           (uint32_t)bars.size(), bars.data());
+    bool gpu = false;
     for (const TextWrite& w : work) {
+        if (w.gpu) {
+            gpu = true;
+            continue;
+        }
         VkClearColorValue clr{};
         for (int c = 0; c < 4; ++c)
             clr.float32[c] = float((w.page->pal[0] >> (8 * c)) & 0xFF) / 255.0f;
@@ -2779,6 +2576,15 @@ void RecordTextWrites(Dev* d, VkCommandBuffer cmd, const std::vector<TextWrite>&
         d->CmdCopyBufferToImage(cmd, d->rings[w.span.ring].buf, p.hd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint32_t)regions.size(),
                                 regions.data());
     }
+    if (gpu) {
+        for (const TextWrite& w : work)
+            if (w.gpu)
+                RecordGpuFirst(d, cmd, w, scratch[IsBgra8(w.page->format) ? 1 : 0]);
+        VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0, nullptr, 0, nullptr);
+    }
     for (auto& b : bars) {
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2792,6 +2598,7 @@ void RecordTextWrites(Dev* d, VkCommandBuffer cmd, const std::vector<TextWrite>&
 bool TextBusy(Dev* d)
 {
     return d->textQueued.load(std::memory_order_relaxed) || d->textDeadCount.load(std::memory_order_relaxed) ||
+           d->textReadCount.load(std::memory_order_relaxed) ||
            d->textRetry.load(std::memory_order_relaxed) ||
            (d->textCount.load(std::memory_order_relaxed) &&
             d->textSeenLook.load(std::memory_order_relaxed) != g_textLook.load(std::memory_order_relaxed));
@@ -2843,8 +2650,181 @@ int AcquireTextSlot(Dev* d, uint32_t family)
     return -1;
 }
 
+// Called with d->lock held. Gives p its decoded levels (lv is taken) and lists it by content; the sweep then sharpens it.
+bool StoreLevelsLocked(Dev* d, const std::shared_ptr<TextPage>& p, std::vector<uint8_t>& lv)
+{
+    using namespace textpage;
+    const size_t levelBytes = lv.size();
+    if (p->dead.load())
+        return false;
+    if (d->textLevelBytes + levelBytes > kTextLevelBytes) {
+        TextNote("memory limit for text pages reached");
+        return false;
+    }
+    uint64_t key = Fnv(kFnvOffset, lv.data(), levelBytes);
+    key = Fnv(key, &p->h, 4);
+    key = Fnv(key, &p->k, 4);
+    key = Fnv(key, &p->format, 4);
+    key = Fnv(key, &p->usage, 4);
+    key = Fnv(key, p->pal, sizeof p->pal);
+    p->levels.swap(lv);
+    d->textLevelBytes += levelBytes;
+    try {
+        if (d->textByContent.emplace(key, p.get()).second)
+            p->key = key;
+    } catch (...) {
+    }
+    p->look = 0;
+    p->decoded.store(true, std::memory_order_release);
+    return true;
+}
+
+// Called with d->opLock held. Decodes a page whose GPU first write finished from the readback ring; a page that is not
+// text, blank, or drawn with another font keeps its upscale.
+void DecodeRead(Dev* d, const TextCfg* cfg, const std::shared_ptr<TextPage>& p)
+{
+    using namespace textpage;
+    if (p->dead.load() || !p->rb.len) {
+        RbRelease(d, p->rb);
+        return;
+    }
+    const textpage::Font* font = cfg ? cfg->font.get() : nullptr;
+    const size_t levelBytes = size_t(kPageW) * p->h;
+    std::vector<uint8_t> lv;
+    bool ok = font && memcmp(font->pal, p->pal, sizeof p->pal) == 0;
+    if (ok) {
+        try {
+            lv.resize(levelBytes);
+        } catch (...) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        RbInvalidate(d, p->rb);
+        ok = ToLevels(*font, d->rb.map + p->rb.off, p->h, IsBgra8(p->format), lv.data());
+        if (!ok)
+            g_tc.notText++;
+    }
+    RbRelease(d, p->rb);
+    const bool blank = ok && !UsedLines(lv.data(), p->h);
+    if (blank)
+        g_tc.blank++;
+    if (!ok || blank)
+        return;
+    g_tc.text++;
+    std::lock_guard<std::mutex> lk(d->lock);
+    StoreLevelsLocked(d, p, lv);
+}
+
+// Pages one game submit may read back on the CPU, and the time they may take, before the rest are cleared: the reads run
+// on the game's thread under d->lock, and staging can be uncached memory.
+constexpr uint32_t kMaxRescuesPerSubmit = 32;
+constexpr int64_t kRescueBudgetUs = 12000;
+
+struct RescueBudget {
+    uint32_t left = kMaxRescuesPerSubmit;
+    int64_t spentUs = 0;
+};
+
+// Called with d->lock held, before the game's submit of the copy that reads w's staged rows: they are still mapped, since
+// an unmap is recorded under d->lock first. Decodes them on the CPU so the page is composed instead of left blank.
+void RescueLocked(Dev* d, const TextCfg* cfg, TextWrite& w, RescueBudget& budget)
+{
+    using namespace textpage;
+    if (!budget.left || budget.spentUs >= kRescueBudgetUs)
+        return;
+    budget.left--;
+    const int64_t t0 = perf::Now();
+    struct Spent {
+        RescueBudget& b;
+        int64_t t0;
+        ~Spent()
+        {
+            const int64_t us = perf::Since(t0);
+            b.spentUs += us;
+            perf::Max(g_tc.rescueUs, us > 0 ? (uint64_t)us : 0);
+        }
+    } spent{budget, t0};
+    const std::shared_ptr<TextPage>& p = w.page;
+    const Font* font = cfg ? cfg->font.get() : nullptr;
+    if (p->dead.load() || p->decoded.load() || !font || memcmp(font->pal, p->pal, sizeof p->pal) != 0)
+        return;
+    auto mi = d->mems.find(w.srcMem);
+    if (mi == d->mems.end() || !mi->second.map)
+        return;
+    const Mem& m = mi->second;
+    const size_t rowBytes = size_t(kPageW) * 4;
+    const VkDeviceSize span = VkDeviceSize(w.srcPitch) * (p->h - 1) + rowBytes;
+    if (w.srcStart < m.mapOffset || w.srcStart - m.mapOffset > m.mapSize || span > m.mapSize - (w.srcStart - m.mapOffset))
+        return;
+    std::vector<uint8_t> rows, lv;
+    try {
+        rows.resize(rowBytes * p->h);
+        lv.resize(size_t(kPageW) * p->h);
+    } catch (...) {
+        return;
+    }
+    if (!safemem::CopyRows(rows.data(), m.map + (w.srcStart - m.mapOffset), p->h, rowBytes, rowBytes, w.srcPitch))
+        return;
+    SlowRead(rows.size());
+    if (!ToLevels(*font, rows.data(), p->h, IsBgra8(p->format), lv.data()) || !UsedLines(lv.data(), p->h))
+        return;
+    if (StoreLevelsLocked(d, p, lv))
+        g_tc.gpuSaved++;
+}
+
+// Called with d->opLock held. A lost GPU first write whose rows were read on the CPU goes out as a composed first write.
+bool Rescued(Dev* d, const TextCfg* cfg, TextWrite& w)
+{
+    if (!w.page->decoded.load(std::memory_order_acquire))
+        return false;
+    TextWrite nw;
+    if (!ComposeWrite(d, cfg, w.page, &nw, false))
+        return false;
+    RbRelease(d, w.page->rb);
+    nw.first = true;
+    w = nw;
+    return true;
+}
+
+// Called with d->opLock held. A GPU first write that could not be sent and whose rows could not be read: the page is
+// cleared to its background and stays blank: the client does not upload a cached page again.
+void LoseGpuFirst(Dev* d, TextWrite& w)
+{
+    w.gpu = false;
+    w.blocks = 0;
+    RbRelease(d, w.page->rb);
+    g_tc.gpuLost++;
+    if (FirstSighting(Fnv(kFnvOffset, "gpu-first-lost", 14)))
+        Log("texswap: a text page's GPU upscale could not be sent with the game's upload and its rows could not be read; "
+            "the page shows blank");
+}
+
+// Called with d->lock held. A queued GPU first write reads the game's staging buffer, which is only safe before the
+// game's own submit of the command buffer that copies it. cfg: TextSnapshot, taken before d->lock.
+void LoseSourcesLocked(Dev* d, VkCommandBuffer cmd, const TextCfg* cfg, RescueBudget& budget)
+{
+    for (auto& w : d->textQueue)
+        if (w.gpu && !w.lost && w.gameCmd == cmd) {
+            w.lost = true;
+            RescueLocked(d, cfg, w, budget);
+            if (d->textGpuQueued.load())
+                d->textGpuQueued--;
+        }
+}
+
+void CountGpuQueuedLocked(Dev* d)
+{
+    uint32_t n = 0;
+    for (auto& w : d->textQueue)
+        n += w.gpu && !w.lost;
+    d->textGpuQueued = n;
+}
+
 // Runs inside the app's vkQueueSubmit, before its batches, like Pump. First uploads of new pages all go out here, since
 // the app's batches may sample them; rewrites after a look change share the frame budget and wait when it is spent.
+// Assumes the client draws on one queue: with several, a first write could go out on a queue that runs after another
+// queue's use of the page.
 void PumpText(Dev* d, VkQueue queue)
 {
     std::lock_guard<std::mutex> ol(d->opLock);
@@ -2856,9 +2836,30 @@ void PumpText(Dev* d, VkQueue queue)
     const uint64_t look = cfg ? cfg->look : 0;
     auto overBudget = [&] { return d->textFrameUs.load(std::memory_order_relaxed) + MicrosSince(t0) >= TextBudgetUs(); };
     std::vector<TextWrite> queued, work;
-    std::vector<std::shared_ptr<TextPage>> dead, stale;
+    std::vector<std::shared_ptr<TextPage>> dead, stale, reads;
     uint32_t family = UINT32_MAX;
     bool retry = false;
+    {
+        std::lock_guard<std::mutex> lk(d->lock);
+        reads.swap(d->textReads);
+        d->textReadCount = 0;
+    }
+    size_t decoded = 0;
+    for (; decoded < reads.size() && !overBudget(); ++decoded)
+        DecodeRead(d, cfg.get(), reads[decoded]);
+    if (decoded)
+        d->textRetry = true;
+    if (decoded < reads.size()) {
+        retry = true;
+        std::lock_guard<std::mutex> lk(d->lock);
+        try {
+            d->textReads.insert(d->textReads.end(), reads.begin() + decoded, reads.end());
+        } catch (...) {
+            for (size_t i = decoded; i < reads.size(); ++i)
+                RbRelease(d, reads[i]->rb);
+        }
+        d->textReadCount = (uint32_t)d->textReads.size();
+    }
     {
         std::lock_guard<std::mutex> lk(d->lock);
         auto qi = d->queues.find(queue);
@@ -2869,13 +2870,15 @@ void PumpText(Dev* d, VkQueue queue)
         if (family != UINT32_MAX) {
             queued.swap(d->textQueue);
             d->textQueued = 0;
+            d->textGpuQueued = 0;
             const bool sweep = d->textSeenLook.load() != look || d->textRetry.load();
             d->textRetry = false;
             if (sweep) {
                 try {
                     stale.reserve(d->textPages.size());
                     for (auto& kv : d->textPages)
-                        if (kv.second->uploaded && !kv.second->queued && kv.second->look != look)
+                        if (kv.second->uploaded && !kv.second->queued && kv.second->look != look &&
+                            kv.second->decoded.load(std::memory_order_relaxed))
                             stale.push_back(kv.second);
                 } catch (...) {
                     stale.clear();
@@ -2901,12 +2904,19 @@ void PumpText(Dev* d, VkQueue queue)
         for (auto& w : queued)
             d->textQueue.push_back(w);
         d->textQueued = (uint32_t)d->textQueue.size();
+        CountGpuQueuedLocked(d);
         d->textRetry = true;
         return;
     }
     for (auto& w : queued) {
         if (w.page->dead.load()) {
             ReleaseSpan(d, w.span);
+            continue;
+        }
+        if (w.gpu) {
+            if (w.lost && !Rescued(d, cfg.get(), w))
+                LoseGpuFirst(d, w);
+            work.push_back(w);
             continue;
         }
         // A first write composed with an older look goes out as it is when there is no time or room to redo it; the
@@ -2982,10 +2992,30 @@ void PumpText(Dev* d, VkQueue queue)
             op.fence = t.fence;
         }
     }
+    VkImage scratch[2]{};
+    if (!why) {
+        std::lock_guard<std::mutex> lk(d->resLock);
+        TextSlot& t = d->textSlots[op.textSlot];
+        for (size_t i = 0; i < firsts; ++i)
+            if (work[i].gpu && !EnsureScratch(d, t, work[i].page->format))
+                work[i].lost = true;
+        scratch[0] = t.scratch[0];
+        scratch[1] = t.scratch[1];
+    }
+    RescueBudget budget;
+    for (size_t i = 0; i < firsts; ++i)
+        if (work[i].gpu && work[i].lost) {
+            {
+                std::lock_guard<std::mutex> lk(d->lock);
+                RescueLocked(d, cfg.get(), work[i], budget);
+            }
+            if (!Rescued(d, cfg.get(), work[i]))
+                LoseGpuFirst(d, work[i]);
+        }
     if (!why && d->BeginCommandBuffer(op.cmd, &bi) != VK_SUCCESS)
         why = "command buffer begin failed";
     if (!why) {
-        RecordTextWrites(d, op.cmd, work, bars, regions);
+        RecordTextWrites(d, op.cmd, work, bars, regions, scratch);
         if (d->EndCommandBuffer(op.cmd) != VK_SUCCESS) {
             why = "command buffer end failed";
         } else {
@@ -3010,6 +3040,7 @@ void PumpText(Dev* d, VkQueue queue)
                 } catch (...) {
                 }
             d->textQueued = (uint32_t)d->textQueue.size();
+            CountGpuQueuedLocked(d);
         }
         for (size_t i = firsts; i < work.size(); ++i)
             ReleaseSpan(d, work[i].span);
@@ -3042,47 +3073,6 @@ void PumpText(Dev* d, VkQueue queue)
     finish();
 }
 
-void TextLogTick()
-{
-    const uint64_t now = GetTickCount64();
-    uint64_t next = g_textLogNext.load(std::memory_order_relaxed);
-    if (now < next || !g_textLogNext.compare_exchange_strong(next, now + perf::IntervalMs()))
-        return;
-    if (next == 0)
-        return;
-    const uint64_t cur[13] = {g_tc.seen,     g_tc.text,     g_tc.notText,  g_tc.blank,  g_tc.promoted, g_tc.shared,
-                              g_tc.vanilla,  g_tc.budget,   g_tc.glyphs,   g_tc.unknown, g_tc.rewrites, g_tc.freed,
-                              g_tc.quick};
-    uint64_t dl[13];
-    bool any = false;
-    for (int i = 0; i < 13; ++i) {
-        dl[i] = cur[i] - g_textLogged[i];
-        any = any || dl[i];
-        g_textLogged[i] = cur[i];
-    }
-    const unsigned long long slowest = perf::Take(g_tc.minuteSlowestUs), readUs = perf::Take(g_tc.readUs),
-                             composeUs = perf::Take(g_tc.composeUs), slotUs = perf::Take(g_tc.slotUs),
-                             imageUs = perf::Take(g_tc.imageUs), pumpUs = perf::Take(g_tc.pumpUs),
-                             allocUs = perf::Take(g_tc.allocUs);
-    const uint64_t blocks = g_tc.blockAllocs.load(), rings = g_tc.ringInits.load(), slots = g_tc.slotAdds.load();
-    const unsigned long long dBlocks = blocks - g_textLoggedAllocs[0], dRings = rings - g_textLoggedAllocs[1],
-                             dSlots = slots - g_textLoggedAllocs[2];
-    g_textLoggedAllocs[0] = blocks;
-    g_textLoggedAllocs[1] = rings;
-    g_textLoggedAllocs[2] = slots;
-    if (any)
-        Log("texswap: text pages in the last minute: %llu seen, %llu text, %llu not text, %llu blank, %llu promoted, %llu shared, "
-            "%llu left as drawn (%llu over the frame cap), %llu upscaled first, %llu glyphs, %llu unknown cells, %llu rewritten, %llu freed; slowest "
-            "%llu us (session %lld us)",
-            (unsigned long long)dl[0], (unsigned long long)dl[1], (unsigned long long)dl[2], (unsigned long long)dl[3],
-            (unsigned long long)dl[4], (unsigned long long)dl[5], (unsigned long long)dl[6], (unsigned long long)dl[7],
-            (unsigned long long)dl[12], (unsigned long long)dl[8], (unsigned long long)dl[9], (unsigned long long)dl[10],
-            (unsigned long long)dl[11], slowest, (long long)g_tc.slowestUs.load());
-    if (any || pumpUs || dBlocks || dRings || dSlots)
-        Log("texswap: text page phases in the last minute, max us: read and levels %llu, slot %llu, compose %llu, image %llu, "
-            "submit pass %llu; allocations: %llu rings, %llu pool blocks, %llu slots, max %llu us",
-            readUs, slotUs, composeUs, imageUs, pumpUs, dRings, dBlocks, dSlots, allocUs);
-}
 
 // Called with d->lock held. Applies what a submitted command buffer did to live images.
 void ApplyRecs(Dev* d, VkQueue queue, VkCommandBuffer cmd)
@@ -3629,6 +3619,12 @@ VKAPI_ATTR VkResult VKAPI_CALL H_BeginCommandBuffer(VkCommandBuffer cmd, const V
         d->recs.erase(cmd);
         d->recCount = (uint32_t)d->recs.size();
     }
+    if (d->textGpuQueued.load(std::memory_order_relaxed)) {
+        const auto cfg = TextSnapshot();
+        RescueBudget budget;
+        std::lock_guard<std::mutex> lk(d->lock);
+        LoseSourcesLocked(d, cmd, cfg.get(), budget);
+    }
     return d->BeginCommandBuffer(cmd, info);
 }
 
@@ -3638,7 +3634,7 @@ void TextSubmit(Dev* d, VkQueue queue)
     if (!g_textActive.load(std::memory_order_relaxed) && !d->textCount.load(std::memory_order_relaxed) &&
         !d->textDeadCount.load(std::memory_order_relaxed) && !d->textIdleWork.load(std::memory_order_relaxed))
         return;
-    d->textFrameUs.store(0, std::memory_order_relaxed);
+    perf::Max(g_tc.intervalUs, (uint64_t)std::max<int64_t>(0, d->textFrameUs.exchange(0, std::memory_order_relaxed)));
     if (d->textFamily.load(std::memory_order_relaxed) == UINT32_MAX) {
         std::lock_guard<std::mutex> lk(d->lock);
         auto qi = d->queues.find(queue);
@@ -3664,6 +3660,19 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit(VkQueue queue, uint32_t n, const Vk
         return VK_ERROR_DEVICE_LOST;
     perf::gameSubmits.fetch_add(1, std::memory_order_relaxed);
     try {
+        auto lose = [&] {
+            const auto cfg = TextSnapshot();
+            RescueBudget budget;
+            std::lock_guard<std::mutex> lk(d->lock);
+            for (uint32_t i = 0; i < n; ++i)
+                for (uint32_t c = 0; c < submits[i].commandBufferCount; ++c)
+                    LoseSourcesLocked(d, submits[i].pCommandBuffers[c], cfg.get(), budget);
+        };
+#ifdef CG_TEST
+        // CHAOSGATE_TEXSWAP_TEST_LOSEGPU: the game's copy is submitted before the layer's GPU first writes go out.
+        if (g_cfg.loseGpu && d->textGpuQueued.load(std::memory_order_relaxed) && submits)
+            lose();
+#endif
         TextSubmit(d, queue);
         if (LiveBusy(d))
             Pump(d, queue);
@@ -3673,6 +3682,8 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit(VkQueue queue, uint32_t n, const Vk
                 for (uint32_t c = 0; c < submits[i].commandBufferCount; ++c)
                     ApplyRecs(d, queue, submits[i].pCommandBuffers[c]);
         }
+        if (d->textGpuQueued.load(std::memory_order_relaxed) && submits)
+            lose();
     } catch (...) {
     }
     return d->QueueSubmit(queue, n, submits, fence);
@@ -3686,6 +3697,18 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit2(VkQueue queue, uint32_t n, const V
         return VK_ERROR_DEVICE_LOST;
     perf::gameSubmits.fetch_add(1, std::memory_order_relaxed);
     try {
+        auto lose = [&] {
+            const auto cfg = TextSnapshot();
+            RescueBudget budget;
+            std::lock_guard<std::mutex> lk(d->lock);
+            for (uint32_t i = 0; i < n; ++i)
+                for (uint32_t c = 0; c < submits[i].commandBufferInfoCount; ++c)
+                    LoseSourcesLocked(d, submits[i].pCommandBufferInfos[c].commandBuffer, cfg.get(), budget);
+        };
+#ifdef CG_TEST
+        if (g_cfg.loseGpu && d->textGpuQueued.load(std::memory_order_relaxed) && submits)
+            lose();
+#endif
         TextSubmit(d, queue);
         if (LiveBusy(d))
             Pump(d, queue);
@@ -3695,6 +3718,8 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit2(VkQueue queue, uint32_t n, const V
                 for (uint32_t c = 0; c < submits[i].commandBufferInfoCount; ++c)
                     ApplyRecs(d, queue, submits[i].pCommandBufferInfos[c].commandBuffer);
         }
+        if (d->textGpuQueued.load(std::memory_order_relaxed) && submits)
+            lose();
     } catch (...) {
     }
     return (Khr ? d->QueueSubmit2KHR : d->QueueSubmit2)(queue, n, submits, fence);
@@ -3750,16 +3775,11 @@ const HookEntry kHooks[] = {
 
 } // namespace
 
-State Current() { return (State)g_state.load(); }
-
-#ifdef CG_TEST
-static void LoadSeed();
-#endif
 
 void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData setLoaderData,
                     const VkPhysicalDeviceProperties& props, const VkPhysicalDeviceMemoryProperties& mem)
 {
-    std::call_once(g_cfgOnce, ReadConfig);
+    EnsureConfig();
     if (!g_cfg.enabled && !g_cfg.log)
         return;
     auto* d = new (std::nothrow) Dev();
@@ -3833,6 +3853,7 @@ void OnDestroyDevice(void* key)
             textLeft.push_back(p);
         d->textPages.clear();
         d->textDead.clear();
+        d->textReads.clear();
         d->textQueue.clear();
         d->textOf.clear();
         d->textViews.clear();
@@ -3849,9 +3870,15 @@ void OnDestroyDevice(void* key)
         d->poolBytes = 0;
         for (auto& r : d->rings)
             RingDestroy(d, r);
+        RingDestroy(d, d->rb);
         for (auto& t : d->textSlots) {
             d->DestroyFence(d->device, t.fence, nullptr);
             d->DestroyCommandPool(d->device, t.pool, nullptr);
+            for (int i = 0; i < 2; ++i)
+                if (t.scratch[i]) {
+                    d->DestroyImage(d->device, t.scratch[i], nullptr);
+                    d->FreeMemory(d->device, t.scratchMem[i], nullptr);
+                }
         }
         d->textSlots.clear();
     }
@@ -3907,362 +3934,54 @@ PFN_vkVoidFunction DeviceHook(const char* name, void* key)
     return nullptr;
 }
 
-uint32_t Add(const Key* key, const void* rgba, uint32_t width, uint32_t height, uint32_t stride, const char* name)
-{
-    const char* label = name && *name ? name : "unnamed";
-    if (Current() < On) {
-        if (!g_refusalLogged.exchange(true))
-            Log("texswap: refused '%s': texture swap is off (overlay.ini [texswap] enabled=1, then restart the game)", label);
-        return 0;
-    }
-    if (!key || !rgba || key->width == 0 || key->height == 0 || key->width > kMaxSide || key->height > kMaxSide ||
-        key->match > AlphaMask)
-        return 0;
-    const VkFormat f = (VkFormat)key->format;
-    if (key->format != 0 && !IsRgba8(f) && !IsBgra8(f))
-        return 0;
-    uint32_t scale = 1;
-    if (width != key->width || height != key->height) {
-        scale = width / key->width;
-        if (width % key->width || height % key->height || height / key->height != scale || scale < kMinScale ||
-            scale > kMaxScale || width > kMaxSide || height > kMaxSide) {
-            Log("texswap: refused '%s': art %ux%u is not %u to %u times %ux%u on both sides, within %u", label, width, height,
-                kMinScale, kMaxScale, key->width, key->height, kMaxSide);
-            return 0;
-        }
-    }
-    const size_t row = size_t(width) * 4;
-    if (stride != 0 && stride < row)
-        return 0;
-    const size_t pitch = stride ? stride : row, bytes = row * height;
-    std::unique_ptr<Entry> e;
-    try {
-        e = std::make_unique<Entry>();
-        e->name = label;
-        e->rgba.resize(bytes);
-    } catch (...) {
-        return 0;
-    }
-    e->key = *key;
-    e->artW = width;
-    e->artH = height;
-    e->scale = scale;
-    for (uint32_t y = 0; y < height; ++y)
-        memcpy(e->rgba.data() + y * row, static_cast<const uint8_t*>(rgba) + y * pitch, row);
-    std::lock_guard<std::mutex> lk(g_regLock);
-    if (g_regBytes + bytes > kMaxRegistryBytes) {
-        Log("texswap: refused '%s': replacement memory limit reached", label);
-        return 0;
-    }
-    e->id = g_nextId++;
-    g_regBytes += bytes;
-    Log("texswap: registered '%s' for %ux%u fmt=%u %s=%016llx art %ux%u (id %u)", label, key->width, key->height, key->format,
-        key->match == AlphaMask ? "mask" : "exact", (unsigned long long)key->hash, width, height, e->id);
-    const uint32_t id = e->id;
-    try {
-        g_entries.push_back(std::move(e));
-    } catch (...) {
-        g_regBytes -= bytes;
-        return 0;
-    }
-    g_regCount = (uint32_t)g_entries.size();
-    g_regGen++;
-    return id;
-}
+} // namespace cg::texswap
 
-void Remove(uint32_t id)
-{
-    std::lock_guard<std::mutex> lk(g_regLock);
-    for (auto it = g_entries.begin(); it != g_entries.end(); ++it) {
-        if ((*it)->id != id)
-            continue;
-        Log("texswap: removed '%s' (id %u) after %llu replacements", (*it)->name.c_str(), id, (unsigned long long)(*it)->hits);
-        g_regBytes -= (*it)->rgba.size();
-        g_entries.erase(it);
-        g_regCount = (uint32_t)g_entries.size();
-        g_regGen++;
-        return;
-    }
-}
+namespace cg::texswap::core::vk {
 
-uint8_t Enable(uint32_t id, uint8_t on)
+void AddShown(const Entry& e, Shown* out)
 {
-    std::lock_guard<std::mutex> lk(g_regLock);
-    for (auto& e : g_entries)
-        if (e->id == id) {
-            if (e->enabled != (on != 0)) {
-                e->enabled = on != 0;
-                g_regGen++;
-            }
-            return 1;
-        }
-    return 0;
-}
-
-uint8_t GetInfo(uint32_t id, Info* out)
-{
-    if (!out)
-        return 0;
-    std::lock_guard<std::mutex> lk(g_regLock);
-    for (auto& e : g_entries)
-        if (e->id == id) {
-            out->hits = e->hits;
-            out->enabled = e->enabled ? 1 : 0;
-            out->lastFormat = e->lastFormat;
-            return 1;
-        }
-    return 0;
-}
-
-uint8_t GetShown(uint32_t id, Shown* out)
-{
-    if (!out)
-        return 0;
-    *out = Shown{};
-    std::lock_guard<std::mutex> rl(g_regLock);
-    const Entry* e = nullptr;
-    for (auto& x : g_entries)
-        if (x->id == id)
-            e = x.get();
-    if (!e)
-        return 0;
     std::lock_guard<std::mutex> dl(g_devLock);
     for (auto& kv : g_devs) {
         Dev* d = kv.second;
         std::lock_guard<std::mutex> lk(d->lock);
         for (auto& li : d->lives) {
             const Live& lv = *li.second;
-            if (!KeyMatches(e->key, lv.w, lv.h, lv.format, lv.exact, lv.mask))
+            if (!KeyMatches(e.key, lv.w, lv.h, lv.format, lv.exact, lv.mask))
                 continue;
             out->loaded = 1;
             const uint32_t scale = lv.promo ? lv.promo->k : 1;
             const Entry* want = Desired(lv.w, lv.h, lv.format, lv.exact, lv.mask);
-            if (lv.shown == id)
+            if (lv.shown == e.id)
                 out->scale = std::max(out->scale, scale);
-            else if (!lv.failed && want == e)
+            else if (!lv.failed && want == &e)
                 out->pending = 1;
             if (!lv.promo && lv.noHd)
                 out->flags |= kShownNoHd;
-            if (want && want != e)
+            if (want && want != &e)
                 out->flags |= kShownOther;
         }
     }
-    return 1;
 }
 
-namespace {
-
-bool TextAllowed(const char* what)
+void TextTotals(uint32_t* alive, uint32_t* hdKb)
 {
-    if (Current() >= On)
-        return true;
-    if (!g_textRefusalLogged.exchange(true))
-        Log("texswap: refused %s: texture swap is off (overlay.ini [texswap] enabled=1, then restart the game)", what);
-    return false;
-}
-
-bool GlyphsFit(const textpage::Glyphs& g, const textpage::Font& f)
-{
-    const size_t kk = size_t(g.k) * g.k;
-    return g.half.size() == size_t(f.halfCount) * textpage::kHalfW * textpage::kCellH * kk &&
-           g.full.size() == size_t(f.fullCount) * textpage::kFullW * textpage::kCellH * kk;
-}
-
-// Called with g_textLock held. A new look rewrites pages already shown; a scale change alone does not.
-void PublishText(std::shared_ptr<TextCfg> next, bool newLook)
-{
-    next->gen = ++g_textGen;
-    if (newLook)
-        next->look = next->gen;
-    g_textLook = next->look;
-    g_textActive = next->mode != TextOff && next->font != nullptr;
-    g_textCfg = std::move(next);
-}
-
-std::shared_ptr<TextCfg> CopyCfgLocked()
-{
-    return std::make_shared<TextCfg>(g_textCfg ? *g_textCfg : TextCfg{});
-}
-
-const char* ModeName(uint32_t mode)
-{
-    switch (mode) {
-    case TextCount: return "counted only";
-    case TextUpscale: return "upscaled";
-    case TextGlyphs: return "drawn with HD glyphs";
-    default: return "off";
+    std::lock_guard<std::mutex> lk(g_devLock);
+    for (auto& kv : g_devs) {
+        *alive += kv.second->textCount.load();
+        *hdKb += (uint32_t)(kv.second->hdBytes.load() >> 10);
     }
 }
 
-} // namespace
-
-uint8_t SetTextFont(const TextFont* f)
+void Prewarm(uint32_t k)
 {
-    if (f && !TextAllowed("the text font"))
-        return 0;
-    std::shared_ptr<textpage::Font> font;
-    if (f) {
-        if (f->size != sizeof(TextFont) && f->size != offsetof(TextFont, halfLen))
-            return 0;
-        if (f->size == sizeof(TextFont) &&
-            (f->halfLen < uint64_t(f->halfCount) * textpage::kHalfW * textpage::kCellH ||
-             f->fullLen < uint64_t(f->fullCount) * textpage::kFullW * textpage::kCellH)) {
-            Log("texswap: text font refused (glyph tables shorter than their counts)");
-            return 0;
-        }
-        const char* why = nullptr;
-        try {
-            font = std::make_shared<textpage::Font>();
-            why = textpage::BuildFont(*font, f->palette, f->half, f->halfCount, f->full, f->fullCount);
-        } catch (...) {
-            why = "out of memory";
-        }
-        if (why) {
-            Log("texswap: text font refused (%s)", why);
-            return 0;
-        }
-    }
-    try {
-        std::lock_guard<std::mutex> lk(g_textLock);
-        auto next = CopyCfgLocked();
-        next->font = font;
-        if (!font || (next->glyphs && !GlyphsFit(*next->glyphs, *font)))
-            next->glyphs.reset();
-        PublishText(std::move(next), true);
-    } catch (...) {
-        return 0;
-    }
-    if (f)
-        Log("texswap: text font set (%u half-width, %u full-width glyphs)", f->halfCount, f->fullCount);
-    else
-        Log("texswap: text font cleared");
-    MaybePrewarm();
-    return 1;
-}
-
-uint8_t SetTextGlyphs(const TextGlyphSet* g)
-{
-    if (g && !TextAllowed("text glyphs"))
-        return 0;
-    const auto cur = TextSnapshot();
-    const std::shared_ptr<const textpage::Font> font = cur ? cur->font : nullptr;
-    std::shared_ptr<textpage::Glyphs> gl;
-    if (g) {
-        if ((g->size != sizeof(TextGlyphSet) && g->size != offsetof(TextGlyphSet, halfLen)) || !font ||
-            g->scale < textpage::kMinScale || g->scale > textpage::kMaxScale)
-            return 0;
-        const size_t kk = size_t(g->scale) * g->scale;
-        if (g->size == sizeof(TextGlyphSet) &&
-            (g->halfLen < uint64_t(font->halfCount) * textpage::kHalfW * textpage::kCellH * kk ||
-             g->fullLen < uint64_t(font->fullCount) * textpage::kFullW * textpage::kCellH * kk)) {
-            Log("texswap: text glyphs refused (tables shorter than the font's glyphs at %ux)", g->scale);
-            return 0;
-        }
-        if ((size_t(font->halfCount) * textpage::kHalfW + size_t(font->fullCount) * textpage::kFullW) * textpage::kCellH * kk >
-            kMaxGlyphBytes) {
-            Log("texswap: text glyphs refused (over %zu MB at %ux)", kMaxGlyphBytes >> 20, g->scale);
-            return 0;
-        }
-        const char* why = nullptr;
-        try {
-            gl = std::make_shared<textpage::Glyphs>();
-            why = textpage::BuildGlyphs(*gl, *font, g->scale, g->ramp, g->half, g->full);
-        } catch (...) {
-            why = "out of memory";
-        }
-        if (why) {
-            Log("texswap: text glyphs refused (%s)", why);
-            return 0;
-        }
-    }
-    try {
-        std::lock_guard<std::mutex> lk(g_textLock);
-        if (g && (!g_textCfg || g_textCfg->font != font))
-            return 0;
-        auto next = CopyCfgLocked();
-        next->glyphs = gl;
-        PublishText(std::move(next), true);
-    } catch (...) {
-        return 0;
-    }
-    if (g)
-        Log("texswap: text glyphs set at %ux", g->scale);
-    else
-        Log("texswap: text glyphs cleared");
-    return 1;
-}
-
-uint8_t SetTextMode(uint32_t mode, uint32_t scale)
-{
-    if (mode > TextGlyphs || (mode >= TextUpscale && (scale < textpage::kMinScale || scale > textpage::kMaxScale)))
-        return 0;
-    if (mode != TextOff && !TextAllowed("text pages"))
-        return 0;
-    try {
-        std::lock_guard<std::mutex> lk(g_textLock);
-        const uint32_t oldMode = g_textCfg ? g_textCfg->mode : TextOff, oldK = g_textCfg ? g_textCfg->k : 0;
-        if (oldMode == mode && (mode < TextUpscale || oldK == scale))
-            return 1;
-        auto next = CopyCfgLocked();
-        next->mode = mode;
-        if (mode >= TextUpscale)
-            next->k = scale;
-        PublishText(std::move(next), mode != oldMode);
-    } catch (...) {
-        return 0;
-    }
-    if (mode >= TextUpscale)
-        Log("texswap: text pages %s at %ux", ModeName(mode), scale);
-    else
-        Log("texswap: text pages %s", ModeName(mode));
-    MaybePrewarm();
-    return 1;
-}
-
-uint8_t GetTextStats(TextStats* out)
-{
-    if (!out)
-        return 0;
-    TextStats s{};
-    s.size = sizeof(TextStats);
-    if (const auto cfg = TextSnapshot()) {
-        s.mode = cfg->mode;
-        s.scale = cfg->k;
-        s.glyphScale = cfg->glyphs ? cfg->glyphs->k : 0;
-        s.fontLoaded = cfg->font ? 1 : 0;
-    }
-    s.seen = g_tc.seen;
-    s.text = g_tc.text;
-    s.notText = g_tc.notText;
-    s.promoted = g_tc.promoted;
-    s.shared = g_tc.shared;
-    s.vanilla = g_tc.vanilla;
-    s.glyphs = g_tc.glyphs;
-    s.unknown = g_tc.unknown;
-    s.rewrites = g_tc.rewrites;
-    s.freed = g_tc.freed;
-    s.slowestUs = (uint64_t)std::max<int64_t>(0, g_tc.slowestUs.load());
-    {
-        std::lock_guard<std::mutex> lk(g_devLock);
-        for (auto& kv : g_devs) {
-            s.alive += kv.second->textCount.load();
-            s.hdKb += (uint32_t)(kv.second->hdBytes.load() >> 10);
-        }
-    }
-    *out = s;
-    return 1;
+    std::lock_guard<std::mutex> dl(g_devLock);
+    for (auto& kv : g_devs)
+        PrewarmText(kv.second, k);
 }
 
 #ifdef CG_TEST
-void TextInternals(uint64_t out[8])
+void TextInternals(uint64_t out[12])
 {
-    out[0] = g_tc.ringBytes;
-    out[1] = g_tc.ringFull;
-    out[2] = g_tc.blockAllocs;
-    out[3] = g_tc.blockFrees;
-    out[4] = g_tc.slotWaits;
-    out[5] = g_tc.deferred;
-    out[6] = out[7] = 0;
     std::lock_guard<std::mutex> lk(g_devLock);
     for (auto& kv : g_devs) {
         std::lock_guard<std::mutex> rl(kv.second->resLock);
@@ -4273,48 +3992,4 @@ void TextInternals(uint64_t out[8])
 }
 #endif
 
-#ifdef CG_TEST
-// CHAOSGATE_TEXSWAP_SEED names a folder of WxH-exact|mask-hash[-fmtN][-hdK].rgba files; -hdK files hold K-times art.
-static void LoadSeed()
-{
-    wchar_t dir[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_SEED", dir, MAX_PATH);
-    if (!n || n >= MAX_PATH)
-        return;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW((std::wstring(dir) + L"\\*.rgba").c_str(), &fd);
-    if (f == INVALID_HANDLE_VALUE)
-        return;
-    do {
-        Key k{};
-        wchar_t kind[8] = L"";
-        unsigned long long hash = 0;
-        unsigned fmt = 0;
-        int got = swscanf(fd.cFileName, L"%ux%u-%5[a-z]-%16llx-fmt%u", &k.width, &k.height, kind, &hash, &fmt);
-        if (got < 4 || (wcscmp(kind, L"exact") != 0 && wcscmp(kind, L"mask") != 0))
-            continue;
-        k.match = kind[0] == L'm' ? AlphaMask : Exact;
-        k.hash = hash;
-        k.format = got == 5 ? fmt : 0;
-        uint32_t scale = 1;
-        if (const wchar_t* hd = wcsstr(fd.cFileName, L"-hd"))
-            scale = wcstoul(hd + 3, nullptr, 10);
-        std::wstring path = std::wstring(dir) + L"\\" + fd.cFileName;
-        FILE* fp = _wfopen(path.c_str(), L"rb");
-        if (!fp)
-            continue;
-        if (!k.width || !k.height || scale < 1 || scale > kMaxScale || k.width * scale > kMaxSide || k.height * scale > kMaxSide) {
-            fclose(fp);
-            continue;
-        }
-        std::vector<uint8_t> px(size_t(k.width) * scale * k.height * scale * 4);
-        size_t read = fread(px.data(), 1, px.size(), fp);
-        fclose(fp);
-        if (read == px.size() && read)
-            Add(&k, px.data(), k.width * scale, k.height * scale, 0, ToUtf8(fd.cFileName).c_str());
-    } while (FindNextFileW(f, &fd));
-    FindClose(f);
-}
-#endif
-
-} // namespace cg::texswap
+} // namespace cg::texswap::core::vk

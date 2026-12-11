@@ -8,7 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ChaosGate</AssemblyName>
     <RootNamespace>ChaosGate.Launcher</RootNamespace>
-    <Version>0.8.24</Version>
+    <Version>0.8.25</Version>
     <Product>ChaosGate</Product>
     <Description>Plugin launcher for Re-Epitaph</Description>
     <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
@@ -40,8 +40,15 @@
     <BridgeOut>..\..\bridge\ChaosGate.Bridge\bin\Release\net48\</BridgeOut>
   </PropertyGroup>
 
+  <!-- -p:ChaosGateNoDx12=1 leaves the DX12 loader out; the launcher then reports DX12 mode as needing the test version. -->
+  <PropertyGroup>
+    <Dx12LoaderProject>..\..\dx12\ChaosGate.Dx12Loader\ChaosGate.Dx12Loader.csproj</Dx12LoaderProject>
+    <Dx12LoaderOut>..\..\dx12\ChaosGate.Dx12Loader\bin\Release\net48\</Dx12LoaderOut>
+  </PropertyGroup>
+
   <Target Name="BuildBridge" BeforeTargets="BeforeBuild">
     <MSBuild Projects="$(BridgeProject)" Targets="Restore;Build" Properties="Configuration=Release" />
+    <MSBuild Condition="'$(ChaosGateNoDx12)' == ''" Projects="$(Dx12LoaderProject)" Targets="Restore;Build" Properties="Configuration=Release" />
   </Target>
 
   <Target Name="NamedExe" AfterTargets="Build">
@@ -58,6 +65,14 @@
     </ItemGroup>
     <Copy SourceFiles="@(BridgeFiles)" DestinationFolder="$(OutDir)bridge" SkipUnchangedFiles="true" />
     <Copy Condition="'$(PublishDir)' != ''" SourceFiles="@(BridgeFiles)" DestinationFolder="$(PublishDir)bridge" SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="CopyDx12Loader" AfterTargets="Build;Publish" Condition="'$(ChaosGateNoDx12)' == ''">
+    <ItemGroup>
+      <Dx12LoaderFiles Include="$(Dx12LoaderOut)ChaosGate.Dx12Loader.exe;$(Dx12LoaderOut)ChaosGate.Dx12Loader.exe.config" />
+    </ItemGroup>
+    <Copy SourceFiles="@(Dx12LoaderFiles)" DestinationFolder="$(OutDir)dx12" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(PublishDir)' != ''" SourceFiles="@(Dx12LoaderFiles)" DestinationFolder="$(PublishDir)dx12" SkipUnchangedFiles="true" />
   </Target>
 
   <ItemGroup>

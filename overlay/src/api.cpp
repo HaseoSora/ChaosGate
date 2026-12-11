@@ -10,7 +10,9 @@
 #include "memory.h"
 #include "overlay.h"
 #include "textures.h"
+#include "textures_dx12.h"
 #include "texswap.h"
+#include "texswap_dx12.h"
 #include "vkcommon.h"
 #ifdef CG_EXT
 #include "ext/ext.h"
@@ -365,30 +367,68 @@ void DrawPolyline(int32_t l, const Vec2* p, int32_t n, Vec4 col, float thickness
     d->PathStroke(U(col), thickness, closed ? ImDrawFlags_Closed : ImDrawFlags_None);
 }
 
+uint32_t TexCreate(uint32_t w, uint32_t h, const void* rgba, uint32_t stride)
+{
+    return overlay::Dx12Mode() ? textures::dx12::Create(w, h, rgba, stride) : textures::Create(w, h, rgba, stride);
+}
+uint8_t TexUpdate(uint32_t tex, const void* rgba, uint32_t stride)
+{
+    return overlay::Dx12Mode() ? textures::dx12::Update(tex, rgba, stride) : textures::Update(tex, rgba, stride);
+}
+void TexDestroy(uint32_t tex)
+{
+    if (overlay::Dx12Mode())
+        textures::dx12::Destroy(tex);
+    else
+        textures::Destroy(tex);
+}
+
 void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4 tint)
 {
-    if (const uint64_t id = textures::TexId(tex))
+    if (const uint64_t id = overlay::Dx12Mode() ? textures::dx12::TexId(tex) : textures::TexId(tex))
         L(l)->AddImage(ImTextureRef((ImTextureID)id), P(a), P(b), V(uv0), V(uv1), U(tint));
 }
 
 static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) == sizeof(texswap::Info) &&
               sizeof(TexSwapShown) == sizeof(texswap::Shown));
-int32_t TexSwapState() { return texswap::Current(); }
+int32_t TexSwapState() { return overlay::Dx12Mode() ? texswap::d3d::ApiState() : texswap::Current(); }
+// Unavailable in DX12 mode: the hooks were never installed or a fault turned texture swap off; the backend's locks may
+// stay taken after a fault, so nothing reaches it.
+static bool SwapUnavailable() { return overlay::Dx12Mode() && texswap::d3d::ApiState() == kTexSwapUnavailable; }
 uint32_t TexSwapAdd(const TexSwapKey* k, const void* rgba, uint32_t stride, const char* name)
 {
-    return k ? texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, k->width, k->height, stride, name) : 0;
+    return k && !SwapUnavailable() ? texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, k->width, k->height, stride, name) : 0;
 }
 uint32_t TexSwapAddScaled(const TexSwapKey* k, const void* rgba, uint32_t width, uint32_t height, uint32_t stride, const char* name)
 {
-    return texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, width, height, stride, name);
+    return SwapUnavailable() ? 0 : texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, width, height, stride, name);
 }
-uint8_t TexSwapInfo_(uint32_t id, TexSwapInfo* out) { return texswap::GetInfo(id, reinterpret_cast<texswap::Info*>(out)); }
-uint8_t TexSwapShown_(uint32_t id, TexSwapShown* out) { return texswap::GetShown(id, reinterpret_cast<texswap::Shown*>(out)); }
+uint8_t TexSwapEnable(uint32_t id, uint8_t on) { return SwapUnavailable() ? 0 : texswap::Enable(id, on); }
+uint8_t TexSwapInfo_(uint32_t id, TexSwapInfo* out)
+{
+    return SwapUnavailable() ? 0 : texswap::GetInfo(id, reinterpret_cast<texswap::Info*>(out));
+}
+uint8_t TexSwapShown_(uint32_t id, TexSwapShown* out)
+{
+    if (SwapUnavailable()) {
+        if (out)
+            *out = TexSwapShown{};
+        return 0;
+    }
+    return texswap::GetShown(id, reinterpret_cast<texswap::Shown*>(out));
+}
 
 static_assert(sizeof(TexTextFont) == sizeof(texswap::TextFont) && sizeof(TexTextGlyphs) == sizeof(texswap::TextGlyphSet) &&
               sizeof(TexTextStats) == sizeof(texswap::TextStats));
-uint8_t TexTextFont_(const TexTextFont* f) { return texswap::SetTextFont(reinterpret_cast<const texswap::TextFont*>(f)); }
-uint8_t TexTextGlyphs_(const TexTextGlyphs* g) { return texswap::SetTextGlyphs(reinterpret_cast<const texswap::TextGlyphSet*>(g)); }
+uint8_t TexTextFont_(const TexTextFont* f)
+{
+    return f && SwapUnavailable() ? 0 : texswap::SetTextFont(reinterpret_cast<const texswap::TextFont*>(f));
+}
+uint8_t TexTextGlyphs_(const TexTextGlyphs* g)
+{
+    return SwapUnavailable() ? 0 : texswap::SetTextGlyphs(reinterpret_cast<const texswap::TextGlyphSet*>(g));
+}
+uint8_t TexTextMode(uint32_t mode, uint32_t scale) { return mode && SwapUnavailable() ? 0 : texswap::SetTextMode(mode, scale); }
 uint8_t TexTextStats_(TexTextStats* out) { return texswap::GetTextStats(reinterpret_cast<texswap::TextStats*>(out)); }
 
 const NativeApi kTable = {
@@ -410,15 +450,16 @@ const NativeApi kTable = {
     ColorEdit4, ToggleKey, SetToggleKey, IsItemClicked, SetNextWindowFocus, BeginTooltip, EndTooltip, MousePos,
     ImageBase, AbsAddress, ResolveSig, ReadMem, ProbeMem, RootArm, RootDisarm, RootLatest, RootMaintain, TextInputActive,
     graphics::Command, graphics::State, UiCheckpoint, UiRecover,
-    textures::Create, textures::Update, textures::Destroy, DrawImage,
+    TexCreate, TexUpdate, TexDestroy, DrawImage,
     DrawPolygon, DrawPolyline,
 #ifdef CG_EXT
     reinterpret_cast<void*>(&ext::CallBuffered),
 #endif
-    TexSwapState, TexSwapAdd, texswap::Remove, texswap::Enable, TexSwapInfo_,
+    TexSwapState, TexSwapAdd, texswap::Remove, TexSwapEnable, TexSwapInfo_,
     TexSwapAddScaled,
     TexSwapShown_,
-    TexTextFont_, TexTextGlyphs_, texswap::SetTextMode, TexTextStats_,
+    TexTextFont_, TexTextGlyphs_, TexTextMode, TexTextStats_,
+    memory::CompareExchange,
 };
 
 } // namespace
@@ -435,6 +476,8 @@ extern "C" __declspec(dllexport) uint32_t cg_test_texswap_add(const cg::api::Tex
     return key ? cg::texswap::Add(reinterpret_cast<const cg::texswap::Key*>(key), rgba, width, height, 0, name) : 0;
 }
 extern "C" __declspec(dllexport) void cg_test_texswap_remove(uint32_t id) { cg::texswap::Remove(id); }
+extern "C" __declspec(dllexport) int32_t cg_test_texswap_state() { return cg::api::TexSwapState(); }
+extern "C" __declspec(dllexport) uint8_t cg_test_texswap_info(uint32_t id, cg::api::TexSwapInfo* out) { return cg::api::TexSwapInfo_(id, out); }
 extern "C" __declspec(dllexport) uint8_t cg_test_texswap_enable(uint32_t id, uint8_t on) { return cg::texswap::Enable(id, on); }
 extern "C" __declspec(dllexport) uint8_t cg_test_texswap_shown(uint32_t id, cg::api::TexSwapShown* out)
 {
@@ -453,5 +496,6 @@ extern "C" __declspec(dllexport) uint8_t cg_test_text_stats(cg::api::TexTextStat
 {
     return cg::texswap::GetTextStats(reinterpret_cast<cg::texswap::TextStats*>(out));
 }
-extern "C" __declspec(dllexport) void cg_test_text_internals(uint64_t out[8]) { cg::texswap::TextInternals(out); }
+extern "C" __declspec(dllexport) void cg_test_text_internals(uint64_t out[12]) { cg::texswap::TextInternals(out); }
+extern "C" __declspec(dllexport) uint8_t cg_test_dx12_remove_device() { return cg::texswap::d3d::TestRemoveDevice(); }
 #endif

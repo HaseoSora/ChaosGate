@@ -16,8 +16,9 @@ public enum TextureMatch
     AlphaMask = 1,
 }
 
-/// <summary>State of the overlay's upload hooks, fixed when the game starts.</summary>
-public enum TextureSwapState { Off = 0, LogOnly = 1, On = 2, OnWithLog = 3 }
+/// <summary>State of the overlay's upload hooks. Unavailable: the DX12 hooks could not be installed, or texture swap
+/// turned off after a fault; it can become Unavailable during a session and then stays so until the game closes.</summary>
+public enum TextureSwapState { Unavailable = -1, Off = 0, LogOnly = 1, On = 2, OnWithLog = 3 }
 
 /// <summary>What the game shows for a swap now (API level 11). Scale: 0 hidden, 1 at the texture's size, k through a
 /// k-times image. NoHd: a later start would not show it in HD either. OtherShown: another swap wins the texture.</summary>

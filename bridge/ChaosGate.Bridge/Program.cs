@@ -99,7 +99,8 @@ public sealed class Worker : MarshalByRefObject
                 Out("ERROR This version of the official launcher is not supported yet (sha256 " + hash.Substring(0, 12) + "). Use the official launcher.");
                 return Program.Unsupported;
             }
-            _official = Assembly.LoadFrom(exe);
+            // The official launcher comes from a download, so it may carry a zone mark that LoadFrom refuses (0x80131515); its hash is checked above.
+            _official = Assembly.UnsafeLoadFrom(exe);
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             SetStatic(T("LauncherConfig"), "FilePath", Path.Combine(root, "Data", "launcher.json"));
 
@@ -138,6 +139,7 @@ public sealed class Worker : MarshalByRefObject
         "bc7e7684b22856102e69582610e8be6611b2ecf9fe578038eeaec421b60c633a", // 0.1.16.0
         "3360cb7b38971e826cefbab870b2893920058060bf345df728830e55c5196d44", // 0.1.20.0
         "b3e8b94a6f5bbb07add36f5f3fffe097edb2a335497d726a8b82191c95d73b8c", // 0.1.21.0
+        "3409afde31a41950dde863a703679cf725f5c041b6b1c4000b3ce502345562c0", // 0.1.22.0
     };
 
     // Same rule as the launcher's InstallLocator; the hash allowlist still decides support.

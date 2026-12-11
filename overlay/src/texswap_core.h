@@ -1,0 +1,262 @@
+#pragma once
+// Backend-neutral part of texture swap: config, registry, hashing, logging and the text config.
+// Formats are VkFormat numbers on both renderers; the DX12 backend maps DXGI formats to them.
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "texswap.h"
+#include "textpage.h"
+
+namespace cg::texswap::core {
+
+constexpr uint32_t kMaxSide = 2048;
+constexpr size_t kMaxRegistryBytes = size_t(64) << 20;
+// Pixels of remembered game uploads, kept so a live change can be undone.
+constexpr size_t kMaxLiveBytes = size_t(64) << 20;
+constexpr int kMaxLogLines = 512;
+constexpr int kMaxSwapLogs = 64;
+constexpr uint32_t kMaxDumps = 64;
+constexpr uint32_t kMaxDumpSide = 512;
+// Log hashing stops at UI-atlas sizes; a 2048x2048 BAR read stalls the recording thread for ~50 ms.
+constexpr uint32_t kMaxLogSide = 512;
+// An image uploaded more often than this is treated as streamed and no longer hashed for the log.
+constexpr uint32_t kStreamedAfter = 8;
+// Repeat uploads of one content are logged this many times, to show when the game re-uploads it.
+constexpr uint32_t kRepeatLogs = 16;
+constexpr uint32_t kDistinctPerWidth = 32;
+// Swap mode stops hashing an image after this many size-matching uploads that matched no key.
+constexpr uint32_t kMaxMisses = 4;
+constexpr size_t kMaxHashBytes = size_t(16) << 20;
+constexpr uint32_t kMinScale = 2, kMaxScale = 8;
+// An HD image is refreshed after its view exists (the game re-uploads other content) at most this often.
+constexpr uint32_t kMaxReuploads = 4;
+constexpr size_t kMaxPromoteKeys = 16;
+// Pump passes a live write may wait for its image to settle before it is given up.
+constexpr uint32_t kMaxLiveWaits = 2000;
+// Shown id of a live image whose recorded upload has not been submitted yet.
+constexpr uint32_t kShownUnknown = UINT32_MAX;
+constexpr size_t kMaxPrefixes = 4096, kMaxPrefixKeys = 16;
+
+// Text pages: time a submit interval may spend on them. Pages past it start as an upscale made on the GPU (Vulkan) and
+// are sharpened by a later sweep; rewrites wait for a later submit.
+constexpr int64_t kTextFrameBudgetUs = 4000;
+// Without the GPU upscale a page past the budget is read and upscaled on the CPU up to this cap, and stays as drawn past it.
+constexpr int64_t kTextFrameCapUs = 32000;
+// Host-cached ring the GPU copies new pages' staged pixels into, decoded a submit or two later.
+constexpr uint64_t kReadbackBytes = uint64_t(8) << 20;
+constexpr uint64_t kRingBytes = uint64_t(16) << 20;
+// Staging rings: the first is kept, extra ones absorb bursts and are freed when idle.
+constexpr uint32_t kMaxRings = 4;
+constexpr ULONGLONG kIdleMs = 30000, kTrimEveryMs = 2000;
+constexpr uint32_t kMaxTextSlots = 8;
+constexpr uint64_t kPoolBlockTarget = uint64_t(8) << 20;
+constexpr uint64_t kPoolMaxBytes = uint64_t(256) << 20;
+constexpr size_t kTextLevelBytes = size_t(32) << 20;
+constexpr size_t kMaxGlyphBytes = size_t(64) << 20;
+constexpr uint32_t kMaxRewritesPerSubmit = 48;
+constexpr uint64_t kRingAlign = 256;
+
+constexpr uint64_t kFnvOffset = 0xCBF29CE484222325ull;
+constexpr uint64_t kFnvPrime = 0x100000001B3ull;
+
+// VkFormat numbers used by keys and logs on both renderers.
+constexpr uint32_t kFmtRgba8 = 37, kFmtRgba8Srgb = 43, kFmtBgra8 = 44, kFmtBgra8Srgb = 50;
+
+// A key the layer prepares at its upload whether or not an entry exists: scale >= 2 promotes it to HD with the game's
+// pixels upscaled, scale 1 only remembers it for live changes.
+struct PromoteKey {
+    Key key;
+    uint32_t scale;
+};
+
+struct Config {
+    bool enabled = true;
+    bool log = false;
+    uint32_t dump = 0;
+    uint32_t dumpMin = 0;
+    bool forceNonCoherent = false, textHazard = false, tight = false, fault = false, noGpuFirst = false,
+         keepDevice = false, loseGpu = false;
+    // Microseconds per 64 KB added to each CPU read of staged text pages, as on uncached BAR staging.
+    uint32_t slowReadUs = 0;
+    std::vector<PromoteKey> promote;
+};
+
+extern Config g_cfg;
+extern std::atomic<int32_t> g_state;
+void EnsureConfig();
+
+// Set when a backend's guarded code faulted: locks it held may stay taken, so API calls stop waiting on them.
+extern std::atomic<bool> g_backendFailed;
+// Set before a backend runs guarded code that takes g_regLock; until then registry calls block as usual.
+extern std::atomic<bool> g_backendGuarded;
+// Wait step i of a try-lock loop: spins, then yields, then sleeps about 100 us.
+void Backoff(uint32_t i);
+
+#ifdef CG_TEST
+inline uint64_t RingBytes() { return g_cfg.tight ? kRingBytes / 2 : kRingBytes; }
+inline ULONGLONG IdleMs() { return g_cfg.tight ? 400 : kIdleMs; }
+inline ULONGLONG TrimEveryMs() { return g_cfg.tight ? 50 : kTrimEveryMs; }
+inline uint32_t MaxTextSlots() { return g_cfg.tight ? 1 : kMaxTextSlots; }
+inline int64_t TextBudgetUs() { return g_cfg.tight ? 500 : kTextFrameBudgetUs; }
+inline uint64_t ReadbackBytes() { return g_cfg.tight ? kReadbackBytes / 8 : kReadbackBytes; }
+void SlowRead(size_t bytes);
+#else
+constexpr uint64_t RingBytes() { return kRingBytes; }
+constexpr ULONGLONG IdleMs() { return kIdleMs; }
+constexpr ULONGLONG TrimEveryMs() { return kTrimEveryMs; }
+constexpr uint32_t MaxTextSlots() { return kMaxTextSlots; }
+constexpr int64_t TextBudgetUs() { return kTextFrameBudgetUs; }
+constexpr uint64_t ReadbackBytes() { return kReadbackBytes; }
+inline void SlowRead(size_t) {}
+#endif
+
+struct Entry {
+    uint32_t id = 0;
+    Key key{};
+    uint32_t artW = 0, artH = 0, scale = 1;
+    std::vector<uint8_t> rgba;
+    std::string name;
+    bool enabled = true;
+    uint64_t hits = 0;
+    uint32_t lastFormat = 0;
+};
+
+extern std::mutex g_regLock;
+// Takes g_regLock into lk; false when a backend failed while waiting.
+bool LockRegistry(std::unique_lock<std::mutex>& lk);
+extern std::vector<std::unique_ptr<Entry>> g_entries;
+extern std::atomic<uint32_t> g_regCount;
+// Bumped on every registry change; each device brings its live images in line at its next submit.
+extern std::atomic<uint64_t> g_regGen;
+extern std::atomic<size_t> g_liveBytes;
+// Exact key hash -> {prefix bytes, hash state after them}, learned when an upload matched the key. Under g_regLock.
+// A different state proves different content, so the filter can only turn away uploads that would not match.
+extern std::unordered_map<uint64_t, std::pair<size_t, uint64_t>> g_prefixes;
+
+extern std::mutex g_logLock;
+extern std::atomic<bool> g_logFull;
+extern uint32_t g_dumps;
+extern std::atomic<int> g_swapLogs;
+extern std::atomic<uint64_t> g_uploads, g_replaced;
+extern std::atomic<uint64_t> g_promoted, g_hdFreed, g_liveWrites;
+
+// Text config, replaced as a whole under g_textLock; readers keep their snapshot.
+struct TextCfg {
+    uint64_t gen = 0;
+    // Changes with mode, font or glyphs, not with the scale: pages composed with an older look are rewritten.
+    uint64_t look = 0;
+    uint32_t mode = TextOff, k = 2;
+    std::shared_ptr<const textpage::Font> font;
+    std::shared_ptr<const textpage::Glyphs> glyphs;
+};
+extern std::mutex g_textLock;
+// Mode is not off and a font is set: uploads 128 wide are checked.
+extern std::atomic<bool> g_textActive;
+extern std::atomic<uint64_t> g_textGen, g_textLook;
+
+// Counters for TextStats and the once-a-minute log line. Never strings: pages hold chat and login names.
+struct TextCounters {
+    std::atomic<uint64_t> seen{0}, text{0}, notText{0}, promoted{0}, shared{0}, vanilla{0}, glyphs{0}, unknown{0}, rewrites{0},
+        freed{0}, budget{0}, blank{0}, quick{0}, gpuFirst{0}, gpuLost{0}, gpuSaved{0};
+    std::atomic<uint64_t> ringBytes{0}, ringFull{0}, blockAllocs{0}, blockFrees{0}, slotWaits{0}, deferred{0};
+    std::atomic<int64_t> slowestUs{0};
+    // Per-minute maxima (us) of the phases of a new page, and of the GPU allocations made for pages.
+    std::atomic<uint64_t> minuteSlowestUs{0}, readUs{0}, composeUs{0}, slotUs{0}, imageUs{0}, pumpUs{0}, allocUs{0}, rescueUs{0};
+    std::atomic<uint64_t> ringInits{0}, slotAdds{0};
+    // Session maximum of the time one submit interval spent on text pages (us).
+    std::atomic<uint64_t> intervalUs{0};
+};
+extern TextCounters g_tc;
+
+std::shared_ptr<const TextCfg> TextSnapshot();
+
+uint64_t Fnv(uint64_t h, const void* data, size_t n);
+// Counts sightings of a key; returns the count when this one may be logged (within maxRepeats and the line budget), else 0.
+// width != 0 caps distinct contents per width: the client uploads every text string as its own 128-wide texture.
+uint32_t Sighting(uint64_t key, uint32_t maxRepeats, uint32_t width = 0);
+bool FirstSighting(uint64_t key);
+// Whether a new content of this width could still be logged; checked before any copy or hash.
+bool WidthOpen(uint32_t width);
+uint64_t MaskHash(const uint8_t* p, size_t n);
+// *prefixState is the exact hash's state after the first `prefix` bytes.
+void HashCopy(const uint8_t* p, size_t n, size_t prefix, bool alphaMask, uint64_t* exact, uint64_t* mask, uint64_t* prefixState);
+// Bytes of an upload hashed before the prefix filter decides; whole rows.
+size_t PrefixBytes(size_t rowBytes, uint32_t h);
+int64_t MicrosSince(const LARGE_INTEGER& t0);
+
+uint32_t BytesPerTexel(uint32_t vkFormat);
+bool IsRgba8(uint32_t f);
+bool IsBgra8(uint32_t f);
+bool FormatAccepts(uint32_t keyFormat, uint32_t f);
+bool KeyMatches(const Key& k, uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask);
+// Called with g_regLock held. The first enabled entry for this content, which is what the texture should show.
+Entry* Desired(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask);
+uint32_t PromoteScale(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask);
+void Dump(const uint8_t* bytes, size_t n, uint32_t w, uint32_t h, uint32_t f, uint64_t exact);
+void Skip(const char* why, uint32_t w, uint32_t h, uint32_t f, uint32_t regions);
+
+// Which hashes an upload of this size and format needs, and the learned prefix states of its exact keys.
+struct Wants {
+    bool exact = false, mask = false;
+    // Every exact key of this size has a learned prefix state of prefixBytes.
+    bool prefixKnown = true;
+    size_t prefixCount = 0;
+    uint64_t prefixStates[kMaxPrefixKeys];
+};
+// Called with g_regLock held.
+void CollectWants(uint32_t w, uint32_t h, uint32_t f, size_t prefixBytes, Wants* out);
+// Called with g_regLock held, t_copy holding `bytes` of the upload. Computes the mask hash when a key needs it, learns
+// prefixes of matching exact keys, and returns whether any entry or promote key matched.
+struct MatchResult {
+    Entry* hit = nullptr;
+    uint32_t promoteScale = 0;
+    bool matched = false;
+};
+MatchResult MatchLocked(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t* mask, bool maskDone, size_t bytes,
+                        size_t prefixBytes, uint64_t prefixState);
+// Logs a hashed upload for the log mode, and dumps it within the dump budget.
+void LogUpload(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask, size_t pitch, uint32_t memFlags, long long us,
+               const void* image, uint32_t uploads, size_t bytes, uint32_t bpp);
+
+extern thread_local std::vector<uint8_t> t_copy;
+extern thread_local std::vector<uint8_t> t_base;
+// Writes src (sw x sh RGBA8) into dst (dw x dh at pitch), scaled by a whole factor either way: nearest when enlarging,
+// an alpha-weighted box average when shrinking. Rows are built in cached memory first; dst may be write-combined.
+bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb);
+
+void HdNote(const char* what, const char* why, uint32_t w, uint32_t h);
+void TextNote(const char* why);
+void TextLogTick();
+// Called with no lock held, after the text config changed.
+void MaybePrewarm();
+#ifdef CG_TEST
+void LoadSeed();
+#endif
+
+// Implemented by each backend; called by the shared API.
+namespace vk {
+// Called with g_regLock held.
+void AddShown(const Entry& e, Shown* out);
+void TextTotals(uint32_t* alive, uint32_t* hdKb);
+void Prewarm(uint32_t k);
+#ifdef CG_TEST
+void TextInternals(uint64_t out[12]);
+#endif
+} // namespace vk
+namespace dx {
+void AddShown(const Entry& e, Shown* out);
+void TextTotals(uint32_t* alive, uint32_t* hdKb);
+void Prewarm(uint32_t k);
+#ifdef CG_TEST
+void TextInternals(uint64_t out[12]);
+#endif
+} // namespace dx
+
+} // namespace cg::texswap::core

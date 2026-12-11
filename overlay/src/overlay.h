@@ -28,6 +28,40 @@ struct FrameTarget {
 VkSemaphore RenderFrame(const FrameTarget& target, const std::function<VkSemaphore(ImDrawData*)>& submit);
 void OnDeviceDestroyed(void* deviceKey);
 bool Disabled();
+// log false: the caller may be inside Log (a fault there leaves its lock taken).
+void Disable(const char* why, bool log = true);
+
+// DX12 path (dx12.cpp). Bind, BeforeBuild, NewFrame and AfterRender run with both render locks held;
+// Submit runs with the render lock only, like the Vulkan submit.
+struct Dx12Frame {
+    HWND hwnd;
+    uint32_t width, height, buffers;
+    const char* format;
+    const char* swapchain;
+    const char* featureLevel;
+    bool linear;
+};
+
+class Dx12Renderer {
+public:
+    virtual bool Bind() = 0;
+    virtual void BeforeBuild() = 0;
+    virtual void NewFrame() = 0;
+    virtual void AfterRender() = 0;
+    virtual bool Submit(ImDrawData* dd) = 0;
+
+protected:
+    ~Dx12Renderer() = default;
+};
+
+bool RenderFrameDx12(const Dx12Frame& frame, Dx12Renderer& renderer);
+// Both render locks, outside a frame.
+void WithRenderLocks(const std::function<void()>& fn);
+// Render locks held. The DX12 backend's shutdown also frees the Win32 backend's main viewport data.
+bool ResetWindowBackend();
+// Set once before the first DX12 frame; outside windows stay off in this mode.
+void SetDx12Mode();
+bool Dx12Mode();
 
 // Host state for the plugin API (api.cpp).
 HWND Hwnd();

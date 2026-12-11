@@ -22,6 +22,8 @@ struct Stats {
 extern Stats stats;
 
 void Log(const char* fmt, ...);
+// True on a thread that is inside Log, or faulted there.
+bool InLog();
 std::wstring HomeDir();
 std::string ToUtf8(const std::wstring& w);
 

@@ -57,7 +57,7 @@ enum TextModeValue : uint32_t { TextOff = 0, TextCount = 1, TextUpscale = 2, Tex
 
 // Glyph cells hold 4bpp levels, one byte per pixel, top row first: half 7x16, full 14x16 per glyph.
 // palette: texel value of each level as the page holds it, RGBA byte order.
-// halfLen and fullLen (bytes behind half and full) were appended later; size tells whether they are present.
+// halfLen and fullLen (bytes behind half and full) are optional; size tells whether they are present.
 struct TextFont {
     uint32_t size;
     uint32_t palette[16];
@@ -92,8 +92,10 @@ uint8_t SetTextGlyphs(const TextGlyphSet* glyphs);
 uint8_t SetTextMode(uint32_t mode, uint32_t scale);
 uint8_t GetTextStats(TextStats* out);
 #ifdef CG_TEST
-// Bytes staged, ring-full refusals, pool blocks allocated and freed, slot waits, deferred rewrites, live rings, slots.
-void TextInternals(uint64_t out[8]);
+// Bytes staged, ring-full refusals, pool blocks allocated and freed, slot waits, deferred rewrites, live rings, slots,
+// GPU first writes, GPU first writes not sent, most time one submit interval spent on text pages (us), GPU first writes not
+// sent whose pages were read on the CPU instead.
+void TextInternals(uint64_t out[12]);
 #endif
 
 // Layer side.

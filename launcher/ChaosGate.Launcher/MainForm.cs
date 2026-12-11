@@ -781,6 +781,7 @@ public sealed class MainForm : Form
                 return false;
             default:
                 SetBusy(false, what + ": " + (r.Error ?? "unknown error"));
+                Program.Log("bridge: " + what + ": " + System.Text.RegularExpressions.Regex.Replace(r.Error ?? "unknown error", @"'[^']*[\\/]([^'\\/]+)'", "'$1'"));
                 return false;
         }
     }
@@ -905,10 +906,12 @@ public sealed class MainForm : Form
         var backend = i.Backend.Length == 0 ? "auto" : i.Backend;
         if (i.State == ClientState.Missing)
             _rendererRow.Set("-", Level.Off);
+        else if (i.IsDx12)
+            _rendererRow.Set("DX12 (test)", Level.Info, "The overlay loads after the game window opens. Menu skins and HD text need Vulkan.");
         else if (i.BackendSupportsOverlay)
             _rendererRow.Set(backend, Level.Good);
         else
-            _rendererRow.Set($"{backend}. The overlay needs Auto or Vulkan.", Level.Warn);
+            _rendererRow.Set($"{backend}. The overlay needs Auto, Vulkan or DX12.", Level.Warn);
 
         _rootBox.Text = i.Root;
         UpdateOverlayLine();
@@ -980,8 +983,12 @@ public sealed class MainForm : Form
             _overlayRow.Set("Overlay files missing in the ChaosGate folder", Level.Bad);
         else if (!_install.BackendSupportsOverlay)
             _overlayRow.Set("Won't load with this renderer", Level.Warn);
+        else if (_install.IsDx12 && !Dx12Loader.Available)
+            _overlayRow.Set("DX12 mode needs the test version.", Level.Warn);
         else if (OverlayBlock() is { } block)
             _overlayRow.Set(OverlayOffText(block), Level.Warn);
+        else if (_install.IsDx12)
+            _overlayRow.Set($"Ready (DX12 test). {ToggleKeyName()} opens it in game.", Level.Good);
         else
             _overlayRow.Set($"Ready. {ToggleKeyName()} opens it in game.", Level.Good);
     }
@@ -1151,25 +1158,65 @@ public sealed class MainForm : Form
             UpdateGameLine();
             return;
         }
-        var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && install.BackendSupportsOverlay;
+        var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && install.BackendSupportsOverlay
+                     && (!install.IsDx12 || Dx12Loader.Available);
         var block = wanted ? OverlayBlock() : null;
         var overlay = wanted && block == null;
         var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists;
+        var dx12 = overlay && install.IsDx12;
+        var facts = StartDiagnostics.Collect(install);
+        var warning = overlay && !dx12 ? StartDiagnostics.Warning(facts) : null;
+        var envSet = new List<string>();
+        var overlayState = overlay ? (dx12 ? "on (dx12)" : "on (vulkan layer)")
+                           : !_overlayCheck.Checked ? "off (setting)"
+                           : !GameLauncher.OverlayFilesPresent ? "off (files missing)"
+                           : !install.BackendSupportsOverlay ? "off (renderer)"
+                           : install.IsDx12 && !Dx12Loader.Available ? "off (dx12 loader missing)"
+                           : "off (client blocked)";
         try
         {
-            if (direct)
-                GameLauncher.StartDirect(install, overlay, autoLogin, official).Dispose();
-            else
+            var startedUtc = DateTime.UtcNow;
+            Task<InjectResult>? inject = null;
+            try
             {
-                // The client starts later from the official launcher, so PLAY waits for it.
-                _startingVia = GameLauncher.StartThroughOfficialLauncher(install, overlay, autoLogin);
-                _startingUntil = DateTime.UtcNow + TimeSpan.FromSeconds(45);
-                _starting = true;
+                if (direct)
+                {
+                    using var game = GameLauncher.StartDirect(install, overlay, autoLogin, official, facts.LoaderOld, envSet);
+                    if (dx12)
+                        inject = GameLauncher.InjectDx12Async(install, game.Id, startedUtc);
+                }
+                else
+                {
+                    // The client starts later from the official launcher, so PLAY waits for it.
+                    _startingVia = GameLauncher.StartThroughOfficialLauncher(install, overlay, autoLogin, facts.LoaderOld, envSet);
+                    _startingUntil = DateTime.UtcNow + TimeSpan.FromSeconds(45);
+                    _starting = true;
+                    if (dx12)
+                        inject = GameLauncher.InjectDx12Async(install, null, startedUtc);
+                }
+            }
+            finally
+            {
+                Program.Log(StartDiagnostics.Describe(facts, direct, install.Backend, overlayState, envSet, StartDiagnostics.InheritedLoaderVariables()));
             }
             SetStatus((note != null ? note + " " : "") + (direct ? "Game started" : "Official launcher started") + (overlay ? " with the overlay." : " without the overlay.")
-                      + (block != null ? " " + OverlayOffText(block) : ""));
+                      + (block != null ? " " + OverlayOffText(block) : "") + (warning != null ? " " + warning : "")
+                      + (inject != null ? " Loading the DX12 overlay..." : ""));
             if (block != null)
                 Program.Log($"overlay off for client {install.ClientVersion}: {block.Reason}");
+            if (inject != null)
+            {
+                var result = await inject;
+                Program.Log(result.Log);
+                if (IsDisposed)
+                    return;
+                SetStatus(result.Status);
+                if (!result.Ok)
+                {
+                    UpdateGameLine();
+                    return;
+                }
+            }
             if (_closeCheck.Checked)
             {
                 Close();
@@ -1179,8 +1226,10 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             Program.Log("launch: " + ex.Message);
-            SetStatus(ex.Message);
-            MessageBox.Show(this, ex.Message, "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            // ERROR_ELEVATION_REQUIRED: the client or the official launcher is marked to run as administrator.
+            var text = ex is System.ComponentModel.Win32Exception { NativeErrorCode: 740 } ? StartDiagnostics.AdminText : ex.Message;
+            SetStatus(text);
+            MessageBox.Show(this, text, "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         UpdateGameLine();
     }

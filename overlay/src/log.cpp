@@ -78,8 +78,19 @@ std::string ToUtf8(const std::wstring& w)
     return s;
 }
 
+namespace {
+thread_local bool t_inLog = false;
+struct InLogScope {
+    InLogScope() { t_inLog = true; }
+    ~InLogScope() { t_inLog = false; }
+};
+} // namespace
+
+bool InLog() { return t_inLog; }
+
 void Log(const char* fmt, ...)
 {
+    InLogScope scope;
     std::lock_guard<std::mutex> lk(g_logLock);
     if (!g_log && !g_logTried) {
         g_logTried = true;

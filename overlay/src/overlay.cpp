@@ -35,6 +35,7 @@ std::atomic<bool> g_wantMouse{false};
 std::atomic<bool> g_wantKeyboard{false};
 std::atomic<bool> g_visible{false};
 std::atomic<bool> g_disabled{false};
+std::atomic<bool> g_dx12{false};
 
 bool g_context = false;
 HWND g_hwnd = nullptr;
@@ -119,9 +120,8 @@ bool IsSrgb(VkFormat f)
 }
 
 // ImGui colours are authored in sRGB; an sRGB swapchain expects linear values and re-encodes them.
-void MatchStyleToFormat(VkFormat f)
+void MatchStyle(bool want)
 {
-    const bool want = IsSrgb(f);
     if (want == g_styleLinear)
         return;
     const float e = want ? 2.2f : 1.0f / 2.2f;
@@ -138,12 +138,6 @@ struct FrameScope {
     ~FrameScope() { t_inFrame = false; }
 };
 
-void Disable(const char* why)
-{
-    if (!g_disabled.exchange(true))
-        Log("overlay disabled: %s", why);
-}
-
 void CheckVk(VkResult r)
 {
     if (r != VK_SUCCESS)
@@ -154,7 +148,10 @@ void ReadClientInfo()
 {
     wchar_t path[MAX_PATH * 2];
     DWORD n = GetModuleFileNameW(nullptr, path, (DWORD)(sizeof(path) / sizeof(path[0])));
-    g_clientPath = ToUtf8(std::wstring(path, n));
+    // File name only: the full path can hold the Windows user name.
+    std::wstring full(path, n);
+    const size_t slash = full.find_last_of(L"\\/");
+    g_clientPath = ToUtf8(slash == std::wstring::npos ? full : full.substr(slash + 1));
     DWORD handle = 0;
     DWORD size = GetFileVersionInfoSizeW(path, &handle);
     if (!size)
@@ -187,7 +184,7 @@ void ReadConfig()
     wchar_t autoLogin[8] = L"";
     GetEnvironmentVariableW(L"CHAOSGATE_AUTO_LOGIN", autoLogin, 8);
     g_autoLogin = autoLogin[0] == L'1';
-    g_viewports = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
+    g_viewports = !g_dx12 && GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
 }
 
 // The ini is parsed again only when its write time or size changed.
@@ -468,6 +465,18 @@ void KeepGameInFront()
     }
 }
 
+bool InitWin32(HWND hwnd)
+{
+    if (!ImGui_ImplWin32_Init(hwnd))
+        return false;
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    g_platformUpdateWindow = pio.Platform_UpdateWindow;
+    pio.Platform_ShowWindow = &ShowWithoutFocus;
+    pio.Platform_UpdateWindow = &UpdateWithoutFocus;
+    pio.Platform_SetWindowFocus = &SetFocusNowhere;
+    return true;
+}
+
 bool BindWindow(HWND hwnd)
 {
     if (hwnd == g_hwnd)
@@ -479,15 +488,8 @@ bool BindWindow(HWND hwnd)
         g_hwnd = nullptr;
         g_origProc = nullptr;
     }
-    if (!ImGui_ImplWin32_Init(hwnd))
+    if (!InitWin32(hwnd))
         return false;
-    {
-        ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
-        g_platformUpdateWindow = pio.Platform_UpdateWindow;
-        pio.Platform_ShowWindow = &ShowWithoutFocus;
-        pio.Platform_UpdateWindow = &UpdateWithoutFocus;
-        pio.Platform_SetWindowFocus = &SetFocusNowhere;
-    }
     g_origProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
     g_hwnd = hwnd;
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&HookWndProc);
@@ -548,7 +550,14 @@ bool BindBackend(const FrameTarget& t)
     return true;
 }
 
-void DrawUi(const FrameTarget& t)
+struct FrameInfo {
+    uint32_t width, height, images;
+    int format;
+    uint32_t apiVersion;
+    const Dx12Frame* dx12;
+};
+
+void DrawUi(const FrameInfo& t)
 {
     const double now = ImGui::GetTime();
     if (g_shownAt < 0.0)
@@ -605,14 +614,20 @@ void DrawUi(const FrameTarget& t)
             row("Frame rate", "%.1f fps (%.2f ms)", io.Framerate, io.Framerate > 0 ? 1000.0f / io.Framerate : 0.0f);
             row("Presents", "%llu (overlay drew %llu)", (unsigned long long)stats.presents.load(),
                 (unsigned long long)stats.overlayFrames.load());
-            row("Swapchain", "%ux%u, format %d, %u images, %s", t.width, t.height, (int)t.format, t.imageCount,
-                stats.presentMode.load());
+            if (t.dx12)
+                row("Swapchain", "%ux%u, %s, %u buffers, %s", t.width, t.height, t.dx12->format, t.images, t.dx12->swapchain);
+            else
+                row("Swapchain", "%ux%u, format %d, %u images, %s", t.width, t.height, t.format, t.images,
+                    stats.presentMode.load());
             row("Swapchains made", "%u", stats.swapchainsCreated.load());
             row("Window", "%.0fx%.0f", io.DisplaySize.x, io.DisplaySize.y);
             row("GPU", "%s", stats.gpuName);
-            row("Vulkan", "device %u.%u.%u, instance %u.%u", VK_API_VERSION_MAJOR(stats.deviceApi),
-                VK_API_VERSION_MINOR(stats.deviceApi), VK_API_VERSION_PATCH(stats.deviceApi),
-                VK_API_VERSION_MAJOR(t.apiVersion), VK_API_VERSION_MINOR(t.apiVersion));
+            if (t.dx12)
+                row("Renderer", "DX12 (test), feature level %s", t.dx12->featureLevel);
+            else
+                row("Vulkan", "device %u.%u.%u, instance %u.%u", VK_API_VERSION_MAJOR(stats.deviceApi),
+                    VK_API_VERSION_MINOR(stats.deviceApi), VK_API_VERSION_PATCH(stats.deviceApi),
+                    VK_API_VERSION_MAJOR(t.apiVersion), VK_API_VERSION_MINOR(t.apiVersion));
             row("Text input", "%s", g_textInput < 0 ? "unknown (renders off the window thread)" : g_textInput ? "on" : "off");
             row("Framework", "%s", host::Status());
             row("Client", "%s", g_clientVersion.empty() ? "?" : g_clientVersion.c_str());
@@ -622,10 +637,10 @@ void DrawUi(const FrameTarget& t)
         ImGui::Separator();
         ImGui::Checkbox("Show the ImGui demo window", &g_showDemo);
         if (ImGui::Button("Write diagnostics to the log")) {
-            Log("diagnostics: fps=%.1f presents=%llu swap=%ux%u fmt=%d images=%u mode=%s window=%.0fx%.0f gpu=\"%s\" client=%s base=%p",
-                io.Framerate, (unsigned long long)stats.presents.load(), t.width, t.height, (int)t.format, t.imageCount,
+            Log("diagnostics: fps=%.1f presents=%llu swap=%ux%u fmt=%d images=%u mode=%s window=%.0fx%.0f gpu=\"%s\" client=%s base=%p%s",
+                io.Framerate, (unsigned long long)stats.presents.load(), t.width, t.height, t.format, t.images,
                 stats.presentMode.load(), io.DisplaySize.x, io.DisplaySize.y, stats.gpuName, g_clientVersion.c_str(),
-                (void*)GetModuleHandleW(nullptr));
+                (void*)GetModuleHandleW(nullptr), t.dx12 ? " renderer=dx12" : "");
         }
     }
     ImGui::End();
@@ -657,39 +672,15 @@ void AtlasStress()
 }
 #endif
 
-} // namespace
-
-bool Disabled() { return g_disabled; }
-HWND Hwnd() { return g_hwnd; }
-uint32_t WindowThread() { return g_windowThread; }
-const char* ClientVersion() { return g_clientVersion.c_str(); }
-bool MenuOpen() { return g_visible; }
-void SetMenuOpen(bool open) { g_visible = open; }
-bool DiagnosticsOpen() { return g_diagnostics; }
-void SetDiagnosticsOpen(bool open) { g_diagnostics = open; }
-bool StyleLinear() { return g_styleLinear; }
-ImFont* Font(int index) { return index >= 0 && index < 3 && g_fonts[index] ? g_fonts[index] : g_fonts[0]; }
-int TextInput() { return g_textInput; }
-unsigned ToggleKey() { return g_toggleKey; }
-void SetToggleKey(unsigned vk)
-{
-    if (vk == 0 || vk > 254 || vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE)
-        return;
-    g_toggleKey = (UINT)vk;
-    wchar_t v[16];
-    swprintf(v, 16, L"0x%02X", vk);
-    WritePrivateProfileStringW(L"overlay", L"toggle_key", v, (HomeDir() + L"\\overlay.ini").c_str());
-    Log("toggle key set to 0x%02X", vk);
-}
-
-VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(ImDrawData*)>& submit)
+template <class Ops, class Submit>
+void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
 {
     const int64_t frameStart = perf::Now();
     std::lock_guard<std::mutex> renderLock(g_render);
     PostHeldFocusLoss();
     FrameScope scope;
     if (g_disabled)
-        return VK_NULL_HANDLE;
+        return;
 
     ImDrawData* dd = nullptr;
     uint64_t platformUs = 0;
@@ -697,24 +688,22 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
     {
         std::lock_guard<std::recursive_mutex> lk(g_imgui);
         CreateContextOnce();
-        if (!BindWindow(t.hwnd)) {
+        if (!BindWindow(hwnd)) {
             Disable("ImGui_ImplWin32_Init failed");
-            return VK_NULL_HANDLE;
+            return;
         }
-        if (!BindBackend(t)) {
-            Disable("Vulkan backend init failed");
-            return VK_NULL_HANDLE;
-        }
+        if (!ops.Bind())
+            return;
 
-        MatchStyleToFormat(t.format);
-        textures::Process(t);
+        MatchStyle(ops.Linear());
+        ops.BeforeBuild();
         ProbeTextInput();
         MaybeAutoLogin();
         ImGuiIO& vio = ImGui::GetIO();
         // ChaosGate's settings write multi_viewport; picked up within a second.
         if (ImGui::GetTime() >= g_nextViewportCheck) {
             g_nextViewportCheck = ImGui::GetTime() + 1.0;
-            const bool want = ViewportSetting();
+            const bool want = !g_dx12 && ViewportSetting();
             if (want != g_viewports) {
                 g_viewports = want;
                 if (want) {
@@ -733,11 +722,11 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
         }
         if (vio.ConfigFlags & ImGuiConfigFlags_ViewportsEnable)
             PumpViewportMessages();
-        ImGui_ImplVulkan_NewFrame();
+        ops.NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGuiIO& io = ImGui::GetIO();
         if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f)
-            io.DisplayFramebufferScale = ImVec2((float)t.width / io.DisplaySize.x, (float)t.height / io.DisplaySize.y);
+            io.DisplayFramebufferScale = ImVec2((float)info.width / io.DisplaySize.x, (float)info.height / io.DisplaySize.y);
         io.MouseDrawCursor = false;
         ImGui::NewFrame();
         // Windows that were on another screen come back into the game once the switch is off.
@@ -751,12 +740,12 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
                     ImGui::SetWindowPos(w, ImVec2(o.x + 40.0f, o.y + 40.0f));
             }
         }
-        DrawUi(t);
+        DrawUi(info);
 #ifdef CG_TEST
         AtlasStress();
 #endif
         ImGui::Render();
-        textures::ProcessImGui(t, BackendImageCount(t));
+        ops.AfterRender();
         const int64_t platformStart = perf::Now();
         // Every frame, so switching outside windows on later finds the platform frame count current.
         ImGui::UpdatePlatformWindows();
@@ -783,16 +772,112 @@ VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(Im
     perf::managed.Add(g_managedUs);
     perf::platform.Add(platformUs);
 
-    VkSemaphore s = VK_NULL_HANDLE;
     if (dd && dd->TotalVtxCount != 0 && dd->DisplaySize.x > 0.0f && dd->DisplaySize.y > 0.0f) {
         const int64_t submitStart = perf::Now();
-        s = submit(dd);
+        const bool ok = submit(dd);
         perf::submit.Add(perf::Since(submitStart));
-        if (s != VK_NULL_HANDLE)
+        if (ok)
             stats.overlayFrames++;
     }
     perf::frame.Add(perf::Since(frameStart));
+}
+
+struct VulkanOps {
+    const FrameTarget& t;
+    bool Bind()
+    {
+        if (BindBackend(t))
+            return true;
+        Disable("Vulkan backend init failed");
+        return false;
+    }
+    bool Linear() const { return IsSrgb(t.format); }
+    void BeforeBuild() { textures::Process(t); }
+    void NewFrame() { ImGui_ImplVulkan_NewFrame(); }
+    void AfterRender() { textures::ProcessImGui(t, BackendImageCount(t)); }
+};
+
+struct Dx12Ops {
+    const Dx12Frame& f;
+    Dx12Renderer& r;
+    bool Bind() { return r.Bind(); }
+    bool Linear() const { return f.linear; }
+    void BeforeBuild() { r.BeforeBuild(); }
+    void NewFrame() { r.NewFrame(); }
+    void AfterRender() { r.AfterRender(); }
+};
+
+} // namespace
+
+void Disable(const char* why, bool log)
+{
+    if (!g_disabled.exchange(true) && log)
+        Log("overlay disabled: %s", why);
+}
+
+VkSemaphore RenderFrame(const FrameTarget& t, const std::function<VkSemaphore(ImDrawData*)>& submit)
+{
+    const FrameInfo info{t.width, t.height, t.imageCount, (int)t.format, t.apiVersion, nullptr};
+    VulkanOps ops{t};
+    VkSemaphore s = VK_NULL_HANDLE;
+    RunFrame(t.hwnd, info, ops, [&](ImDrawData* dd) {
+        s = submit(dd);
+        return s != VK_NULL_HANDLE;
+    });
     return s;
+}
+
+bool RenderFrameDx12(const Dx12Frame& f, Dx12Renderer& r)
+{
+    const FrameInfo info{f.width, f.height, f.buffers, 0, 0, &f};
+    Dx12Ops ops{f, r};
+    bool drawn = false;
+    RunFrame(f.hwnd, info, ops, [&](ImDrawData* dd) { return drawn = r.Submit(dd); });
+    return drawn;
+}
+
+void WithRenderLocks(const std::function<void()>& fn)
+{
+    std::lock_guard<std::mutex> renderLock(g_render);
+    std::lock_guard<std::recursive_mutex> lk(g_imgui);
+    fn();
+}
+
+bool ResetWindowBackend()
+{
+    if (!g_context || !g_hwnd)
+        return true;
+    ImGui_ImplWin32_Shutdown();
+    if (InitWin32(g_hwnd))
+        return true;
+    Disable("ImGui_ImplWin32_Init failed after a renderer reset");
+    return false;
+}
+
+void SetDx12Mode() { g_dx12 = true; }
+bool Dx12Mode() { return g_dx12; }
+
+bool Disabled() { return g_disabled; }
+HWND Hwnd() { return g_hwnd; }
+uint32_t WindowThread() { return g_windowThread; }
+const char* ClientVersion() { return g_clientVersion.c_str(); }
+bool MenuOpen() { return g_visible; }
+void SetMenuOpen(bool open) { g_visible = open; }
+bool DiagnosticsOpen() { return g_diagnostics; }
+void SetDiagnosticsOpen(bool open) { g_diagnostics = open; }
+bool StyleLinear() { return g_styleLinear; }
+ImFont* Font(int index) { return index >= 0 && index < 3 && g_fonts[index] ? g_fonts[index] : g_fonts[0]; }
+int TextInput() { return g_textInput; }
+unsigned ToggleKey() { return g_toggleKey; }
+void SetToggleKey(unsigned vk)
+{
+    if (vk == 0 || vk > 254 || vk == VK_LBUTTON || vk == VK_RBUTTON || vk == VK_ESCAPE)
+        return;
+    g_toggleKey = (UINT)vk;
+    wchar_t v[16];
+    swprintf(v, 16, L"0x%02X", vk);
+    WritePrivateProfileStringW(L"overlay", L"toggle_key", v, (HomeDir() + L"\\overlay.ini").c_str());
+    Log("toggle key set to 0x%02X", vk);
 }
 
 void OnDeviceDestroyed(void* deviceKey)

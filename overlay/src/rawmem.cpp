@@ -72,4 +72,10 @@ void WriteRows(uint8_t* dst, const uint8_t* rgba, uint32_t w, uint32_t h, size_t
     }
 }
 
+uint32_t CompareExchange32(uint32_t* p, uint32_t value, uint32_t expected)
+{
+    __atomic_compare_exchange_n(p, &expected, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+
 } // namespace cg::raw

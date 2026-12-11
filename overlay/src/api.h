@@ -6,12 +6,13 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 17;
+constexpr uint32_t kApiVersion = 18;
 #else
-constexpr uint32_t kApiVersion = 16;
+constexpr uint32_t kApiVersion = 17;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
+constexpr int32_t kTexSwapUnavailable = -1;
 
 struct Vec2 { float x, y; };
 
@@ -198,7 +199,9 @@ struct NativeApi {
     void* ext0;
 #endif
 
-    // v13: texture swap at upload (texswap.h). State: 0 off, 1 log only, 2 on, 3 on with log.
+    // v13: texture swap at upload (texswap.h). State: -1 unavailable (DX12 hooks not installed, or texture swap off after
+    // a fault; can change mid-session and then stays), 0 off, 1 log only, 2 on, 3 on with log. Unavailable also refuses
+    // adds, enables and text pages.
     int32_t (*texSwapState)();
     uint32_t (*texSwapAdd)(const TexSwapKey* key, const void* rgba, uint32_t stride, const char* name);
     void (*texSwapRemove)(uint32_t id);
@@ -218,6 +221,9 @@ struct NativeApi {
     uint8_t (*texTextGlyphs)(const TexTextGlyphs* glyphs);
     uint8_t (*texTextMode)(uint32_t mode, uint32_t scale);
     uint8_t (*texTextStats)(TexTextStats* out);
+
+    // v17: memory::CompareExchange (memory.h). 1 = done, *observed = the value found; 0 = refused or faulted.
+    uint8_t (*memCompareExchange)(uint64_t addr, uint32_t value, uint32_t expected, uint32_t* observed);
 };
 
 // Filled in by the framework's Initialize.

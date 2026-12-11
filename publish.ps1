@@ -103,11 +103,15 @@ function Publish-Plugins([string]$target, [string[]]$only) {
     }
 }
 
-function Publish-Core([string]$target) {
+# -NoDx12 leaves the DX12 loader out; only test versions ship it.
+function Publish-Core([string]$target, [switch]$NoDx12) {
     dotnet publish (Join-Path $root 'framework\ChaosGate.Framework\ChaosGate.Framework.csproj') -c Release -o (Join-Path $target 'framework') -nologo -v q
     if ($LASTEXITCODE) { throw 'framework publish failed' }
-    dotnet publish (Join-Path $root 'launcher\ChaosGate.Launcher\ChaosGate.Launcher.csproj') -c Release -o $target -nologo -v q
+    $extra = @()
+    if ($NoDx12) { $extra += '-p:ChaosGateNoDx12=1' }
+    dotnet publish (Join-Path $root 'launcher\ChaosGate.Launcher\ChaosGate.Launcher.csproj') -c Release -o $target -nologo -v q @extra
     if ($LASTEXITCODE) { throw 'launcher publish failed' }
+    if ($NoDx12 -and (Test-Path (Join-Path $target 'dx12'))) { throw 'the DX12 loader is in a build that must not have it' }
 }
 
 function Get-PrivateNeedles {
@@ -167,7 +171,7 @@ function Build-PackageStaging([string[]]$needles) {
     $env:CHAOSGATE_PUBLIC = '1'
     try {
         Build-Overlay
-        Publish-Core $staging
+        Publish-Core $staging -NoDx12:(-not $Beta)
         Copy-Item (Join-Path $root 'overlay\build-public\chaosgate_overlay.dll') (Join-Path $staging 'overlay') -Force
         if ($Shared.Count) { Publish-Plugins $staging $Shared }
     }

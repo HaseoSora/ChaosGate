@@ -1,0 +1,25 @@
+#pragma once
+// DX12 side of texture swap, driven by dx12.cpp.
+#include <d3d12.h>
+
+#include <cstdint>
+
+namespace cg::texswap::d3d {
+
+using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+
+// Patches the copy, view and resource-creation entries through the vtables of a device made for that purpose.
+bool Install(ID3D12Device* dev);
+// Runs ahead of the game's ExecuteCommandLists: executes the layer's queued writes first on the same queue.
+void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig);
+// TexSwapState for DX12 mode: Unavailable until the hooks are in.
+int32_t ApiState();
+// The game's device was removed or replaced: releases every layer object on it, so the game can create a new device.
+// Registry entries stay; swaps start again on the next device the game presents with.
+void DeviceLost();
+#ifdef CG_TEST
+// Removes the device texture swap works on (ID3D12Device5::RemoveDevice). False when there is none.
+bool TestRemoveDevice();
+#endif
+
+} // namespace cg::texswap::d3d

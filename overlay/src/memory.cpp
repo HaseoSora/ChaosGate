@@ -972,6 +972,29 @@ uint8_t Latest(int32_t slot, uint64_t* outArgs, uint64_t* outHits)
     return s.address.load(std::memory_order_relaxed) > 1 ? 1 : 0; // >1: not the arming sentinel
 }
 
+uint8_t CompareExchange(uint64_t addr, uint32_t value, uint32_t expected, uint32_t* observed)
+{
+    uint32_t seen = 0;
+    if (observed)
+        *observed = 0;
+    if (!addr || (addr & 3))
+        return 0;
+    uint64_t base = 0, size = 0;
+    if (ClientImage(&base, &size) && addr >= base && addr - base < size)
+        return 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)))
+        return 0;
+    // Exact PAGE_READWRITE also refuses guard, no-cache and write-combine pages; MEM_PRIVATE refuses image and mapped views.
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || mbi.Protect != PAGE_READWRITE)
+        return 0;
+    if (!safemem::CompareExchange32(reinterpret_cast<uint32_t*>(addr), value, expected, &seen))
+        return 0;
+    if (observed)
+        *observed = seen;
+    return 1;
+}
+
 bool ClientImage(uint64_t* base, uint64_t* size)
 {
     if (!base || !size || !LoadModuleFacts())
