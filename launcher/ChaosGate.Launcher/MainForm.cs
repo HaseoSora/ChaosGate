@@ -50,6 +50,9 @@ public sealed class MainForm : Form
     private readonly GateCheck _autoLoginCheck = new() { Text = "Log in automatically" };
     private readonly GateCheck _closeCheck = new() { Text = "Close ChaosGate after launch" };
     private readonly Label _loginValue = new();
+    private readonly Label _keyValue = new();
+    private readonly GateButton _keyButton = new() { Text = "Change" };
+    private bool _capturingKey;
     private readonly GateButton _loginSetButton = new() { Text = "Set..." };
     private readonly GateButton _loginForgetButton = new() { Text = "Forget" };
 
@@ -105,6 +108,7 @@ public sealed class MainForm : Form
         ForeColor = Fore;
         Font = Fonts.Body;
         KeyPreview = true;
+        Deactivate += (_, _) => EndKeyCapture();
 
         BuildLayout();
         _needsRepair = _updater.NeedsRepair;
@@ -389,6 +393,12 @@ public sealed class MainForm : Form
         _loginForgetButton.Bounds = R(width - 88, 160, 88, 28);
         _loginForgetButton.Click += (_, _) => ForgetLogin();
 
+        _keyValue.Bounds = R(0, 204, width - 96, 24);
+        _keyValue.TextAlign = ContentAlignment.MiddleLeft;
+        _keyButton.Bounds = R(width - 88, 202, 88, 28);
+        _keyButton.Click += (_, _) => BeginKeyCapture();
+        UpdateKeyLine();
+
         var fw = (width - 24) / 4;
         var folders = new (string Text, Func<string> Path, bool Create)[]
         {
@@ -400,13 +410,59 @@ public sealed class MainForm : Form
         for (var i = 0; i < folders.Length; i++)
         {
             var f = folders[i];
-            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 204, fw, 28) };
+            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 248, fw, 28) };
             b.Click += (_, _) => OpenFolder(f.Path(), f.Create);
             page.Controls.Add(b);
         }
 
         page.Controls.AddRange(new Control[] { _rootBox, _detectButton, _browseButton, _overlayCheck, _autoLoginCheck, _closeCheck,
-            _loginValue, _loginSetButton, _loginForgetButton });
+            _loginValue, _loginSetButton, _loginForgetButton, _keyValue, _keyButton });
+    }
+
+    private void UpdateKeyLine()
+    {
+        _keyValue.Text = _capturingKey ? "Press the new overlay key (Esc cancels)" : "Overlay key: " + KeyName(ReadToggleKey());
+        _keyValue.ForeColor = _capturingKey ? Fore : Dim;
+        _keyButton.Text = _capturingKey ? "Cancel" : "Change";
+    }
+
+    private void BeginKeyCapture()
+    {
+        _capturingKey = !_capturingKey;
+        UpdateKeyLine();
+    }
+
+    private void EndKeyCapture()
+    {
+        if (!_capturingKey)
+            return;
+        _capturingKey = false;
+        UpdateKeyLine();
+    }
+
+    // Same keys the in-game capture refuses: modifiers, Caps Lock, Win, Tab, Enter, Space and F4 (Alt+F4).
+    private static bool UsableToggleKey(uint vk) =>
+        vk is > 0 and <= 0xFE and not (0x01 or 0x02 or 0x09 or 0x0D or 0x10 or 0x11 or 0x12 or 0x14 or 0x1B or 0x20 or 0x5B or 0x5C or 0x73)
+        && vk is not (>= 0xA0 and <= 0xA5);
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (!_capturingKey)
+            return base.ProcessCmdKey(ref msg, keyData);
+        var vk = (uint)(keyData & Keys.KeyCode);
+        if (vk == 0x1B)
+            EndKeyCapture();
+        else if (!UsableToggleKey(vk))
+            SetStatus(KeyName(vk) + " can't open the overlay. Pick another key.");
+        else
+        {
+            Directory.CreateDirectory(LauncherSettings.HomeDir);
+            WritePrivateProfileStringW("overlay", "toggle_key", $"0x{vk:X2}", OverlayIni);
+            EndKeyCapture();
+            UpdateOverlayLine();
+            SetStatus($"Overlay key set to {KeyName(vk)}." + (_running ? " It applies from the next game start." : ""));
+        }
+        return true;
     }
 
     private const string Notice = "Unofficial community launcher and plugin host for Re-Epitaph, not affiliated with the Re-Epitaph team "
@@ -468,6 +524,7 @@ public sealed class MainForm : Form
 
     private void SelectPage(int index)
     {
+        EndKeyCapture();
         for (var i = 0; i < _tabs.Length; i++)
         {
             _tabs[i].Selected = i == index;
@@ -1543,16 +1600,28 @@ public sealed class MainForm : Form
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetKeyNameTextW(int lParam, char[] buf, int size);
 
-    // The overlay stores its toggle key in data/overlay.ini as a hex virtual-key code.
-    private static string ToggleKeyName()
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool WritePrivateProfileStringW(string section, string key, string value, string path);
+
+    private static string OverlayIni => Path.Combine(LauncherSettings.HomeDir, "overlay.ini");
+
+    private static string ToggleKeyName() => KeyName(ReadToggleKey());
+
+    // The overlay reads data/overlay.ini at game start (hex or decimal, as wcstoul with base 0); Insert by default.
+    private static uint ReadToggleKey()
     {
         var buf = new char[32];
-        var n = GetPrivateProfileStringW("overlay", "toggle_key", "0x2D", buf, buf.Length, Path.Combine(LauncherSettings.HomeDir, "overlay.ini"));
+        var n = GetPrivateProfileStringW("overlay", "toggle_key", "0x2D", buf, buf.Length, OverlayIni);
         var text = new string(buf, 0, n).Trim();
-        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-            text = text[2..];
-        if (!uint.TryParse(text, System.Globalization.NumberStyles.HexNumber, null, out var vk) || vk == 0 || vk > 0xFE)
-            vk = 0x2D;
+        var hex = text.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+        var ok = hex
+            ? uint.TryParse(text[2..], System.Globalization.NumberStyles.HexNumber, null, out var vk)
+            : uint.TryParse(text, out vk);
+        return ok && vk is > 0 and < 256 ? vk : 0x2D;
+    }
+
+    private static string KeyName(uint vk)
+    {
         uint[] extended = { 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x6F, 0x90 };
         var lParam = (int)((MapVirtualKeyW(vk, 0) & 0xFF) << 16) | (extended.Contains(vk) ? 1 << 24 : 0);
         var name = new char[64];
