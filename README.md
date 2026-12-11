@@ -14,6 +14,8 @@ Game files are never changed. A saved login is encrypted for your Windows user.
 
 Plugins install from the plugin manager in game (Insert).
 
+The overlay, plugins and auto login need Windows. On Linux (Proton) and Mac (CrossOver) only the launcher works.
+
 ## Updates
 
 ChaosGate and its plugins update from GitHub. Every release is signed and checked before it installs. Your settings, login and plugins are kept.
