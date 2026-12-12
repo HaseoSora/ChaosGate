@@ -104,6 +104,8 @@ The plugin class implements `IChaosPlugin`:
 
 Put the plugin folder (DLL plus `plugin.json`) in `plugins-available` of a ChaosGate install, and install it from the All plugins page. Plugins from this folder show an UNVERIFIED badge unless their files match a signed official release. A plugin in its own files can use any license. See [LICENSE](../LICENSE).
 
+To have a plugin signed into the official list, open a pull request on [dotChaosGate/plugins](https://github.com/dotChaosGate/plugins/blob/main/submissions/README.md) that names your repository and the commit to build.
+
 ## Official plugins
 
 ChaosGate uses two repos. ChaosGate itself and `chaosgate-release.json` are released here, in [dotChaosGate/ChaosGate](https://github.com/dotChaosGate/ChaosGate). Official plugins come from the `plugins` release of [dotChaosGate/plugins](https://github.com/dotChaosGate/plugins): ChaosGate reads `pluginmaster.json` from it at startup and when you press Check for updates. Each entry is signed with the ChaosGate Ed25519 key; ChaosGate checks the signature, the zip's SHA-256 and every unpacked file before it installs anything. A plugin that fails a check is not installed, and its card says why. Official plugins carry no badge; only plugins that are not verified show UNVERIFIED.
