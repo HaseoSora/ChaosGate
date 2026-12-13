@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 18;
+constexpr uint32_t kApiVersion = 19;
 #else
-constexpr uint32_t kApiVersion = 17;
+constexpr uint32_t kApiVersion = 18;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -224,6 +224,11 @@ struct NativeApi {
 
     // v17: memory::CompareExchange (memory.h). 1 = done, *observed = the value found; 0 = refused or faulted.
     uint8_t (*memCompareExchange)(uint64_t addr, uint32_t value, uint32_t expected, uint32_t* observed);
+
+    // v18: graphics::UiHidden (graphics.h). uiSuppress(1) until uiSuppress(0): windows from Begin, popups and tooltips are
+    // built but not rendered, and the draw calls draw nothing.
+    uint8_t (*clientUiHidden)();
+    void (*uiSuppress)(uint8_t on);
 };
 
 // Filled in by the framework's Initialize.

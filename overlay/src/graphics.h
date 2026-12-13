@@ -12,6 +12,8 @@ namespace cg::graphics {
 uint8_t Command(const char* cmd);
 // 0 not started, 1 locating the client, 2 ready, 3 unavailable on this client build.
 uint8_t State();
+// 1 while the client's own UI is hidden (F12); 0 when shown or unknown.
+uint8_t UiHidden();
 
 // Render thread, once per frame.
 void Tick();

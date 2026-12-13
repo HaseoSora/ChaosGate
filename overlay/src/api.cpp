@@ -24,6 +24,32 @@ namespace {
 ImGuiErrorRecoveryState g_checkpoint;
 bool g_haveCheckpoint = false;
 
+// While set, plugin windows run but are left out of the frame, and direct drawing goes to a list that is never rendered.
+bool g_suppress = false;
+ImDrawList* g_scratch = nullptr;
+
+void UiSuppress(uint8_t on)
+{
+    g_suppress = on != 0;
+    if (!g_scratch)
+        g_scratch = IM_NEW(ImDrawList)(&GImGui->DrawListSharedData);
+    g_scratch->_ResetForNewFrame();
+    if (!g_suppress)
+        return;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    g_scratch->_SetPixelDensity(vp->FramebufferScale.x);
+    g_scratch->PushTexture(ImGui::GetIO().Fonts->TexRef);
+    g_scratch->PushClipRect(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), false);
+}
+
+// Hidden after Begin: items are still submitted and Render skips the window. Input is cut in overlay.cpp.
+uint8_t Shown(bool open)
+{
+    if (open && g_suppress)
+        ImGui::GetCurrentWindow()->Hidden = true;
+    return open;
+}
+
 void UiCheckpoint()
 {
     ImGui::ErrorRecoveryStoreState(&g_checkpoint);
@@ -119,12 +145,23 @@ uint8_t Begin(const char* n, uint8_t* open, int32_t f)
     BoolRef o(open);
     // HUD windows stay in the game: an OS window outside it cannot be transparent. Panels with a title or resize border may leave.
     const bool hud = (f & (ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoMouseInputs)) || (f & ImGuiWindowFlags_NoDecoration) == ImGuiWindowFlags_NoDecoration;
-    if (hud && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
+    // A suppressed window kept in the game frees its outside OS window, which would otherwise show empty.
+    if ((hud || g_suppress) && (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable))
         ImGui::SetNextWindowViewport(ImGui::GetMainViewport()->ID);
-    return ImGui::Begin(n, o.get(), f);
+    // ImGui::Begin always pushes a window, so it is hidden even when collapsed.
+    const bool r = ImGui::Begin(n, o.get(), f);
+    if (g_suppress)
+        ImGui::GetCurrentWindow()->Hidden = true;
+    return r;
 }
 void End() { ImGui::End(); }
-uint8_t BeginChild(const char* id, Vec2 s, int32_t cf, int32_t wf) { return ImGui::BeginChild(id, V(s), cf, wf); }
+uint8_t BeginChild(const char* id, Vec2 s, int32_t cf, int32_t wf)
+{
+    const bool r = ImGui::BeginChild(id, V(s), cf, wf);
+    if (g_suppress)
+        ImGui::GetCurrentWindow()->Hidden = true;
+    return r;
+}
 void EndChild() { ImGui::EndChild(); }
 void SetNextWindowPos(Vec2 p, int32_t c) { ImGui::SetNextWindowPos(P(p), c); }
 void SetNextWindowSize(Vec2 s, int32_t c) { ImGui::SetNextWindowSize(V(s), c); }
@@ -142,7 +179,11 @@ void TextDisabled(const char* t) { ImGui::TextDisabled("%s", t); }
 void TextWrapped(const char* t) { ImGui::TextWrapped("%s", t); }
 void LabelText(const char* l, const char* t) { ImGui::LabelText(l, "%s", t); }
 void BulletText(const char* t) { ImGui::BulletText("%s", t); }
-void SetTooltip(const char* t) { ImGui::SetTooltip("%s", t); }
+void SetTooltip(const char* t)
+{
+    if (!g_suppress)
+        ImGui::SetTooltip("%s", t);
+}
 
 uint8_t Button(const char* l, Vec2 s) { return ImGui::Button(l, V(s)); }
 uint8_t SmallButton(const char* l) { return ImGui::SmallButton(l); }
@@ -241,13 +282,13 @@ void PushStyleVar2(int32_t i, Vec2 v)
 void PopStyleVar(int32_t n) { ImGui::PopStyleVar(n); }
 void BeginDisabled(uint8_t d) { ImGui::BeginDisabled(B(d)); }
 void EndDisabled() { ImGui::EndDisabled(); }
-uint8_t BeginPopupContextItem(const char* id) { return ImGui::BeginPopupContextItem(id); }
+uint8_t BeginPopupContextItem(const char* id) { return Shown(ImGui::BeginPopupContextItem(id)); }
 void OpenPopup(const char* id) { ImGui::OpenPopup(id); }
-uint8_t BeginPopup(const char* id) { return ImGui::BeginPopup(id); }
+uint8_t BeginPopup(const char* id) { return Shown(ImGui::BeginPopup(id)); }
 uint8_t BeginPopupModal(const char* n, uint8_t* open, int32_t f)
 {
     BoolRef o(open);
-    return ImGui::BeginPopupModal(n, o.get(), f);
+    return Shown(ImGui::BeginPopupModal(n, o.get(), f));
 }
 void EndPopup() { ImGui::EndPopup(); }
 void CloseCurrentPopup() { ImGui::CloseCurrentPopup(); }
@@ -282,7 +323,7 @@ void StyleSetParams(const StyleParams* p)
     s.FontScaleMain = p->fontScale < 0.6f ? 0.6f : p->fontScale > 2.5f ? 2.5f : p->fontScale;
 }
 // The foreground layer is the game window's, wherever the calling window sits.
-ImDrawList* L(int32_t layer) { return layer == 1 ? ImGui::GetForegroundDrawList(ImGui::GetMainViewport()) : ImGui::GetWindowDrawList(); }
+ImDrawList* L(int32_t layer) { return g_suppress ? g_scratch : layer == 1 ? ImGui::GetForegroundDrawList(ImGui::GetMainViewport()) : ImGui::GetWindowDrawList(); }
 ImU32 U(Vec4 c) { return ImGui::ColorConvertFloat4ToU32(C(c)); }
 void DrawLine(int32_t l, Vec2 a, Vec2 b, Vec4 c, float t) { L(l)->AddLine(P(a), P(b), U(c), t); }
 void DrawRect(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r, float t) { L(l)->AddRect(P(a), P(b), U(c), r, t); }
@@ -323,7 +364,7 @@ uint32_t ToggleKey() { return overlay::ToggleKey(); }
 void SetToggleKey(uint32_t vk) { overlay::SetToggleKey(vk); }
 uint8_t IsItemClicked() { return ImGui::IsItemClicked(); }
 void SetNextWindowFocus() { ImGui::SetNextWindowFocus(); }
-uint8_t BeginTooltip() { return ImGui::BeginTooltip(); }
+uint8_t BeginTooltip() { return Shown(ImGui::BeginTooltip()); }
 void EndTooltip() { ImGui::EndTooltip(); }
 Vec2 MousePos() { return Q(ImGui::GetMousePos()); }
 
@@ -460,6 +501,7 @@ const NativeApi kTable = {
     TexSwapShown_,
     TexTextFont_, TexTextGlyphs_, TexTextMode, TexTextStats_,
     memory::CompareExchange,
+    graphics::UiHidden, UiSuppress,
 };
 
 } // namespace

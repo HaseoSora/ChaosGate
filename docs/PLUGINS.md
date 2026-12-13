@@ -67,6 +67,7 @@ The plugin class implements `IChaosPlugin`:
 - If a `WindowMessage` handler is still running when the plugin is unloaded, `Dispose` runs on a later frame. No handler starts after the unload.
 - Catch exceptions on your own threads and tasks. They are logged, but an uncaught exception on a thread closes the game.
 - ImGui calls left open (a `Begin` without `End`, a `Push` without `Pop`) are closed after each call and logged once.
+- While the game's UI is hidden with F12 and the ChaosGate menu is closed, `Draw` still runs but nothing it draws is shown, and settings windows are not drawn.
 
 ## API
 
