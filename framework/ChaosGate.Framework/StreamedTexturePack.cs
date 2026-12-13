@@ -25,7 +25,7 @@ public readonly struct StreamedTexture
     }
 }
 
-/// <summary>Provides file-backed texture replacements on Vulkan (plugin API level 15).</summary>
+/// <summary>Provides file-backed texture replacements on Vulkan and DX12 (plugin API level 15).</summary>
 public sealed unsafe class StreamedTexturePack : IDisposable
 {
     private uint _handle;
