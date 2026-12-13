@@ -1,4 +1,5 @@
 #include "texswap_core.h"
+#include "texswap_pack.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -328,7 +329,7 @@ Entry* Desired(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask
     for (auto& e : g_entries)
         if (e->enabled && KeyMatches(e->key, w, h, f, exact, mask))
             return e.get();
-    return nullptr;
+    return FindStreamArt(w, h, f, exact);
 }
 
 uint32_t PromoteScale(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask)
@@ -369,6 +370,10 @@ void Skip(const char* why, uint32_t w, uint32_t h, uint32_t f, uint32_t regions)
 
 void CollectWants(uint32_t w, uint32_t h, uint32_t f, size_t prefixBytes, Wants* out)
 {
+    if (StreamPackWants(w, h, f)) {
+        out->exact = true;
+        out->prefixKnown = false;
+    }
     auto note = [&](const Key& k) {
         if (k.width != w || k.height != h || !FormatAccepts(k.format, f))
             return;

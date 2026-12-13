@@ -1,4 +1,5 @@
 #include "api.h"
+#include "texswap_pack.h"
 
 #include <cmath>
 #include <cstring>
@@ -432,6 +433,12 @@ void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4
 
 static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) == sizeof(texswap::Info) &&
               sizeof(TexSwapShown) == sizeof(texswap::Shown));
+uint32_t TexStreamOpen(const wchar_t* path, const texswap::core::StreamTexture* rows, uint32_t count, uint32_t maxScale)
+{
+    if (overlay::Dx12Mode() || texswap::Current() < texswap::On)
+        return 0;
+    return texswap::core::OpenStreamPack(path, rows, count, maxScale);
+}
 int32_t TexSwapState() { return overlay::Dx12Mode() ? texswap::d3d::ApiState() : texswap::Current(); }
 // Unavailable in DX12 mode: the hooks were never installed or a fault turned texture swap off; the backend's locks may
 // stay taken after a fault, so nothing reaches it.
@@ -502,6 +509,7 @@ const NativeApi kTable = {
     TexTextFont_, TexTextGlyphs_, TexTextMode, TexTextStats_,
     memory::CompareExchange,
     graphics::UiHidden, UiSuppress,
+    TexStreamOpen, texswap::core::CloseStreamPack,
 };
 
 } // namespace
@@ -512,6 +520,15 @@ const NativeApi* Table() { return &kTable; }
 
 #ifdef CG_TEST
 // Registry entry points for the headless harness, which has no framework.
+extern "C" __declspec(dllexport) uint32_t cg_test_stream_open(const wchar_t* path,
+    const cg::texswap::core::StreamTexture* rows, uint32_t count, uint32_t maxScale)
+{
+    return cg::api::TexStreamOpen(path, rows, count, maxScale);
+}
+extern "C" __declspec(dllexport) void cg_test_stream_close(uint32_t handle)
+{
+    cg::texswap::core::CloseStreamPack(handle);
+}
 extern "C" __declspec(dllexport) uint32_t cg_test_texswap_add(const cg::api::TexSwapKey* key, const void* rgba, uint32_t width,
                                                               uint32_t height, const char* name)
 {

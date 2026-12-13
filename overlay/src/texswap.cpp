@@ -18,6 +18,7 @@
 #include "perf.h"
 #include "safemem.h"
 #include "texswap_core.h"
+#include "texswap_pack.h"
 #include "textpage.h"
 
 namespace cg::texswap {
@@ -682,8 +683,18 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
         FreePromo(d, *p);
         return fallback(why);
     }
+    auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p);
+    if (!lv && art && (art->id & kStreamIdBit)) {
+        {
+            std::lock_guard<std::mutex> lk(d->lock);
+            d->promos.erase(gameImg);
+            d->promoCount = uint32_t(d->promos.size());
+        }
+        FreePromo(d, *p);
+        return true;
+    }
     RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_UNDEFINED);
-    if (auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p)) {
+    if (lv) {
         std::lock_guard<std::mutex> lk(d->lock);
         AddRec(d, cmd, lv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, art ? art->id : 0);
     }
@@ -749,6 +760,11 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
 
     std::lock_guard<std::mutex> rl(g_regLock);
     Entry* hit = Desired(w, h, f, exact, mask);
+    if (hit && (hit->id & kStreamIdBit)) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        if (!d->lives.contains(gameImg))
+            hit = nullptr;
+    }
     VkBuffer staging = VK_NULL_HANDLE;
     const char* why = hit ? AddStaging(d, *p, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(f), &staging)
                           : AddStaging(d, *p, t_copy.data(), w, h, false, &staging);
@@ -1939,7 +1955,7 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
              const VkBufferImageCopy* r)
 {
     const bool log = g_cfg.log;
-    const bool swap = g_cfg.enabled && (g_regCount.load(std::memory_order_relaxed) > 0 || !g_cfg.promote.empty());
+    const bool swap = g_cfg.enabled && (g_regCount.load(std::memory_order_relaxed) > 0 || !g_cfg.promote.empty() || HasStreamPacks());
     const bool known = g_cfg.enabled && (d->promoCount.load(std::memory_order_relaxed) > 0 ||
                                          d->liveCount.load(std::memory_order_relaxed) > 0);
     const bool text = g_cfg.enabled && g_textActive.load(std::memory_order_relaxed);
@@ -2117,7 +2133,7 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
             // The game uploads the remembered pixels again: keep what the registry asks for.
             std::lock_guard<std::mutex> rl(g_regLock);
             Entry* want = Desired(w, h, f, exact, mask);
-            const uint32_t shown = want && WriteHit1x(d, *want, staged, us) ? want->id : 0;
+            const uint32_t shown = want && !(want->id & kStreamIdBit) && WriteHit1x(d, *want, staged, us) ? want->id : 0;
             std::lock_guard<std::mutex> lk(d->lock);
             AddRec(d, cmd, live, layout, kRecLayout | kRecShown, shown);
             return;
@@ -2127,12 +2143,7 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
         if (!swap)
             return;
         std::lock_guard<std::mutex> lk(g_regLock);
-        for (auto& e : g_entries)
-            if (e->key.width == w && e->key.height == h && FormatAccepts(e->key.format, f))
-                (e->key.match == AlphaMask ? wantMask : wantExact) = true;
-        for (const PromoteKey& p : g_cfg.promote)
-            if (p.key.width == w && p.key.height == h && FormatAccepts(p.key.format, f))
-                (p.key.match == AlphaMask ? wantMask : wantExact) = true;
+        CollectWants(w, h, f, prefixBytes, &wants);
     }
     if (!wantExact && !wantMask)
         return;
@@ -2151,6 +2162,8 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     bool noHd = false;
     if (k >= kMinScale && Promote(d, cmd, dstImage, k, hit, exact, mask, us, &noHd))
         return;
+    if (hit && (hit->id & kStreamIdBit))
+        return; // Streamed replacements preserve the original staged upload.
     const uint32_t shown = hit && WriteHit1x(d, *hit, staged, us) ? hit->id : 0;
     // Live writes into the game's image use its tracked layout, which only plain sampled textures keep simple.
     const bool plain = !(img.usage & ~kPlainUsage) && img.sharing == VK_SHARING_MODE_EXCLUSIVE && img.tiling == VK_IMAGE_TILING_OPTIMAL;
@@ -2333,6 +2346,8 @@ void Pump(Dev* d, VkQueue queue)
         std::lock_guard<std::mutex> rl(g_regLock);
         for (auto& lv : lives) {
             Entry* want = Desired(lv->w, lv->h, lv->format, lv->exact, lv->mask);
+            if (want && (want->id & kStreamIdBit) && !lv->promo)
+                want = nullptr;
             const uint32_t id = want ? want->id : 0;
             Work wk{lv, id, {}, VK_NULL_HANDLE, lv->w, lv->h, VK_IMAGE_LAYOUT_UNDEFINED, false};
             bool gaveUp = false, wait = false;

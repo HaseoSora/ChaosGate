@@ -67,11 +67,27 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
 
     internal void Forget(TextureSwap s) { lock (_textures) _swaps.Remove(s); }
 
+    private readonly List<StreamedTexturePack> _streamedPacks = new();
+
+    internal bool Track(StreamedTexturePack pack)
+    {
+        lock (_textures)
+        {
+            if (_released)
+                return false;
+            _streamedPacks.Add(pack);
+            return true;
+        }
+    }
+
+    internal void Forget(StreamedTexturePack pack) { lock (_textures) _streamedPacks.Remove(pack); }
+
     // Frees what the plugin did not dispose; returns how many were left.
     internal int ReleaseTextures()
     {
         GameTexture[] left;
         TextureSwap[] swaps;
+        StreamedTexturePack[] streamedPacks;
         lock (_textures)
         {
             _released = true;
@@ -79,13 +95,17 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
             _textures.Clear();
             swaps = _swaps.ToArray();
             _swaps.Clear();
+            streamedPacks = _streamedPacks.ToArray();
+            _streamedPacks.Clear();
         }
         foreach (var t in left)
             t.Dispose();
         foreach (var s in swaps)
             s.Dispose();
+        foreach (var pack in streamedPacks)
+            pack.Dispose();
         TextPages.Release(this);
-        return left.Length + swaps.Length;
+        return left.Length + swaps.Length + streamedPacks.Length;
     }
 
     protected override Assembly? Load(AssemblyName name)
@@ -308,9 +328,9 @@ internal static partial class PluginManager
 
 // Never reuse a level number: an older ChaosGate that accepted it would load a plugin it cannot run.
 #if CHAOSGATE_EXT
-    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 #else
-    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 #endif
 
     // First ChaosGate version that accepted each level. 2 and 4 are retired.

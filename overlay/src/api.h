@@ -3,12 +3,14 @@
 
 // Stable C ABI between the overlay and ChaosGate.Framework. Append only; bump kApiVersion on any change.
 // Strings are NUL-terminated UTF-8. bool is uint8_t. Colours are RGBA floats in sRGB.
+namespace cg::texswap::core { struct StreamTexture; }
+
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 19;
+constexpr uint32_t kApiVersion = 20;
 #else
-constexpr uint32_t kApiVersion = 18;
+constexpr uint32_t kApiVersion = 19;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -229,6 +231,9 @@ struct NativeApi {
     // built but not rendered, and the draw calls draw nothing.
     uint8_t (*clientUiHidden)();
     void (*uiSuppress)(uint8_t on);
+
+    uint32_t (*texStreamOpen)(const wchar_t* path, const texswap::core::StreamTexture* rows, uint32_t count, uint32_t maxScale);
+    void (*texStreamClose)(uint32_t handle);
 };
 
 // Filled in by the framework's Initialize.

@@ -164,6 +164,9 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<ulong, uint, uint, uint*, byte> MemCompareExchange;
     public delegate* unmanaged[SuppressGCTransition]<byte> ClientUiHidden;
     public delegate* unmanaged[SuppressGCTransition]<byte, void> UiSuppress;
+
+    public delegate* unmanaged<char*, StreamedTexture*, uint, uint, uint> TexStreamOpen;
+    public delegate* unmanaged<uint, void> TexStreamClose;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -222,9 +225,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 19;
+    public const uint ApiVersion = 20;
 #else
-    public const uint ApiVersion = 18;
+    public const uint ApiVersion = 19;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;
