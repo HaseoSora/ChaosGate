@@ -184,6 +184,32 @@ internal static class Program
         finally { CloseHandle(h); }
     }
 
+    // IMAGE_FILE_HEADER.Machine of the exe, 0 when it cannot be read.
+    private static ushort ImageMachine(string path)
+    {
+        if (path == null)
+            return 0;
+        try
+        {
+            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var r = new BinaryReader(f))
+            {
+                if (f.Length < 0x40 || r.ReadUInt16() != 0x5A4D)
+                    return 0;
+                f.Position = 0x3C;
+                var pe = r.ReadUInt32();
+                if (pe > f.Length - 6)
+                    return 0;
+                f.Position = pe;
+                return r.ReadUInt32() == 0x00004550 ? r.ReadUInt16() : (ushort)0;
+            }
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+        {
+            return 0;
+        }
+    }
+
     private static bool UnderDir(int pid, string root)
     {
         var path = ImagePath(pid);
@@ -233,9 +259,13 @@ internal static class Program
         {
             if (!IsWow64Process2(h, out var processMachine, out var nativeMachine))
                 return Fail("The DX12 overlay could not check the game. See the launcher log.", $"IsWow64Process2 failed ({Marshal.GetLastWin32Error()})");
-            if (processMachine != 0 || nativeMachine != ImageFileMachineAmd64)
+            // On ARM64 an emulated x64 process reports no WOW64 machine and the native machine ARM64; the image tells them apart.
+            var imageMachine = ImageMachine(ImagePath(pid));
+            if (processMachine != 0 || imageMachine != ImageFileMachineAmd64)
                 return Fail("The game is not a 64-bit x64 process; the DX12 overlay was not loaded.",
-                            $"client machine 0x{processMachine:X4}, system 0x{nativeMachine:X4}");
+                            $"client machine 0x{processMachine:X4}, image 0x{imageMachine:X4}, system 0x{nativeMachine:X4}");
+            if (nativeMachine != ImageFileMachineAmd64)
+                Console.WriteLine($"LOG dx12 overlay: x64 client on system 0x{nativeMachine:X4}");
 
             var bytes = Encoding.Unicode.GetBytes(dll + "\0");
             var mem = VirtualAllocEx(h, IntPtr.Zero, (UIntPtr)bytes.Length, MemCommit | MemReserve, PageReadWrite);
