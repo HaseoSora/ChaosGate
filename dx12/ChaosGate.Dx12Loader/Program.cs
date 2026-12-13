@@ -7,11 +7,12 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Xml;
 
 namespace ChaosGate.Dx12Loader;
 
 // The DX12 renderer has no layer mechanism, so the overlay DLL is loaded into the running client with LoadLibraryW.
-// Usage: ChaosGate.Dx12Loader --data <dir> --name <process name>... [--pid <id>] [--since <unix ms>] --dll <path>
+// Usage: ChaosGate.Dx12Loader --data <dir> --name <process name>... [--pid <id>] [--since <unix ms>] [--settings <settings.xml>] --dll <path>
 // Output lines: STATUS <text for the launcher> | LOG <text for the launcher log>
 // Exit codes: 0 loaded and active, 1 failed, 2 loaded but the overlay did not start.
 internal static class Program
@@ -27,7 +28,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        string data = null, dll = null;
+        string data = null, dll = null, settings = null;
         int? pid = null;
         var since = DateTime.MinValue;
         var names = new List<string>();
@@ -37,6 +38,7 @@ internal static class Program
             {
                 case "--data": data = args[i + 1]; break;
                 case "--dll": dll = args[i + 1]; break;
+                case "--settings": settings = args[i + 1]; break;
                 case "--name": names.Add(args[i + 1]); break;
                 case "--pid": pid = int.TryParse(args[i + 1], out var p) ? p : (int?)null; break;
                 case "--since":
@@ -49,7 +51,7 @@ internal static class Program
             return Fail("The DX12 overlay loader was started wrongly.", "usage: --data <dir> --name <name>... [--pid <id>] [--since <unix ms>] --dll <path>");
         try
         {
-            return Run(data, names, pid, since, Path.GetFullPath(dll));
+            return Run(data, names, pid, since, Path.GetFullPath(dll), settings);
         }
         catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException || ex is IOException || ex is UnauthorizedAccessException)
         {
@@ -64,7 +66,7 @@ internal static class Program
         return code;
     }
 
-    private static int Run(string data, List<string> names, int? pid, DateTime since, string dll)
+    private static int Run(string data, List<string> names, int? pid, DateTime since, string dll, string settings)
     {
         if (!File.Exists(dll))
             return Fail("Overlay file missing.", "overlay dll not found");
@@ -89,7 +91,27 @@ internal static class Program
             Thread.Sleep(SettleDelay);
             if (Exited(game.Id))
                 return Fail("The game closed before the overlay loaded.", "client exited before injection");
+            // The renderer can be changed in the official launcher after ChaosGate's Play.
+            var backend = settings == null ? null : ReadBackend(settings);
+            if (backend != null && !backend.Equals("dx12", StringComparison.OrdinalIgnoreCase))
+                return Fail("The game started with another renderer, so the DX12 overlay was not loaded. Start the game again from ChaosGate to use the overlay.",
+                            $"renderer is '{backend}' at game start, not dx12; not loaded", Inactive);
             return Inject(game.Id, dll);
+        }
+    }
+
+    // null when the file cannot be read; the loader then injects as it does without --settings.
+    private static string ReadBackend(string path)
+    {
+        try
+        {
+            var doc = new XmlDocument { XmlResolver = null };
+            doc.Load(path);
+            return doc.SelectSingleNode("/settings/backend")?.InnerText.Trim() ?? "";
+        }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is XmlException)
+        {
+            return null;
         }
     }
 

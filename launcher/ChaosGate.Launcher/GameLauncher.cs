@@ -84,7 +84,7 @@ public static class GameLauncher
     /// <summary>Loads the overlay into the DX12 client once its window is up; pid when the launcher started it.</summary>
     public static Task<InjectResult> InjectDx12Async(GameInstall install, int? pid, DateTime startedUtc) =>
         Dx12Loader.RunAsync(install.DataDir, ClientNames(install.Client), pid, startedUtc,
-                            Path.Combine(LauncherSettings.OverlayDir, LayerLibrary));
+                            Path.Combine(LauncherSettings.OverlayDir, LayerLibrary), settingsPath: install.SettingsPath);
 
     /// <summary>Process names that count as a running game: the configured client plus the known ones.</summary>
     public static string[] ClientNames(string client)

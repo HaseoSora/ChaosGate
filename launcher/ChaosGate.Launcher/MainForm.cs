@@ -100,6 +100,7 @@ public sealed class MainForm : Form
         Icon = Chrome.AppIcon;
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.None;
+        MaximizeBox = false;
         AutoScaleMode = AutoScaleMode.None;
         ClientSize = S(new Size(BaseWidth, BaseHeight));
         RestoreWindowPosition();
@@ -263,7 +264,10 @@ public sealed class MainForm : Form
 
     protected override void WndProc(ref Message m)
     {
-        const int WM_NCHITTEST = 0x84, HTCLIENT = 1, HTCAPTION = 2;
+        const int WM_NCHITTEST = 0x84, HTCLIENT = 1, HTCAPTION = 2, WM_NCLBUTTONDBLCLK = 0xA3, WM_SYSCOMMAND = 0x112, SC_MAXIMIZE = 0xF030;
+        // Fixed layout: a caption double-click, Win+Up or a snap must not maximize the window.
+        if (m.Msg == WM_NCLBUTTONDBLCLK || (m.Msg == WM_SYSCOMMAND && ((int)m.WParam.ToInt64() & 0xFFF0) == SC_MAXIMIZE))
+            return;
         base.WndProc(ref m);
         if (m.Msg == WM_NCHITTEST && (int)m.Result == HTCLIENT)
         {
@@ -907,7 +911,7 @@ public sealed class MainForm : Form
         if (i.State == ClientState.Missing)
             _rendererRow.Set("-", Level.Off);
         else if (i.IsDx12)
-            _rendererRow.Set("DX12 (test)", Level.Info, "The overlay loads after the game window opens. Menu skins and HD text need Vulkan.");
+            _rendererRow.Set("DX12", Level.Good, "The overlay loads after the game window opens.");
         else if (i.BackendSupportsOverlay)
             _rendererRow.Set(backend, Level.Good);
         else
@@ -984,11 +988,11 @@ public sealed class MainForm : Form
         else if (!_install.BackendSupportsOverlay)
             _overlayRow.Set("Won't load with this renderer", Level.Warn);
         else if (_install.IsDx12 && !Dx12Loader.Available)
-            _overlayRow.Set("DX12 mode needs the test version.", Level.Warn);
+            _overlayRow.Set("DX12 loader missing in the ChaosGate folder", Level.Bad);
         else if (OverlayBlock() is { } block)
             _overlayRow.Set(OverlayOffText(block), Level.Warn);
         else if (_install.IsDx12)
-            _overlayRow.Set($"Ready (DX12 test). {ToggleKeyName()} opens it in game.", Level.Good);
+            _overlayRow.Set($"Ready (DX12). {ToggleKeyName()} opens it in game.", Level.Good);
         else
             _overlayRow.Set($"Ready. {ToggleKeyName()} opens it in game.", Level.Good);
     }
