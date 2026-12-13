@@ -162,6 +162,8 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<uint, uint, byte> TexTextMode;
     public delegate* unmanaged<TexTextStats*, byte> TexTextStats;
     public delegate* unmanaged<ulong, uint, uint, uint*, byte> MemCompareExchange;
+    public delegate* unmanaged[SuppressGCTransition]<byte> ClientUiHidden;
+    public delegate* unmanaged[SuppressGCTransition]<byte, void> UiSuppress;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -220,9 +222,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 18;
+    public const uint ApiVersion = 19;
 #else
-    public const uint ApiVersion = 17;
+    public const uint ApiVersion = 18;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;

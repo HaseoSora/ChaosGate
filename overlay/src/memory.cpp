@@ -138,7 +138,7 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
             s.r8.store(c.R8, std::memory_order_relaxed);
             s.r9.store(c.R9, std::memory_order_relaxed);
             s.rsp.store(c.Rsp, std::memory_order_relaxed);
-            s.hits.fetch_add(1, std::memory_order_relaxed);
+            s.hits.fetch_add(1, std::memory_order_release);
         }
     }
     if (dr6)
@@ -960,6 +960,8 @@ uint8_t Latest(int32_t slot, uint64_t* outArgs, uint64_t* outHits)
     if (slot < 0 || slot >= (int)kSlotCount)
         return 0;
     SlotState& s = g_slots[slot];
+    // Hits first: a hit landing between the loads must not pair a count with empty arguments.
+    const uint64_t hits = s.hits.load(std::memory_order_acquire);
     if (outArgs) {
         outArgs[0] = s.rcx.load(std::memory_order_relaxed);
         outArgs[1] = s.rdx.load(std::memory_order_relaxed);
@@ -968,7 +970,7 @@ uint8_t Latest(int32_t slot, uint64_t* outArgs, uint64_t* outHits)
         outArgs[4] = s.rsp.load(std::memory_order_relaxed);
     }
     if (outHits)
-        *outHits = s.hits.load(std::memory_order_relaxed);
+        *outHits = hits;
     return s.address.load(std::memory_order_relaxed) > 1 ? 1 : 0; // >1: not the arming sentinel
 }
 

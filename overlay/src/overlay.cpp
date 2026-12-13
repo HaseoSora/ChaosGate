@@ -563,7 +563,7 @@ void DrawUi(const FrameInfo& t)
     if (g_shownAt < 0.0)
         g_shownAt = now;
 
-    if (!g_visible) {
+    if (!g_visible && !graphics::UiHidden()) {
         if (now - g_shownAt < 20.0) {
             const ImVec2 o = ImGui::GetMainViewport()->Pos;
             ImGui::SetNextWindowPos(ImVec2(o.x + 12.0f, o.y + 12.0f));
@@ -728,7 +728,16 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         if (io.DisplaySize.x > 0.0f && io.DisplaySize.y > 0.0f)
             io.DisplayFramebufferScale = ImVec2((float)info.width / io.DisplaySize.x, (float)info.height / io.DisplaySize.y);
         io.MouseDrawCursor = false;
+        // Hidden plugin windows, child windows and modals must not take input the player cannot see.
+        constexpr ImGuiConfigFlags kNoInput = ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoKeyboard;
+        if (graphics::UiHidden() && !g_visible)
+            io.ConfigFlags |= kNoInput;
+        else
+            io.ConfigFlags &= ~kNoInput;
         ImGui::NewFrame();
+        // Combo lists and popups are windows of their own that the suppress scope cannot reach.
+        if ((io.ConfigFlags & ImGuiConfigFlags_NoMouse) && GImGui->OpenPopupStack.Size > 0)
+            ImGui::ClosePopupToLevel(0, false);
         // Windows that were on another screen come back into the game once the switch is off.
         if (g_rescueWindows) {
             g_rescueWindows = false;
@@ -762,8 +771,9 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
                 g_viewportCount = n;
             }
         }
-        g_wantMouse = io.WantCaptureMouse;
-        g_wantKeyboard = io.WantCaptureKeyboard;
+        const bool noInput = (io.ConfigFlags & ImGuiConfigFlags_NoMouse) != 0;
+        g_wantMouse = io.WantCaptureMouse && !noInput;
+        g_wantKeyboard = io.WantCaptureKeyboard && !noInput;
         dd = ImGui::GetDrawData();
         platformUs = perf::Since(platformStart);
     }

@@ -74,6 +74,8 @@ internal static unsafe class Host
             catch (Exception ex) { Log("plugin manager start failed: " + ex); }
         }
         var firstDraw = false;
+        // The client's F12 hides its own UI; plugin windows follow while ChaosGate's menu is closed. Draw still runs.
+        var hidden = Native.Api->ClientUiHidden() != 0 && Native.Api->MenuOpen() == 0;
         foreach (var e in PluginManager.Active)
         {
             if (e.Session?.Fault is { } messageFault)
@@ -90,6 +92,8 @@ internal static unsafe class Host
             {
                 Timer.Restart();
                 e.PluginContext?.RaiseUpdate();
+                if (hidden)
+                    Native.Api->UiSuppress(1);
                 e.Instance?.Draw();
                 e.DrawMs = e.DrawMs * 0.95 + Timer.Elapsed.TotalMilliseconds * 0.05;
                 Perf.AddDraw(e, Timer.ElapsedTicks, Perf.Bytes - bytes);
@@ -100,6 +104,8 @@ internal static unsafe class Host
             {
                 error = ex;
             }
+            if (hidden)
+                Native.Api->UiSuppress(0);
             var unbalanced = Native.Api->UiRecover() != 0;
             Ui.ResetDisabled();
             Ui.ResetWindows(0);
@@ -117,7 +123,7 @@ internal static unsafe class Host
         Perf.LogFirstDraws();
         foreach (var e in PluginManager.Active)
         {
-            if (!e.SettingsOpen || e.Instance is not { HasSettings: true })
+            if (hidden || !e.SettingsOpen || e.Instance is not { HasSettings: true })
                 continue;
             Exception? error = null;
             Ui.SetNextWindowSize(new System.Numerics.Vector2(420 * Ui.Scale, 0), Cond.FirstUseEver);
@@ -165,7 +171,7 @@ internal static unsafe class Host
         t = Perf.Now;
         try
         {
-            if (Style.Settings.Notifications)
+            if (Style.Settings.Notifications && !hidden)
                 Notifications.Draw();
         }
         catch (Exception ex)

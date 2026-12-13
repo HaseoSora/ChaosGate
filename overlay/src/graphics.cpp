@@ -21,15 +21,22 @@ constexpr size_t kMaxQueued = 32;
 constexpr uint32_t kAppProbe = 0x2400;
 constexpr uint32_t kDispatcherScan = 0x4000;
 constexpr ULONGLONG kCaptureTimeoutMs = 10000;
-constexpr int kCaptureAttempts = 3;
-// App+0x2260/+0x2268: renderer object and its vtable; null until the renderer exists.
-constexpr uint64_t kRendererSlot = 0x2260;
+constexpr ULONGLONG kCaptureRetryMs = 5000;
+constexpr int kCaptureFailures = 3;
 
 // Window-event handler: void(App* rcx, ..., r9 = event). Calls the console executor.
 constexpr const char* kDispatcherSig =
     "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 44 0F 29 8D ?? ?? ?? ?? "
     "44 0F 29 85 ?? ?? ?? ?? 0F 29 BD ?? ?? ?? ?? 66 0F 7F B5 ?? ?? ?? ?? 48 C7 85 ?? ?? ?? ?? FE FF FF FF "
     "4C 89 8D ?? ?? ?? ?? 48 89 D7 48 89 CE 80 B9 ?? ?? ?? ?? 00 75";
+// The handler's first test, cmp byte [rcx+disp32],0, reads the client's "UI hidden" byte (F12).
+constexpr uint32_t kDispatcherHideAt = 0x54;
+// F12 case: movzx eax, byte [rsi+disp32]; F12 = winit KeyCode 0xAA, PrintScreen 0x75.
+constexpr const char* kHideKeySig = "0F B6 86 ?? ?? ?? ?? 81 FA AA 00 00 00 0F 84 ?? ?? ?? ?? 83 FA 75 75";
+constexpr uint32_t kHideKeyAt = 3;
+// F12 toggle: xor al,1; mov [rsi+disp32],al.
+constexpr const char* kHideToggleSig = "40 08 F9 75 ?? 34 01 88 86 ?? ?? ?? ?? C7 86 ?? ?? ?? ?? FF FF FF FF";
+constexpr uint32_t kHideToggleAt = 9;
 // void(String* out, App* app, const u8* cmd, usize len); no enable check inside.
 constexpr const char* kExecutorSig =
     "55 41 57 41 56 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 44 0F 29 A5 ?? ?? ?? ?? "
@@ -62,9 +69,16 @@ constexpr ULONGLONG kRepostMs = 500;
 std::mutex g_lock;
 std::deque<std::string> g_queue;
 uint64_t g_dispatcher = 0, g_executor = 0, g_app = 0;
+// App capture, render thread only. Commands and the hidden-UI read both need App.
+uint8_t g_appState = kIdle;
+bool g_located = false;
 int g_slot = -1;
-int g_attempts = 0;
-ULONGLONG g_armedAt = 0;
+int g_captureFailures = 0;
+ULONGLONG g_armedAt = 0, g_retryAt = 0;
+uint32_t g_hideOffset = 0;
+// Game object fat pointer (data, vtable) in App, read from the handler; null until the game exists.
+uint32_t g_coreSlot = 0;
+std::atomic<uint8_t> g_hidden{0};
 
 // Rust String: capacity, pointer, length.
 struct RustString {
@@ -135,11 +149,55 @@ bool PassesApp(uint64_t function, uint64_t target)
     return false;
 }
 
+// mov rcx,[rsi+d]; mov rax,[rsi+d+8]: every such load in the handler must use the same d.
+uint32_t CoreSlot(uint64_t function)
+{
+    static uint8_t code[kDispatcherScan];
+    const uint32_t n = memory::Read(function, code, sizeof(code));
+    uint32_t slot = 0;
+    for (uint32_t i = 0; i + 14 <= n; i++) {
+        if (code[i] != 0x48 || code[i + 1] != 0x8B || code[i + 2] != 0x8E || code[i + 7] != 0x48 || code[i + 8] != 0x8B
+            || code[i + 9] != 0x86)
+            continue;
+        uint32_t a, b;
+        memcpy(&a, code + i + 3, 4);
+        memcpy(&b, code + i + 10, 4);
+        if (b != a + 8)
+            continue;
+        if (slot && slot != a)
+            return 0;
+        slot = a;
+    }
+    return slot && slot + 16 <= kAppProbe ? slot : 0;
+}
+
 bool Locate()
 {
     g_dispatcher = memory::Resolve("cg.graphics.dispatcher", kDispatcherSig);
     g_executor = memory::Resolve("cg.graphics.executor", kExecutorSig);
-    return g_dispatcher && g_executor && PassesApp(g_dispatcher, g_executor);
+    if (!g_dispatcher || !g_executor || !PassesApp(g_dispatcher, g_executor))
+        return false;
+    g_coreSlot = CoreSlot(g_dispatcher);
+    return true;
+}
+
+uint32_t DispU32(uint64_t match, uint32_t at)
+{
+    uint32_t v = 0;
+    return match && memory::Read(match + at, &v, sizeof(v)) == sizeof(v) ? v : 0;
+}
+
+// All three sites must name the same App field, inside the probed App range.
+uint32_t LocateHide()
+{
+    const uint32_t a = DispU32(g_dispatcher, kDispatcherHideAt);
+    const uint32_t b = DispU32(memory::Resolve("cg.graphics.hidekey", kHideKeySig), kHideKeyAt);
+    const uint32_t c = DispU32(memory::Resolve("cg.graphics.hidetoggle", kHideToggleSig), kHideToggleAt);
+    if (!a || a != b || a != c || a >= kAppProbe) {
+        Log("graphics: the client's hidden-UI flag was not found (0x%X 0x%X 0x%X); plugins ignore F12", a, b, c);
+        return 0;
+    }
+    return a;
 }
 
 bool ArmCapture()
@@ -200,6 +258,57 @@ bool Execute(uint64_t executor, RustString* out, uint64_t app, const char* cmd, 
     }
 }
 
+void CaptureTick()
+{
+    if (g_appState == kReady || g_appState == kUnavailable)
+        return;
+    const ULONGLONG now = GetTickCount64();
+    if (g_appState == kIdle) {
+        if (now < g_retryAt)
+            return;
+        if (!g_located) {
+            g_located = true;
+            if (!Locate()) {
+                g_appState = kUnavailable;
+                Log("graphics: client functions not found on this client build");
+                return;
+            }
+            g_hideOffset = LocateHide();
+        }
+        if (ArmCapture())
+            g_appState = kLocating;
+        else
+            g_retryAt = now + kCaptureRetryMs;
+        return;
+    }
+    uint64_t args[5] = {};
+    uint64_t hits = 0;
+    memory::Latest(g_slot, args, &hits);
+    const bool timedOut = hits == 0 && now - g_armedAt > kCaptureTimeoutMs;
+    if (hits == 0 && !timedOut)
+        return;
+    memory::Disarm(g_slot);
+    g_slot = -1;
+    if (timedOut || !memory::Probe(args[0], kAppProbe)) {
+        g_appState = ++g_captureFailures >= kCaptureFailures ? kUnavailable : kIdle;
+        g_retryAt = now + kCaptureRetryMs;
+        if (g_appState == kUnavailable)
+            Log("graphics: the client's settings were not found");
+        return;
+    }
+    g_app = args[0];
+    g_appState = kReady;
+    Log("graphics: client found");
+}
+
+void ReadHidden()
+{
+    uint8_t b = 0;
+    if (g_appState != kReady || !g_hideOffset || memory::Read(g_app + g_hideOffset, &b, 1) != 1 || b > 1)
+        b = 0;
+    g_hidden.store(b);
+}
+
 } // namespace
 
 uint8_t Command(const char* cmd)
@@ -225,58 +334,36 @@ uint8_t Command(const char* cmd)
 
 uint8_t State() { return g_state.load(); }
 
+uint8_t UiHidden() { return g_hidden.load(); }
+
 void Tick()
 {
+    CaptureTick();
+    ReadHidden();
     const uint8_t state = g_state.load();
     if (state == kUnavailable)
         return;
-    if (state == kReady) {
-        if (Pending())
-            PostRun();
+    if (g_appState == kUnavailable) {
+        GiveUp("the client was not found");
         return;
     }
+    if (!Pending())
+        return;
     if (state == kIdle) {
-        if (!Pending())
-            return;
         // Commands run on the window thread between frames; that needs the client to render there.
         if (GetCurrentThreadId() != overlay::WindowThread()) {
             GiveUp("the client renders on another thread");
             return;
         }
-        if (!g_executor && !Locate()) {
-            GiveUp("client functions not found on this client build");
-            return;
-        }
-        if (g_attempts >= kCaptureAttempts) {
-            GiveUp("the client's settings were not found");
-            return;
-        }
-        if (ArmCapture()) {
-            g_attempts++;
-            g_state.store(kLocating);
-        }
-        return;
+        g_state.store(kLocating);
     }
-    uint64_t args[5] = {};
-    uint64_t hits = 0;
-    memory::Latest(g_slot, args, &hits);
-    if (hits == 0) {
-        if (GetTickCount64() - g_armedAt > kCaptureTimeoutMs) {
-            memory::Disarm(g_slot);
-            g_slot = -1;
-            g_state.store(kIdle);
-        }
+    if (g_appState != kReady)
         return;
+    if (state != kReady) {
+        g_state.store(kReady);
+        Log("graphics: ready");
     }
-    memory::Disarm(g_slot);
-    g_slot = -1;
-    if (!memory::Probe(args[0], kAppProbe)) {
-        g_state.store(kIdle);
-        return;
-    }
-    g_app = args[0];
-    g_state.store(kReady);
-    Log("graphics: ready");
+    PostRun();
 }
 
 bool OnMessage(UINT msg, bool inFrame)
@@ -286,10 +373,14 @@ bool OnMessage(UINT msg, bool inFrame)
     g_posted.store(false);
     if (g_state.load() != kReady || inFrame)
         return true;
-    uint64_t renderer[2] = {};
-    if (memory::Read(g_app + kRendererSlot, renderer, sizeof(renderer)) != sizeof(renderer) || !renderer[0] || !renderer[1])
+    if (!g_coreSlot) {
+        GiveUp("the client's settings object was not found");
         return true;
-    if (!InClient(renderer[1])) {
+    }
+    uint64_t core[2] = {};
+    if (memory::Read(g_app + g_coreSlot, core, sizeof(core)) != sizeof(core) || !core[0] || !core[1])
+        return true;
+    if (!InClient(core[1])) {
         GiveUp("the client's settings object looks wrong");
         return true;
     }
