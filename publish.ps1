@@ -103,7 +103,7 @@ function Publish-Plugins([string]$target, [string[]]$only) {
     }
 }
 
-# -NoDx12 leaves the DX12 loader out; only test versions ship it.
+# -NoDx12 leaves the DX12 loader out.
 function Publish-Core([string]$target, [switch]$NoDx12) {
     dotnet publish (Join-Path $root 'framework\ChaosGate.Framework\ChaosGate.Framework.csproj') -c Release -o (Join-Path $target 'framework') -nologo -v q
     if ($LASTEXITCODE) { throw 'framework publish failed' }
@@ -171,7 +171,7 @@ function Build-PackageStaging([string[]]$needles) {
     $env:CHAOSGATE_PUBLIC = '1'
     try {
         Build-Overlay
-        Publish-Core $staging -NoDx12:(-not $Beta)
+        Publish-Core $staging
         Copy-Item (Join-Path $root 'overlay\build-public\chaosgate_overlay.dll') (Join-Path $staging 'overlay') -Force
         if ($Shared.Count) { Publish-Plugins $staging $Shared }
     }

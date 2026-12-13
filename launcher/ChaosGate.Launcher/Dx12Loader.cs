@@ -21,11 +21,11 @@ public static class Dx12Loader
     private static readonly TimeSpan Limit = TimeSpan.FromMinutes(6);
 
     public static async Task<InjectResult> RunAsync(string dataDir, string[] names, int? pid, DateTime startedUtc, string dllPath,
-                                                    string? loaderPath = null)
+                                                    string? loaderPath = null, string? settingsPath = null)
     {
         var exe = loaderPath ?? LoaderPath;
         if (!File.Exists(exe))
-            return new(Failed, "DX12 mode needs the test version of ChaosGate.", "dx12 overlay: ChaosGate.Dx12Loader.exe missing");
+            return new(Failed, "The DX12 loader is missing. Download ChaosGate again.", "dx12 overlay: ChaosGate.Dx12Loader.exe missing");
         var psi = new ProcessStartInfo(exe)
         {
             UseShellExecute = false,
@@ -48,6 +48,11 @@ public static class Dx12Loader
         }
         psi.ArgumentList.Add("--since");
         psi.ArgumentList.Add(new DateTimeOffset(startedUtc, TimeSpan.Zero).ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (settingsPath != null)
+        {
+            psi.ArgumentList.Add("--settings");
+            psi.ArgumentList.Add(settingsPath);
+        }
         psi.ArgumentList.Add("--dll");
         psi.ArgumentList.Add(dllPath);
 
