@@ -17,6 +17,7 @@
 namespace cg::texswap::core {
 
 constexpr uint32_t kMaxSide = 2048;
+constexpr uint32_t kStreamIdBit = 0x80000000u;
 constexpr size_t kMaxRegistryBytes = size_t(64) << 20;
 // Pixels of remembered game uploads, kept so a live change can be undone.
 constexpr size_t kMaxLiveBytes = size_t(64) << 20;

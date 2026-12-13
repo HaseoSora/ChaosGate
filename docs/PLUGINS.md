@@ -93,6 +93,18 @@ The plugin class implements `IChaosPlugin`:
 - `TextPages` (API level 12) draws the game's text pages (menus, names, chat in the bitmap font) at 2 to 8 times their size. Set the font the pages are decoded with (`SetFont`: the 16-colour text palette and the glyph tables, read from the running game), an HD glyph set per scale (`SetGlyphs`), then `SetMode(Upscale or Glyphs, scale)`. `Upscale` shows the game's own pixels through the HD image and looks like the game. Mode and glyph changes reach pages already on screen; a new scale reaches pages drawn from then on. Needs swaps on at game start (the default; still call `RequestTextureSwap(true)`). One plugin owns it at a time; its settings are cleared when it unloads. `Stats` gives counts only.
 - HD art for `TextureSwap`: art 2 to 8 times the texture's size on both sides (same layout scaled, at most 2048, e.g. 1024x1024 for a 256x256 atlas) is drawn from a larger GPU image of the overlay's own, so the game's UVs still land on the same cells. Pass it to `RegisterPng`, or to `Register(key, width, height, rgba)`. If the overlay cannot use it, the art shows at the texture's size and the log says why.
 
+- `StreamedTexturePack` (API level 15, Vulkan): registers an index of exact RGBA8 UNORM texture keys backed by a local file of tightly packed straight-alpha RGBA8 pixels. A `StreamedTexture` supplies the native key, the byte offset of its art, and the art dimensions. For example:
+
+  ```csharp
+  var key = TextureKey.Parse("256x256 exact 31436ad0f1f1e4e3");
+  var atlas = new StreamedTexture(key, byteOffset: 0, artWidth: 1024, artHeight: 1024);
+  _pack = StreamedTexturePack.Register(Path.Combine(context.ConfigDirectory, "art.rgba"), [atlas], maxScale: 4);
+  ```
+
+  Create the binary pixel file separately and keep it available while the pack is loaded. ChaosGate reads and resizes art when a matching texture is uploaded. The nominal scale can be 2–8, capped at 2048 pixels per side. RGB uses bilinear resizing and alpha uses nearest-neighbor. Use `Dispose` to unregister the pack. Unloading the plugin also unregisters packs it owns. Already loaded textures may need to be reuploaded before the first replacement appears. ChaosGate restores original pixels for images it still tracks when the pack is unregistered.
+
+  Ordinary texture swaps take precedence. When several packs match, the first registered pack wins. A pack accepts up to 20,000 distinct keys and a file up to 32 GiB. Four packs can be open at once. Only the current streamed texture's buffers are held in CPU memory. Streaming adds no capacity to the existing in-memory swap registry and skips images it cannot promote reversibly.
+
 `IChaosPlugin.HasSettings`: return `true` to get a Settings button on the plugin's card. The button opens a window whose body is `DrawSettings()`.
 
 `Ui` wraps Dear ImGui: windows, text, buttons, checkboxes, sliders, combos, colour pickers, tables, tabs, popups and tooltips. Buttons and checkboxes get the ChaosGate look. `Draw` draws `Line`, `Rect`, `RectFilled`, `Gradient`, `Triangle`, `Hexagon`, `Text`, `TextSpaced` (letter-spaced captions) and `Image` (a `GameTexture`). Pass `foreground: true` to draw over every window.

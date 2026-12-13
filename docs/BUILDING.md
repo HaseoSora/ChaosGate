@@ -11,3 +11,7 @@ cd ChaosGate
 The build goes to `dist`. Start `ChaosGate Launcher.exe` and pick your game folder if it isn't found automatically.
 
 Builds you make yourself never update themselves.
+
+## Vulkan texture pack test
+
+Build the test layer with `CHAOSGATE_TEST=1` and run `tools/test-streamed-texture-pack.ps1 -LlvmMingw C:\path\to\llvm-mingw`. It uses synthetic texture data to check that malformed and duplicate entries are rejected, a matching upload gets a 4× replacement, and unregistering the pack restores the original pixels. The test uses a temporary data directory and runs without the game.
