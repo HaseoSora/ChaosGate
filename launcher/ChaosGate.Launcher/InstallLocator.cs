@@ -6,6 +6,39 @@ public static class InstallLocator
     public static readonly string[] OfficialLauncherNames = { "Epitaph Launcher.exe", "Re-Fragment Launcher.exe" };
     public const string OfficialLauncherName = "Epitaph Launcher.exe";
 
+    /// <summary>The game's install root: the official launcher or the client exe under Data.</summary>
+    public static bool IsGameFolder(string dir)
+    {
+        try
+        {
+            if (OfficialLauncherNames.Any(n => File.Exists(Path.Combine(dir, n)))
+                || GameLauncher.KnownClients.Any(n => File.Exists(Path.Combine(dir, "Data", n + ".exe"))))
+                return true;
+            // A renamed official launcher, by version info; ChaosGate's own exes are skipped.
+            foreach (var exe in Directory.EnumerateFiles(dir, "*.exe"))
+            {
+                var name = Path.GetFileName(exe);
+                if (name.Equals(AppUpdater.ExeName, StringComparison.OrdinalIgnoreCase)
+                    || name.Equals(AppUpdater.LegacyExeName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    var v = System.Diagnostics.FileVersionInfo.GetVersionInfo(exe);
+                    if (IsOfficialLauncher(v.ProductName, v.OriginalFilename, v.InternalName))
+                        return true;
+                }
+                catch (Exception)
+                {
+                }
+            }
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     // Known names first; a renamed file is found by its version info, only next to Data\launcher.json.
     public static string? OfficialLauncherIn(string root)
     {

@@ -16,6 +16,20 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        // Portable data lives in <exe folder>\data, which in the game's folder is the game's own Data folder.
+        if (InstallLocator.IsGameFolder(AppContext.BaseDirectory))
+        {
+            // An update started this exe: confirm it, or the old updater puts the previous version back.
+            if (args.Contains(LauncherUpdate.UpdatedArg))
+            {
+                try { LauncherUpdate.Create().ConfirmStarted(); }
+                catch (Exception ex) { Log("update confirm: " + ex); }
+            }
+            ApplicationConfiguration.Initialize();
+            MessageBox.Show("ChaosGate can't run from the game's folder. Unzip ChaosGate into a new, empty folder outside the game's folder and start it from there.",
+                "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
         var restored = args.Contains(LauncherUpdate.RestoredArg);
         var restoredAgain = args.Contains(LauncherUpdate.RestoredAgainArg);
         var handoff = args.Contains(LauncherUpdate.UpdatedArg) || restored || restoredAgain;

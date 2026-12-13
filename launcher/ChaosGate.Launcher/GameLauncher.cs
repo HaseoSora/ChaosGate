@@ -79,7 +79,7 @@ public static class GameLauncher
     }
 
     // Public and PTR clients read the same controller, so either one counts as a running game.
-    private static readonly string[] KnownClients = { "Epitaph", "Epitaph PTR", "Re-Fragment", "Re-Fragment PTR" };
+    internal static readonly string[] KnownClients = { "Epitaph", "Epitaph PTR", "Re-Fragment", "Re-Fragment PTR" };
 
     /// <summary>Loads the overlay into the DX12 client once its window is up; pid when the launcher started it.</summary>
     public static Task<InjectResult> InjectDx12Async(GameInstall install, int? pid, DateTime startedUtc) =>
