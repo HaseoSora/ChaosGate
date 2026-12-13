@@ -435,7 +435,7 @@ static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) 
               sizeof(TexSwapShown) == sizeof(texswap::Shown));
 uint32_t TexStreamOpen(const wchar_t* path, const texswap::core::StreamTexture* rows, uint32_t count, uint32_t maxScale)
 {
-    if (overlay::Dx12Mode() || texswap::Current() < texswap::On)
+    if ((overlay::Dx12Mode() ? texswap::d3d::ApiState() : texswap::Current()) < texswap::On)
         return 0;
     return texswap::core::OpenStreamPack(path, rows, count, maxScale);
 }
