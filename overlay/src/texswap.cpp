@@ -658,9 +658,16 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     QueryPerformanceCounter(&t0);
     VkBuffer staging = VK_NULL_HANDLE;
     why = CreateHdImage(d, img, *p);
-    if (!why)
-        why = art ? AddStaging(d, *p, art->rgba.data(), art->artW, art->artH, IsBgra8(img.format), &staging)
-                  : AddStaging(d, *p, t_copy.data(), gw, gh, false, &staging);
+    StagedArt pixels;
+    if (!why) {
+        if (art) {
+            pixels = ReadStagedArt(*art);
+            why = pixels.pixels ? AddStaging(d, *p, pixels.pixels, art->artW, art->artH, IsBgra8(img.format), &staging)
+                                : "replacement pixels unavailable";
+        } else {
+            why = AddStaging(d, *p, t_copy.data(), gw, gh, false, &staging);
+        }
+    }
     if (why) {
         FreePromo(d, *p);
         return fallback(why);
@@ -766,7 +773,9 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
             hit = nullptr;
     }
     VkBuffer staging = VK_NULL_HANDLE;
-    const char* why = hit ? AddStaging(d, *p, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(f), &staging)
+    const auto pixels = hit ? ReadStagedArt(*hit) : StagedArt{};
+    const char* why = hit ? (pixels.pixels ? AddStaging(d, *p, pixels.pixels, hit->artW, hit->artH, IsBgra8(f), &staging)
+                                          : "replacement pixels unavailable")
                           : AddStaging(d, *p, t_copy.data(), w, h, false, &staging);
     if (why)
         return PromoUnreadable(d, *p, gameImg, why, w, h);
@@ -2159,10 +2168,11 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     if (bpp != 4)
         return;
     const uint32_t k = pk >= kMinScale ? pk : (hit && hit->scale > 1 ? hit->scale : 1);
+    const bool streamed = hit && (hit->id & kStreamIdBit);
     bool noHd = false;
     if (k >= kMinScale && Promote(d, cmd, dstImage, k, hit, exact, mask, us, &noHd))
         return;
-    if (hit && (hit->id & kStreamIdBit))
+    if (streamed)
         return; // Streamed replacements preserve the original staged upload.
     const uint32_t shown = hit && WriteHit1x(d, *hit, staged, us) ? hit->id : 0;
     // Live writes into the game's image use its tracked layout, which only plain sampled textures keep simple.
@@ -2342,6 +2352,7 @@ void Pump(Dev* d, VkQueue queue)
     }
 
     std::vector<Work> work;
+    unsigned streamWrites = 0;
     {
         std::lock_guard<std::mutex> rl(g_regLock);
         for (auto& lv : lives) {
@@ -2382,7 +2393,21 @@ void Pump(Dev* d, VkQueue queue)
                          lv->w, lv->h);
             if (wait)
                 continue;
-            const char* why = want ? MakeStaging(d, wk.tw, wk.th, want->rgba.data(), want->artW, want->artH, IsBgra8(lv->format), &wk.st)
+            if (id & kStreamIdBit) {
+                if (streamWrites >= kStreamWritesPerSubmit) {
+                    d->retry = true;
+                    continue;
+                }
+                ++streamWrites;
+            }
+            const auto pixels = want ? ReadStagedArt(*want) : StagedArt{};
+            if (pixels.registryChanged) {
+                d->retry = true;
+                continue;
+            }
+            const char* why = want ? (pixels.pixels ? MakeStaging(d, wk.tw, wk.th, pixels.pixels, want->artW, want->artH,
+                                                                  IsBgra8(lv->format), &wk.st)
+                                                   : "replacement pixels unavailable")
                                    : MakeStaging(d, wk.tw, wk.th, lv->orig.data(), lv->w, lv->h, false, &wk.st);
             if (why) {
                 LiveNote(why, lv->w, lv->h);
