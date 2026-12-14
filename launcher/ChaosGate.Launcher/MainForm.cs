@@ -1066,7 +1066,14 @@ public sealed class MainForm : Form
     private void UpdateLoginLine()
     {
         var user = LoginStore.LoadUsername();
-        if (user != null)
+        if (user != null && LoginStore.IsCreateName(user))
+        {
+            const string create = "The saved name ends in _C, which makes the server create the account again. Automatic login is off until you save it without _C.";
+            _loginRow.Set("Ends in _C. Save it again.", Level.Warn, create);
+            _loginValue.Text = create;
+            _loginValue.ForeColor = T.Warn;
+        }
+        else if (user != null)
         {
             _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, saved, automatic" : $"{user}, automatic login off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
             _loginValue.Text = "Login saved for " + user;
@@ -1166,7 +1173,7 @@ public sealed class MainForm : Form
                      && (!install.IsDx12 || Dx12Loader.Available);
         var block = wanted ? OverlayBlock() : null;
         var overlay = wanted && block == null;
-        var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists;
+        var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists && !LoginStore.IsCreateName(LoginStore.LoadUsername());
         var dx12 = overlay && install.IsDx12;
         // Before the facts, so they show the prefix as the game will see it.
         var wine = overlay && !dx12 && WineMode.OnLinux ? await Task.Run(() => WineMode.Prepare(install.Client)) : (WineMode.Result?)null;
