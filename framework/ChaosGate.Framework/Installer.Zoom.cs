@@ -5,7 +5,7 @@ namespace ChaosGate;
 // "Scale with window": resizing the manager zooms everything in it. The window size is the stored state (overlay-imgui.ini).
 internal static partial class Installer
 {
-    private static float _zoom = 1f, _zoomScale;
+    private static float _zoom = 1f, _zoomScale, _snapZoom = 1f;
     private static Vector2 _rectPos, _rectSize, _press;
     private static bool _haveRect, _snap, _forced, _wasDown, _zoomOn;
     private static ManagerZoom.Drag? _drag;
@@ -46,7 +46,9 @@ internal static partial class Installer
         Vector2 pos = default, size = default;
         if (_drag is { } d && Keys.LeftButtonDown)
         {
-            (pos, size) = ManagerZoom.Follow(d, Ui.MousePos, b, min, max);
+            // ImGui reports no mouse position after the cursor leaves the window or the game loses focus.
+            var mouse = Ui.MousePos;
+            (pos, size) = ValidMouse(mouse) ? ManagerZoom.Follow(d, mouse, b, min, max) : (_rectPos, _rectSize);
             _forced = true;
         }
 #if CHAOSGATE_TEST
@@ -62,7 +64,7 @@ internal static partial class Installer
         else if (_haveRect && (_snap || _zoomScale != scale))
         {
             // A new UI size keeps the zoom; a snap fits the window as it is.
-            var z = ManagerZoom.Clamp(_zoomScale != scale ? _zoom : ManagerZoom.Fit(_rectSize, b), min, max, _zoom);
+            var z = ManagerZoom.Clamp(_zoomScale != scale ? _zoom : _snapZoom, min, max, _zoom);
             size = ManagerZoom.SizeAt(b, z);
             pos = ManagerZoom.KeepOnScreen(_rectPos, _rectSize, size, display);
             _forced = true;
@@ -92,7 +94,7 @@ internal static partial class Installer
             var b = ManagerZoom.BaseSize * scale;
             var (min, max) = ManagerZoom.Range(scale, Ui.DisplaySize);
             var mouse = Ui.MousePos;
-            if (down && !_wasDown)
+            if (down && !_wasDown && ValidMouse(mouse))
                 _press = mouse;
             if (!down)
                 _drag = null;
@@ -103,8 +105,15 @@ internal static partial class Installer
                     _drag = ManagerZoom.Start(pos, pos + size, edges, mouse);
             }
             z = ManagerZoom.Clamp(ManagerZoom.Fit(size, b), min, max, _zoom);
-            if (!down && !ManagerZoom.Fits(size, b, z))
+            // A display too small for the minimum zoom (device reset, mode switch) must not shrink the saved window.
+            if (!down && max >= ManagerZoom.MinZoom && !ManagerZoom.Fits(size, b, z))
+            {
                 _snap = true;
+                // Keyboard resizing moves one axis: keep the axis that changed, so growing works too.
+                var zx = size.X / b.X;
+                var zy = size.Y / b.Y;
+                _snapZoom = MathF.Abs(zx - _zoom) >= MathF.Abs(zy - _zoom) ? zx : zy;
+            }
             _zoom = z;
         }
         _wasDown = down;
@@ -141,6 +150,8 @@ internal static partial class Installer
         _zoomVars = 0;
         Ui.Zoom = 1f;
     }
+
+    private static bool ValidMouse(Vector2 m) => MathF.Abs(m.X) < 1e30f && MathF.Abs(m.Y) < 1e30f;
 
     private static void ZoomMenuClosed()
     {
