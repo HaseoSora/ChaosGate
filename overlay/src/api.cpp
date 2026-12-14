@@ -7,12 +7,12 @@
 #include "codewrite.h"
 #include "crt.h"
 #include "graphics.h"
-#include "hudlayer.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "log.h"
 #include "memory.h"
 #include "overlay.h"
+#include "post.h"
 #include "textures.h"
 #include "textures_dx12.h"
 #include "texswap.h"
@@ -327,18 +327,8 @@ void StyleSetParams(const StyleParams* p)
     s.WindowTitleAlign = V(p->windowTitleAlign);
     s.FontScaleMain = p->fontScale < 0.6f ? 0.6f : p->fontScale > 2.5f ? 2.5f : p->fontScale;
 }
-// The foreground layer is the game window's, wherever the calling window sits. Inside a HUD window, and for layer 2, it is
-// the HUD foreground.
-ImDrawList* L(int32_t layer)
-{
-    if (g_suppress)
-        return g_scratch;
-    if (layer == 0)
-        return ImGui::GetWindowDrawList();
-    if (ImDrawList* hud = hudlayer::Foreground(layer))
-        return hud;
-    return ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
-}
+// The foreground layer is the game window's, wherever the calling window sits.
+ImDrawList* L(int32_t layer) { return g_suppress ? g_scratch : layer == 1 ? ImGui::GetForegroundDrawList(ImGui::GetMainViewport()) : ImGui::GetWindowDrawList(); }
 ImU32 U(Vec4 c) { return ImGui::ColorConvertFloat4ToU32(C(c)); }
 void DrawLine(int32_t l, Vec2 a, Vec2 b, Vec4 c, float t) { L(l)->AddLine(P(a), P(b), U(c), t); }
 void DrawRect(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r, float t) { L(l)->AddRect(P(a), P(b), U(c), r, t); }
@@ -416,11 +406,15 @@ uint8_t CrtState_(CrtState* out, uint32_t size)
     memcpy(out, &a, size < sizeof(a) ? size : sizeof(a));
     return s.available;
 }
-void UiSetWindowLayer(int32_t layer)
+static_assert(sizeof(PostFilterParams) == 40 && sizeof(PostFilterParams) == sizeof(post::Params));
+void PostFilterSet(const PostFilterParams* p, uint32_t size)
 {
-    if (layer == 0 || layer == 1)
-        hudlayer::SetWindowLayer(layer);
+    PostFilterParams a{};
+    if (p)
+        memcpy(&a, p, size < sizeof(a) ? size : sizeof(a));
+    post::Set({a.kind, a.resolution, a.thickness, a.scanline, a.mask, a.curvature, a.sharpness, a.corners, a.gain, a.saturation});
 }
+uint8_t PostFilterStatus() { return post::Status(); }
 
 // ImGui's fringe points outward only for clockwise screen order (positive shoelace area with y down).
 void DrawPolygon(int32_t l, const Vec2* p, int32_t n, Vec4 col)
@@ -560,7 +554,7 @@ const NativeApi kTable = {
     graphics::UiHidden, UiSuppress,
     TexStreamOpen, TexStreamClose,
     RootMode, RootArmEx, codewrite::Swap,
-    CrtState_, UiSetWindowLayer,
+    CrtState_, PostFilterSet, PostFilterStatus,
 };
 
 } // namespace

@@ -42,6 +42,11 @@ struct CrtState {
     float controls[14];
     Vec2 picturePos, pictureSize;
 };
+// Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast; resolution 0 512x448, 1 1024x896, 2 the picture's own size.
+struct PostFilterParams {
+    uint32_t kind, resolution;
+    float thickness, scanline, mask, curvature, sharpness, corners, gain, saturation;
+};
 
 struct StyleParams {
     float alpha, windowRounding, childRounding, frameRounding, popupRounding, scrollbarRounding, grabRounding, tabRounding;
@@ -257,11 +262,12 @@ struct NativeApi {
     // 3 refused (range, or overlap with a root trap or another patch).
     uint8_t (*codeSwap)(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t* to, uint8_t restore);
 
-    // v21: the game's CRT filter (crt.h), read only; 1 when available. Layer of the current window's root window and all
-    // its child windows for this frame: 0 sharp, 1 HUD. HUD windows go through the game's CRT look while it is on; draw layer 2, and
-    // layer 1 inside a HUD window, is the HUD foreground above them.
+    // v21: the game's CRT filter (crt.h), read only; 1 when available. The post filter over the whole finished frame
+    // (post.h): set replaces the request (kind 0 turns it off); status 0 off, 1 running, 2 waiting while the game's CRT
+    // filter is on, 3 not available on this renderer, 4 off after a renderer error.
     uint8_t (*crtState)(CrtState* out, uint32_t size);
-    void (*uiSetWindowLayer)(int32_t layer);
+    void (*postFilterSet)(const PostFilterParams* p, uint32_t size);
+    uint8_t (*postFilterStatus)();
 };
 
 // Filled in by the framework's Initialize.

@@ -1,0 +1,178 @@
+#include "post.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+#include "crt.h"
+#include "log.h"
+
+namespace cg::post {
+namespace {
+
+Params g_req{};
+Plan g_plan;
+uint8_t g_status = kStatusOff;
+bool g_failed = false;
+bool g_loggedBlind = false;
+// Picture shape to use while the game's state cannot be read: the last one read, else the whole frame.
+uint8_t g_aspect = 2;
+uint8_t g_loggedStatus = 0xFF;
+uint32_t g_loggedKind = 0xFFFFFFFF;
+ULONGLONG g_loggedAt = 0;
+char g_why[96] = "";
+
+float Clamp(float v, float lo, float hi, float def) { return std::isfinite(v) ? std::clamp(v, lo, hi) : def; }
+
+const char* KindName(uint32_t k) { return k == kScanlines ? "scanlines" : k == kLottes ? "CRT Lottes Fast" : "off"; }
+
+// One line per change of what the filter does, at most one a second; a later change is logged once the second has passed.
+void LogStatus()
+{
+    if (g_status == g_loggedStatus && g_req.kind == g_loggedKind)
+        return;
+    const ULONGLONG now = GetTickCount64();
+    if (g_loggedAt && now - g_loggedAt < 1000)
+        return;
+    g_loggedAt = now;
+    g_loggedStatus = g_status;
+    g_loggedKind = g_req.kind;
+    switch (g_status) {
+    case kStatusOff: Log("post filter: off"); break;
+    case kStatusRunning: Log("post filter: %s on", KindName(g_req.kind)); break;
+    case kStatusGameFilter: Log("post filter: %s waits, the game's CRT filter is on", KindName(g_req.kind)); break;
+    case kStatusUnsupported: Log("post filter: %s requested, not available on DX12 yet", KindName(g_req.kind)); break;
+    default: Log("post filter: %s requested, off after a renderer error (%s)", KindName(g_req.kind), g_why); break;
+    }
+}
+
+} // namespace
+
+void Set(const Params& in)
+{
+    Params p{};
+    p.kind = in.kind <= kLottes ? in.kind : kOff;
+    p.resolution = in.resolution <= 2 ? in.resolution : 0;
+    p.thickness = Clamp(in.thickness, 0.0f, 1.0f, 0.35f);
+    p.scanline = Clamp(in.scanline, 0.0f, 1.0f, 0.5f);
+    p.mask = Clamp(in.mask, 0.0f, 1.0f, 0.5f);
+    p.curvature = Clamp(in.curvature, 0.0f, 0.25f, 0.02f);
+    p.sharpness = Clamp(in.sharpness, 1.0f, 3.0f, 2.5f);
+    p.corners = Clamp(in.corners, 0.0f, 11.0f, 3.0f);
+    p.gain = Clamp(in.gain, 0.5f, 2.0f, 1.0f);
+    p.saturation = Clamp(in.saturation, 0.0f, 2.0f, 1.0f);
+    g_req = p;
+}
+
+Params Requested() { return g_req; }
+
+uint8_t Status() { return g_status; }
+
+void Build(const FrameFacts& f)
+{
+    g_plan.active = false;
+    const crt::State c = crt::Get();
+    if (c.available)
+        g_aspect = c.aspect;
+    if (g_req.kind == kOff) {
+        g_status = kStatusOff;
+    } else if (c.available && c.kind != crt::kOff) {
+        g_status = kStatusGameFilter;
+    } else if (f.dx12) {
+        g_status = kStatusUnsupported;
+    } else if (g_failed) {
+        g_status = kStatusFailed;
+    } else {
+        g_status = kStatusRunning;
+        if (!c.available && !g_loggedBlind) {
+            g_loggedBlind = true;
+            Log("post filter: the game's CRT setting cannot be read; the filter runs without checking it");
+        }
+    }
+    LogStatus();
+    if (g_status != kStatusRunning || f.width == 0 || f.height == 0)
+        return;
+    float x, y, w, h;
+    crt::Picture(g_aspect, (float)f.width, (float)f.height, &x, &y, &w, &h);
+    if (w < 8.0f || h < 8.0f)
+        return;
+    g_plan.sx = x;
+    g_plan.sy = y;
+    g_plan.sw = w;
+    g_plan.sh = h;
+    g_plan.kind = g_req.kind;
+    g_plan.srgb = f.srgb;
+    g_plan.p = g_req;
+    if (g_req.kind == kLottes) {
+        // The CRT passes draw into a whole-pixel picture, like the client's fitted output.
+        const float x0 = std::round(x), y0 = std::round(y);
+        w = std::max(1.0f, std::round(x + w) - x0);
+        h = std::max(1.0f, std::round(y + h) - y0);
+        x = x0;
+        y = y0;
+        if (g_req.resolution == 0) {
+            g_plan.gridW = 512;
+            g_plan.gridH = 448;
+        } else if (g_req.resolution == 1) {
+            g_plan.gridW = 1024;
+            g_plan.gridH = 896;
+        } else {
+            g_plan.gridW = (uint32_t)w;
+            g_plan.gridH = (uint32_t)h;
+            g_plan.sx = x;
+            g_plan.sy = y;
+            g_plan.sw = w;
+            g_plan.sh = h;
+        }
+    }
+    g_plan.px = x;
+    g_plan.py = y;
+    g_plan.pw = w;
+    g_plan.ph = h;
+    g_plan.active = true;
+}
+
+const Plan& Current() { return g_plan; }
+
+void BackendFailed(const char* why)
+{
+    g_plan.active = false;
+    if (g_failed)
+        return;
+    g_failed = true;
+    snprintf(g_why, sizeof(g_why), "%s", why);
+    Log("post filter: %s; off for this session", why);
+}
+
+void Describe(char* out, unsigned size)
+{
+    switch (g_status) {
+    case kStatusOff: snprintf(out, size, "off"); break;
+    case kStatusRunning:
+        if (g_plan.kind == kLottes)
+            snprintf(out, size, "%s, %ux%u grid, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.gridW, g_plan.gridH, g_plan.pw, g_plan.ph);
+        else
+            snprintf(out, size, "%s, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.pw, g_plan.ph);
+        break;
+    case kStatusGameFilter: snprintf(out, size, "waiting (the game's CRT filter is on)"); break;
+    case kStatusUnsupported: snprintf(out, size, "not available on DX12 yet"); break;
+    default: snprintf(out, size, "off (%s)", g_why); break;
+    }
+}
+
+void LottesTone(float thin, float mask, float out[4])
+{
+    // CrtsTone(contrast 1, saturation 0, thin, mask) with MASK 1.
+    mask = 0.5f + mask * 0.5f;
+    const float contrast = 1.0f;
+    const float midOut = 0.18f / ((1.5f - thin) * (0.5f * mask + 0.5f));
+    const float pMidIn = std::pow(0.18f, contrast);
+    out[0] = contrast;
+    out[1] = ((-pMidIn) + midOut) / ((1.0f - pMidIn) * midOut);
+    out[2] = ((-pMidIn) * midOut + pMidIn) / (midOut * (-pMidIn) + midOut);
+    out[3] = contrast + 0.0f;
+}
+
+} // namespace cg::post

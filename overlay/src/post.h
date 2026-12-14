@@ -1,0 +1,53 @@
+#pragma once
+#include <cstdint>
+
+namespace cg::post {
+
+// Full-frame filter over the finished frame (game picture and all overlay UI), drawn after the overlay's own pass.
+// It never runs while the game's own CRT filter is on. Render thread only.
+
+enum : uint32_t { kOff = 0, kScanlines = 1, kLottes = 2 };
+enum : uint8_t { kStatusOff = 0, kStatusRunning = 1, kStatusGameFilter = 2, kStatusUnsupported = 3, kStatusFailed = 4 };
+
+// Mirrors api::PostFilterParams.
+struct Params {
+    uint32_t kind;
+    uint32_t resolution; // Lottes input grid: 0 512x448, 1 1024x896, 2 the picture's own size
+    float thickness;     // Scanlines
+    float scanline, mask, curvature, sharpness, corners; // Lottes
+    float gain, saturation;
+};
+
+// Clamps and stores the request; kind kOff turns the filter off.
+void Set(const Params& p);
+Params Requested();
+uint8_t Status();
+
+struct Plan {
+    bool active = false;
+    uint32_t kind = kOff;
+    bool srgb = false;
+    // Framebuffer pixels. p* is where the filter writes (the game's fitted picture, whole pixels for Lottes); s* is the
+    // picture it reads.
+    float px = 0, py = 0, pw = 0, ph = 0;
+    float sx = 0, sy = 0, sw = 0, sh = 0;
+    uint32_t gridW = 0, gridH = 0;
+    Params p{};
+};
+
+struct FrameFacts {
+    bool dx12;
+    bool srgb;
+    uint32_t width, height;
+};
+// After ImGui::Render, with the game's CRT state of this frame already read.
+void Build(const FrameFacts& f);
+const Plan& Current();
+// The renderer cannot run the filter; it stays off for this session.
+void BackendFailed(const char* why);
+void Describe(char* out, unsigned size);
+
+// Lottes tone constants (CrtsTone with contrast 1, saturation 0) for the backends.
+void LottesTone(float thin, float mask, float out[4]);
+
+} // namespace cg::post

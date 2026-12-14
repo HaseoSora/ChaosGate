@@ -105,6 +105,7 @@ internal sealed class PluginLoadContext : AssemblyLoadContext
         foreach (var pack in streamedPacks)
             pack.Dispose();
         TextPages.Release(this);
+        PostFilter.Release(this);
         return left.Length + swaps.Length + streamedPacks.Length;
     }
 

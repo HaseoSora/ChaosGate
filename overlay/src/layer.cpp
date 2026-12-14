@@ -8,11 +8,10 @@
 #include <vector>
 
 #include "dx12.h"
-#include "hudlayer.h"
-#include "hudlayer_vk.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "log.h"
+#include "post_vk.h"
 #include "memory.h"
 #include "overlay.h"
 #include "perf.h"
@@ -77,7 +76,8 @@ struct SwapchainData {
     std::vector<VkCommandBuffer> cmds;
     std::vector<VkFence> fences;
     std::vector<VkSemaphore> semaphores;
-    cg::hudlayer::vk::Swap* hud = nullptr;
+    VkImageUsageFlags usage = 0;
+    cg::post::vk::Swap* post = nullptr;
 };
 
 std::mutex g_mapLock;
@@ -353,11 +353,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateSwapchainKHR(VkDevice device, const VkSw
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
 
+    // Transfer source lets the post filter copy the finished frame; without it only the filter is unavailable.
     VkSwapchainCreateInfoKHR patched = *ci;
-    patched.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    patched.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkResult r = d->CreateSwapchainKHR(device, &patched, alloc, out);
-    if (r != VK_SUCCESS && patched.imageUsage != ci->imageUsage)
+    if (r != VK_SUCCESS && patched.imageUsage != (ci->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        patched.imageUsage = ci->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        r = d->CreateSwapchainKHR(device, &patched, alloc, out);
+    }
+    if (r != VK_SUCCESS && patched.imageUsage != ci->imageUsage) {
+        patched.imageUsage = ci->imageUsage;
         r = d->CreateSwapchainKHR(device, ci, alloc, out);
+    }
     if (r != VK_SUCCESS) {
         cg::Log("vkCreateSwapchainKHR failed result=%d", r);
         return r;
@@ -369,6 +376,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateSwapchainKHR(VkDevice device, const VkSw
     s->format = ci->imageFormat;
     s->extent = ci->imageExtent;
     s->presentMode = ci->presentMode;
+    s->usage = patched.imageUsage;
     uint32_t n = 0;
     d->GetSwapchainImagesKHR(device, *out, &n, nullptr);
     s->images.resize(n);
@@ -400,7 +408,7 @@ void DestroySwapchainResources(SwapchainData* s)
             live.push_back(f);
     if (!live.empty())
         d->WaitForFences(dev, (uint32_t)live.size(), live.data(), VK_TRUE, 2000000000ull);
-    cg::hudlayer::vk::Destroy(s->hud);
+    cg::post::vk::Destroy(s->post);
     for (VkFence f : s->fences) d->DestroyFence(dev, f, nullptr);
     for (VkSemaphore x : s->semaphores) d->DestroySemaphore(dev, x, nullptr);
     for (VkFramebuffer fb : s->framebuffers) d->DestroyFramebuffer(dev, fb, nullptr);
@@ -610,33 +618,19 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
             renewFence();
             return VK_NULL_HANDLE;
         }
-        const cg::hudlayer::Plan& plan = cg::hudlayer::Current();
-        const bool planned = plan.active;
-        const cg::hudlayer::vk::Target ht{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size()};
-        const bool layered = cg::hudlayer::vk::Record(s->hud, ht, cmd, index);
         VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rbi.renderPass = s->renderPass;
         rbi.framebuffer = s->framebuffers[index];
         rbi.renderArea.extent = s->extent;
         d->CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-        if (layered)
-            cg::hudlayer::vk::Composite(s->hud, cmd);
-        cg::hudlayer::vk::Mark(s->hud, cmd, index, 2);
         // Textures were uploaded by textures::ProcessImGui before any viewport rendered.
-        if (!planned) {
-            ImGui_ImplVulkan_RenderDrawData(dd, cmd);
-        } else {
-            // The HUD foreground is only in the plan's lists; without the layer they draw sharp, HUD first.
-            if (!layered && plan.hud.CmdLists.Size)
-                ImGui_ImplVulkan_RenderDrawData(const_cast<ImDrawData*>(&plan.hud), cmd);
-            if (plan.sharp.CmdLists.Size)
-                ImGui_ImplVulkan_RenderDrawData(const_cast<ImDrawData*>(&plan.sharp), cmd);
-        }
+        ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
-        cg::hudlayer::vk::Mark(s->hud, cmd, index, 3);
+        const cg::post::vk::Target pt{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size(), s->usage};
+        cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");
-            cg::hudlayer::vk::Disarm(s->hud, index);
+            cg::post::vk::Disarm(s->post, index);
             renewFence();
             return VK_NULL_HANDLE;
         }
@@ -653,7 +647,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         VkResult r = d->QueueSubmit(queue, 1, &si, fence);
         if (r != VK_SUCCESS) {
             cg::Log("overlay: vkQueueSubmit failed result=%d", r);
-            cg::hudlayer::vk::Disarm(s->hud, index);
+            cg::post::vk::Disarm(s->post, index);
             renewFence();
             return VK_NULL_HANDLE;
         }

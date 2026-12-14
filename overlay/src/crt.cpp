@@ -46,6 +46,9 @@ State g_state{};
 uint8_t g_phase = kIdle;
 Offsets g_off{};
 bool g_loggedValues = false, g_loggedFirst = false, g_loggedFilter = false;
+// Settings last logged and when; changes are logged at most once a second, the latest one once the second has passed.
+uint8_t g_logged[4] = {};
+ULONGLONG g_loggedAt = 0;
 char g_why[96] = "not read yet";
 
 #ifdef CG_TEST
@@ -97,7 +100,7 @@ void Fail(const char* why)
     g_phase = kGone;
     snprintf(g_why, sizeof(g_why), "%s", why);
     Publish(State{});
-    Log("crt: %s; the game's CRT filter state is unavailable, HUD windows draw sharp", why);
+    Log("crt: %s; the game's CRT filter state is unavailable", why);
 }
 
 // All three sites must agree on one renderer base and on the field layout around it.
@@ -185,10 +188,18 @@ void ReadFrame(uint64_t app)
     }
     const float res = s.controls[7];
     s.crtResolution = res >= 2.0f ? 2u : res >= 1.0f ? 1u : 0u;
+    const uint8_t seen[4] = {crtOn, preset, filter, aspect};
     if (!g_loggedFirst) {
         g_loggedFirst = true;
+        memcpy(g_logged, seen, sizeof(seen));
+        g_loggedAt = GetTickCount64();
         Log("crt: first read: kind %u thickness %.3f gain %.3f saturation %.3f aspect %u", s.kind, s.thickness, s.gain,
             s.saturation, s.aspect);
+    } else if (memcmp(g_logged, seen, sizeof(seen)) != 0 && GetTickCount64() - g_loggedAt >= 1000) {
+        memcpy(g_logged, seen, sizeof(seen));
+        g_loggedAt = GetTickCount64();
+        Log("crt: changed: kind %u (crt %u, shader_preset %u), image_filter %u, aspect %u, thickness %.3f", s.kind, crtOn, preset,
+            filter, aspect, s.thickness);
     }
     Publish(s);
 }

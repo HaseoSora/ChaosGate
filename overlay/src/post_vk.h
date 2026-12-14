@@ -1,0 +1,29 @@
+#pragma once
+#include "vkcommon.h"
+
+namespace cg::post::vk {
+
+// Vulkan side of the post filter (post.h), per swapchain. Render thread with the render lock held.
+struct Swap;
+
+struct Target {
+    void* deviceKey;
+    VkDevice device;
+    VkPhysicalDevice physical;
+    uint32_t family;
+    VkRenderPass mainPass; // the overlay's swapchain pass: load, store, present layout before and after
+    VkFormat format;
+    VkExtent2D extent;
+    uint32_t images;
+    VkImageUsageFlags usage;
+};
+
+// After the overlay's pass, in the same command buffer, with the image back in the present layout. Copies the
+// picture out of the swapchain image and draws the filter back into it through the overlay's pass.
+void Record(Swap*& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer);
+// The command buffer was not submitted: its timestamps will not be written.
+void Disarm(Swap* s, uint32_t index);
+// The swapchain's fences are signalled.
+void Destroy(Swap*& s);
+
+} // namespace cg::post::vk
