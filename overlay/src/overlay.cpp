@@ -90,15 +90,16 @@ int WINAPI HkGetSystemMetrics(int index)
     return index == SM_IMMENABLED && !g_imeReal ? 1 : g_metrics(index);
 }
 
-// Swaps one entry in the client's import table; returns the old target.
-void* SwapImport(const char* dll, const char* name, void* hook)
+// Swaps every matching entry in the client's import table; returns how many.
+int SwapImport(const char* dll, const char* name, void* hook)
 {
     auto base = (uint8_t*)GetModuleHandleW(nullptr);
     auto dos = (IMAGE_DOS_HEADER*)base;
     auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
     const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress)
-        return nullptr;
+        return 0;
+    int swapped = 0;
     for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; ++d) {
         if (_stricmp((const char*)(base + d->Name), dll) != 0 || !d->OriginalFirstThunk)
             continue;
@@ -112,13 +113,13 @@ void* SwapImport(const char* dll, const char* name, void* hook)
                 continue;
             DWORD old = 0;
             if (!VirtualProtect(&slots->u1.Function, sizeof(void*), PAGE_READWRITE, &old))
-                return nullptr;
-            void* prev = (void*)InterlockedExchangePointer((void**)&slots->u1.Function, hook);
+                continue;
+            InterlockedExchangePointer((void**)&slots->u1.Function, hook);
             VirtualProtect(&slots->u1.Function, sizeof(void*), old, &old);
-            return prev;
+            ++swapped;
         }
     }
-    return nullptr;
+    return swapped;
 }
 
 void HookImeUnderWine()
@@ -133,14 +134,16 @@ void HookImeUnderWine()
     g_metrics = &GetSystemMetrics;
     g_imeReal = GetSystemMetrics(SM_IMMENABLED) != 0;
     g_assocEx = (AssocExFn)GetProcAddress(GetModuleHandleW(L"imm32.dll"), "ImmAssociateContextEx");
-    if (!g_assocEx || !SwapImport("imm32.dll", "ImmAssociateContextEx", (void*)&HkAssociateContextEx)) {
+    const int assoc = g_assocEx ? SwapImport("imm32.dll", "ImmAssociateContextEx", (void*)&HkAssociateContextEx) : 0;
+    if (!assoc) {
         Log("text input: Wine, the client's ImmAssociateContextEx import was not found; chat state stays unknown");
         return;
     }
-    if (!g_imeReal && !SwapImport("user32.dll", "GetSystemMetrics", (void*)&HkGetSystemMetrics))
+    const int metrics = g_imeReal ? 0 : SwapImport("user32.dll", "GetSystemMetrics", (void*)&HkGetSystemMetrics);
+    if (!g_imeReal && !metrics)
         Log("text input: Wine, GetSystemMetrics import not found; chat state stays unknown");
     else
-        Log("text input: Wine%s, following the client's IME calls", g_imeReal ? " with an IME" : "");
+        Log("text input: Wine%s, following the client's IME calls (%d+%d imports)", g_imeReal ? " with an IME" : "", assoc, metrics);
 }
 
 // winit leaves IME detached from the window until the game asks for text input.
@@ -569,6 +572,7 @@ bool BindWindow(HWND hwnd)
         return false;
     g_origProc = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
     g_hwnd = hwnd;
+    g_imeAllowed = -1;
     SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)&HookWndProc);
     DWORD pid = 0;
     DWORD windowThread = GetWindowThreadProcessId(hwnd, &pid);
