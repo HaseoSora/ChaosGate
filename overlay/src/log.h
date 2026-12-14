@@ -26,5 +26,6 @@ void Log(const char* fmt, ...);
 bool InLog();
 std::wstring HomeDir();
 std::string ToUtf8(const std::wstring& w);
+bool RunningUnderWine();
 
 } // namespace cg

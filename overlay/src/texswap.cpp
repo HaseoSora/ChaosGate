@@ -38,7 +38,8 @@ template <typename T> void* DispatchKey(T handle) { return *reinterpret_cast<voi
     X(BeginCommandBuffer) X(EndCommandBuffer) X(QueueSubmit) X(QueueSubmit2) X(QueueSubmit2KHR) X(CreateCommandPool) \
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(CreateFence) X(DestroyFence) X(GetFenceStatus) \
     X(WaitForFences) X(CmdClearColorImage) X(ResetFences) X(ResetCommandPool) X(CmdBlitImage) X(CmdCopyBuffer) \
-    X(InvalidateMappedMemoryRanges)
+    X(InvalidateMappedMemoryRanges) X(GetBufferMemoryRequirements2) X(GetBufferMemoryRequirements2KHR) \
+    X(GetDeviceBufferMemoryRequirements) X(GetDeviceBufferMemoryRequirementsKHR)
 
 struct Mem {
     VkDeviceSize size = 0;
@@ -301,6 +302,12 @@ struct Dev {
     std::atomic<uint64_t> textSeenLook{0}, hdBytes{0};
     std::atomic<bool> textRetry{false};
     std::atomic<int64_t> textFrameUs{0};
+
+    // Upload staging steering, fixed at device creation: memory type bits a staging buffer keeps, the cached coherent and
+    // device-local types among them.
+    bool uploadSteer = false;
+    uint32_t uploadKeep = ~0u, uploadCached = 0, uploadDl = 0;
+    std::atomic<uint64_t> uploadMoved{0};
 };
 
 std::mutex g_devLock;
@@ -1732,7 +1739,7 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
         bool same = existing->decoded.load(std::memory_order_acquire) && existing->h == s.h &&
                     safemem::CopyRows(t_copy.data(), s.src, s.h, rowBytes, rowBytes, s.pitch);
         if (same)
-            SlowRead(bytes);
+            SlowRead(bytes, s.mem.flags);
         for (size_t i = 0; same && i < size_t(kPageW) * s.h; ++i) {
             uint32_t v;
             memcpy(&v, t_copy.data() + i * 4, 4);
@@ -1781,7 +1788,7 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
     const uint32_t probe = std::min<uint32_t>(gpu ? 4 : 8, s.h);
     uint8_t* levels = t_levels.data();
     if (!safemem::CopyRows(t_copy.data(), s.src, probe, rowBytes, rowBytes, s.pitch) ||
-        (SlowRead(probe * rowBytes), !ToLevels(font, t_copy.data(), probe, bgra, levels))) {
+        (SlowRead(probe * rowBytes, s.mem.flags), !ToLevels(font, t_copy.data(), probe, bgra, levels))) {
         g_tc.notText++;
         TextSpent(d, t0);
         return TextResult::NotText;
@@ -1815,7 +1822,7 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
     const bool quick = spent >= TextBudgetUs() && cfg->mode == TextGlyphs;
     if (s.h > probe && (!safemem::CopyRows(t_copy.data() + probe * rowBytes, s.src + probe * s.pitch, s.h - probe, rowBytes, rowBytes,
                                            s.pitch) ||
-                        (SlowRead((s.h - probe) * rowBytes),
+                        (SlowRead((s.h - probe) * rowBytes, s.mem.flags),
                          !ToLevels(font, t_copy.data() + probe * rowBytes, s.h - probe, bgra, levels + size_t(probe) * kPageW)))) {
         g_tc.notText++;
         TextSpent(d, t0);
@@ -2823,7 +2830,7 @@ void RescueLocked(Dev* d, const TextCfg* cfg, TextWrite& w, RescueBudget& budget
     }
     if (!safemem::CopyRows(rows.data(), m.map + (w.srcStart - m.mapOffset), p->h, rowBytes, rowBytes, w.srcPitch))
         return;
-    SlowRead(rows.size());
+    SlowRead(rows.size(), m.flags);
     if (!ToLevels(*font, rows.data(), p->h, IsBgra8(p->format), lv.data()) || !UsedLines(lv.data(), p->h))
         return;
     if (StoreLevelsLocked(d, p, lv))
@@ -3263,6 +3270,69 @@ VKAPI_ATTR VkResult VKAPI_CALL H_UnmapMemory2(VkDevice device, const VkMemoryUnm
     return (Khr ? d->UnmapMemory2KHR : d->UnmapMemory2)(device, info);
 }
 
+// wgpu's upload staging buffers are MAP_WRITE|COPY_SRC, which is TRANSFER_SRC alone in Vulkan. With usage flags 2 in the
+// chain ci->usage is ignored, so such buffers are left alone.
+bool IsStagingInfo(const VkBufferCreateInfo* ci)
+{
+    if (ci->usage != VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+        return false;
+    for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
+        if (p->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO)
+            return false;
+    return true;
+}
+
+// Drops the uncached host-visible types from a staging buffer's memory type bits. gpu-allocator then cannot take the
+// BAR type for its CpuToGpu allocation and falls back to the first HOST_VISIBLE|HOST_COHERENT type left, a cached one.
+void SteerUpload(Dev* d, uint32_t* bits)
+{
+    const uint32_t nb = *bits & d->uploadKeep;
+    if (nb == *bits || !(nb & d->uploadCached) || ((*bits & d->uploadDl) && !(nb & d->uploadDl)))
+        return;
+    *bits = nb;
+    d->uploadMoved.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool IsStagingBuffer(Dev* d, VkBuffer buffer)
+{
+    std::lock_guard<std::mutex> lk(d->lock);
+    return d->bufs.count(buffer) != 0;
+}
+
+VKAPI_ATTR void VKAPI_CALL H_GetBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* req)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return;
+    d->GetBufferMemoryRequirements(device, buffer, req);
+    if (d->uploadSteer && req && IsStagingBuffer(d, buffer))
+        SteerUpload(d, &req->memoryTypeBits);
+}
+
+template <bool Khr>
+VKAPI_ATTR void VKAPI_CALL H_GetBufferMemoryRequirements2(VkDevice device, const VkBufferMemoryRequirementsInfo2* info,
+                                                          VkMemoryRequirements2* req)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return;
+    (Khr ? d->GetBufferMemoryRequirements2KHR : d->GetBufferMemoryRequirements2)(device, info, req);
+    if (d->uploadSteer && info && req && IsStagingBuffer(d, info->buffer))
+        SteerUpload(d, &req->memoryRequirements.memoryTypeBits);
+}
+
+template <bool Khr>
+VKAPI_ATTR void VKAPI_CALL H_GetDeviceBufferMemoryRequirements(VkDevice device, const VkDeviceBufferMemoryRequirements* info,
+                                                               VkMemoryRequirements2* req)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return;
+    (Khr ? d->GetDeviceBufferMemoryRequirementsKHR : d->GetDeviceBufferMemoryRequirements)(device, info, req);
+    if (d->uploadSteer && info && info->pCreateInfo && req && IsStagingInfo(info->pCreateInfo))
+        SteerUpload(d, &req->memoryRequirements.memoryTypeBits);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL H_CreateBuffer(VkDevice device, const VkBufferCreateInfo* ci, const VkAllocationCallbacks* a,
                                               VkBuffer* out)
 {
@@ -3270,8 +3340,7 @@ VKAPI_ATTR VkResult VKAPI_CALL H_CreateBuffer(VkDevice device, const VkBufferCre
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkResult r = d->CreateBuffer(device, ci, a, out);
-    // wgpu's upload staging buffers are MAP_WRITE|COPY_SRC, which is TRANSFER_SRC alone in Vulkan.
-    if (r == VK_SUCCESS && ci->usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
+    if (r == VK_SUCCESS && IsStagingInfo(ci)) {
         Buf b;
         b.size = ci->size;
         std::lock_guard<std::mutex> lk(d->lock);
@@ -3786,6 +3855,7 @@ struct HookEntry {
     const char* name;
     PFN_vkVoidFunction hook;
     bool swapOnly;
+    bool uploadOnly;
 };
 
 void* NextOf(Dev* d, const char* name)
@@ -3796,8 +3866,9 @@ void* NextOf(Dev* d, const char* name)
     return nullptr;
 }
 
-#define CG_TS_HOOK(n, fn) {"vk" #n, (PFN_vkVoidFunction)&fn, false}
-#define CG_TS_SWAP_HOOK(n, fn) {"vk" #n, (PFN_vkVoidFunction)&fn, true}
+#define CG_TS_HOOK(n, fn) {"vk" #n, (PFN_vkVoidFunction)&fn, false, false}
+#define CG_TS_SWAP_HOOK(n, fn) {"vk" #n, (PFN_vkVoidFunction)&fn, true, false}
+#define CG_TS_UPLOAD_HOOK(n, fn) {"vk" #n, (PFN_vkVoidFunction)&fn, false, true}
 const HookEntry kHooks[] = {
     CG_TS_HOOK(AllocateMemory, H_AllocateMemory),
     CG_TS_HOOK(FreeMemory, H_FreeMemory),
@@ -3826,9 +3897,83 @@ const HookEntry kHooks[] = {
     CG_TS_SWAP_HOOK(QueueSubmit, H_QueueSubmit),
     CG_TS_SWAP_HOOK(QueueSubmit2, H_QueueSubmit2<false>),
     CG_TS_SWAP_HOOK(QueueSubmit2KHR, H_QueueSubmit2<true>),
+    CG_TS_UPLOAD_HOOK(GetBufferMemoryRequirements, H_GetBufferMemoryRequirements),
+    CG_TS_UPLOAD_HOOK(GetBufferMemoryRequirements2, H_GetBufferMemoryRequirements2<false>),
+    CG_TS_UPLOAD_HOOK(GetBufferMemoryRequirements2KHR, H_GetBufferMemoryRequirements2<true>),
+    CG_TS_UPLOAD_HOOK(GetDeviceBufferMemoryRequirements, H_GetDeviceBufferMemoryRequirements<false>),
+    CG_TS_UPLOAD_HOOK(GetDeviceBufferMemoryRequirementsKHR, H_GetDeviceBufferMemoryRequirements<true>),
 };
 #undef CG_TS_HOOK
 #undef CG_TS_SWAP_HOOK
+#undef CG_TS_UPLOAD_HOOK
+
+// gpu-allocator puts a CpuToGpu buffer in the first allowed HV|HC|DL type, else the first HV|HC type, never a
+// non-coherent one. wgpu-hal drops types with flags outside DL|HV|HC|HCached|LAZY first.
+void PlanUploadMemory(Dev* d, VkPhysicalDeviceType deviceType)
+{
+    constexpr VkMemoryPropertyFlags kDl = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, kHv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                                    kHc = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                                    kWgpu = kDl | kHv | kHc | kCached | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    const char* setting = g_cfg.uploadFromEnv ? "CHAOSGATE_UPLOAD_MEMORY" : "upload_memory";
+    if (g_cfg.uploadMemory == UploadOff) {
+        Log("texswap: upload memory: off (%s=off)", setting);
+        return;
+    }
+    if (g_cfg.uploadMemory == UploadAuto && !RunningUnderWine()) {
+        Log("texswap: upload memory: left as the game chose (not under Wine)");
+        return;
+    }
+    const VkPhysicalDeviceMemoryProperties& mp = d->memProps;
+    const uint32_t count = std::min<uint32_t>(mp.memoryTypeCount, 32);
+    uint32_t slow = 0, cached = 0, dl = 0, valid = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkMemoryPropertyFlags fl = mp.memoryTypes[i].propertyFlags;
+        const uint32_t bit = 1u << i;
+        if (fl & kDl)
+            dl |= bit;
+        if (!(fl & ~kWgpu))
+            valid |= bit;
+        if ((fl & kHv) && !(fl & kCached))
+            slow |= bit;
+        if ((fl & (kHv | kHc | kCached)) == (kHv | kHc | kCached) && !(fl & ~(kDl | kHv | kHc | kCached)) &&
+            !(deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && (fl & kDl)))
+            cached |= bit;
+    }
+    if (g_cfg.noCachedMemory)
+        cached = 0;
+    if (!slow) {
+        Log("texswap: upload memory: already cached, nothing to move");
+        return;
+    }
+    if (!cached) {
+        Log("texswap: upload memory: left as the game chose (no cached coherent memory type)");
+        return;
+    }
+    uint32_t target = UINT32_MAX;
+    for (VkMemoryPropertyFlags want : {kHv | kHc | kDl, kHv | kHc})
+        for (uint32_t i = 0; i < count && target == UINT32_MAX; ++i)
+            if ((valid & ~slow & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
+                target = i;
+    char from[160] = "";
+    size_t len = 0;
+    for (uint32_t i = 0; i < count && len + 4 < sizeof from; ++i)
+        if (slow & (1u << i))
+            len += snprintf(from + len, sizeof from - len, "%s%u", len ? "," : "", i);
+    d->uploadKeep = ~slow;
+    d->uploadCached = cached;
+    d->uploadDl = dl;
+    d->uploadSteer = true;
+    char why[64];
+    if (g_cfg.uploadMemory == UploadAuto)
+        snprintf(why, sizeof why, "Wine");
+    else
+        snprintf(why, sizeof why, "forced (%s=cached)", setting);
+    if (target == UINT32_MAX)
+        Log("texswap: upload memory: %s, game staging moved from types %s to a cached type", why, from);
+    else
+        Log("texswap: upload memory: %s, game staging moved from types %s to type %u (0x%x)", why, from, target,
+            (unsigned)mp.memoryTypes[target].propertyFlags);
+}
 
 } // namespace
 
@@ -3860,6 +4005,8 @@ void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PF
         d->CmdCopyBufferToImage2 != nullptr || d->CmdCopyBufferToImage2KHR != nullptr,
         d->MapMemory2 != nullptr || d->MapMemory2KHR != nullptr, g_cfg.promote.size(),
         g_cfg.enabled && setLoaderData != nullptr && d->QueueSubmit != nullptr);
+    // The app has no handle to the device yet, so the plan is fixed before any requirements query.
+    PlanUploadMemory(d, props.deviceType);
 #ifdef CG_TEST
     if (g_cfg.enabled)
         LoadSeed();
@@ -3966,10 +4113,13 @@ void OnDestroyDevice(void* key)
             atClose++;
         FreePromo(d, *p);
     }
+    char moved[48] = "";
+    if (d->uploadSteer)
+        snprintf(moved, sizeof moved, ", %llu staging buffers moved", (unsigned long long)d->uploadMoved.load());
     Log("texswap: device closed; %llu uploads inspected, %llu replaced, %llu promoted to HD, %llu HD images freed with their "
-        "image, %zu at device close, %llu live writes",
+        "image, %zu at device close, %llu live writes%s",
         (unsigned long long)g_uploads.load(), (unsigned long long)g_replaced.load(), (unsigned long long)g_promoted.load(),
-        (unsigned long long)g_hdFreed.load(), atClose, (unsigned long long)g_liveWrites.load());
+        (unsigned long long)g_hdFreed.load(), atClose, (unsigned long long)g_liveWrites.load(), moved);
     delete d;
 }
 
@@ -3983,7 +4133,7 @@ PFN_vkVoidFunction DeviceHook(const char* name, void* key)
     for (const HookEntry& h : kHooks) {
         if (strcmp(name, h.name) != 0)
             continue;
-        if (h.swapOnly && !g_cfg.enabled)
+        if ((h.swapOnly && !g_cfg.enabled) || (h.uploadOnly && !d->uploadSteer))
             return nullptr;
         // Only where the next layer has the function too.
         return NextOf(d, name) ? h.hook : nullptr;

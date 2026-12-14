@@ -68,6 +68,15 @@ std::wstring HomeDir()
     return home;
 }
 
+bool RunningUnderWine()
+{
+    static const bool wine = [] {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }();
+    return wine;
+}
+
 std::string ToUtf8(const std::wstring& w)
 {
     if (w.empty())

@@ -43,6 +43,19 @@ void ParsePromote(const wchar_t* text)
     }
 }
 
+bool ParseUploadMemory(const wchar_t* v, UploadMemory* out)
+{
+    if (!_wcsicmp(v, L"auto"))
+        *out = UploadAuto;
+    else if (!_wcsicmp(v, L"cached"))
+        *out = UploadCached;
+    else if (!_wcsicmp(v, L"off"))
+        *out = UploadOff;
+    else
+        return false;
+    return true;
+}
+
 void ReadConfig()
 {
     std::wstring ini = HomeDir() + L"\\overlay.ini";
@@ -53,6 +66,13 @@ void ReadConfig()
     g_cfg.dump = g_cfg.log ? (dump > kMaxDumps ? kMaxDumps : dump) : 0;
     // Smallest side worth dumping; text pages are 128 wide and would use up the dump budget.
     g_cfg.dumpMin = GetPrivateProfileIntW(L"texswap", L"dump_min", 0, ini.c_str());
+    wchar_t upload[16] = L"";
+    GetPrivateProfileStringW(L"texswap", L"upload_memory", L"auto", upload, 16, ini.c_str());
+    ParseUploadMemory(upload, &g_cfg.uploadMemory);
+    upload[0] = 0;
+    const DWORD un = GetEnvironmentVariableW(L"CHAOSGATE_UPLOAD_MEMORY", upload, 16);
+    if (un > 0 && un < 16 && ParseUploadMemory(upload, &g_cfg.uploadMemory))
+        g_cfg.uploadFromEnv = true;
     if (g_cfg.enabled) {
         wchar_t promote[1024] = L"";
         // Missing before the framework's first write: hold its default keys (PluginManager.DefaultKeys) already.
@@ -108,6 +128,10 @@ void ReadConfig()
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_LOSEGPU", v, 4);
     g_cfg.loseGpu = v[0] == L'1';
+    // Upload memory planning sees no host-cached type, as on drivers without one.
+    v[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOCACHED", v, 4);
+    g_cfg.noCachedMemory = v[0] == L'1';
 #endif
 }
 
@@ -298,9 +322,9 @@ int64_t MicrosSince(const LARGE_INTEGER& t0)
 }
 
 #ifdef CG_TEST
-void SlowRead(size_t bytes)
+void SlowRead(size_t bytes, uint32_t src)
 {
-    if (!g_cfg.slowReadUs)
+    if (!g_cfg.slowReadUs || (src & VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
         return;
     const int64_t us = int64_t(uint64_t(g_cfg.slowReadUs) * bytes / 65536);
     LARGE_INTEGER t0;

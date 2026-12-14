@@ -78,13 +78,19 @@ struct PromoteKey {
     uint32_t scale;
 };
 
+// Memory for the game's upload staging buffers. Auto moves it to cached system memory under Wine only.
+enum UploadMemory : uint8_t { UploadAuto = 0, UploadCached = 1, UploadOff = 2 };
+
 struct Config {
     bool enabled = true;
     bool log = false;
     uint32_t dump = 0;
     uint32_t dumpMin = 0;
+    UploadMemory uploadMemory = UploadAuto;
+    // Set when CHAOSGATE_UPLOAD_MEMORY overrode the ini.
+    bool uploadFromEnv = false;
     bool forceNonCoherent = false, textHazard = false, tight = false, fault = false, noGpuFirst = false,
-         keepDevice = false, loseGpu = false;
+         keepDevice = false, loseGpu = false, noCachedMemory = false;
     // Microseconds per 64 KB added to each CPU read of staged text pages, as on uncached BAR staging.
     uint32_t slowReadUs = 0;
     // Texture pack loads wait this long first; the pack cache holds this many bytes (0 = default).
@@ -113,7 +119,8 @@ inline ULONGLONG TrimEveryMs() { return g_cfg.tight ? 50 : kTrimEveryMs; }
 inline uint32_t MaxTextSlots() { return g_cfg.tight ? 1 : kMaxTextSlots; }
 inline int64_t TextBudgetUs() { return g_cfg.tight ? 500 : kTextFrameBudgetUs; }
 inline uint64_t ReadbackBytes() { return g_cfg.tight ? kReadbackBytes / 8 : kReadbackBytes; }
-void SlowRead(size_t bytes);
+// src: memory property flags of the staging read; host-cached memory is not slowed.
+void SlowRead(size_t bytes, uint32_t src);
 #else
 constexpr uint64_t RingBytes() { return kRingBytes; }
 constexpr ULONGLONG IdleMs() { return kIdleMs; }
@@ -121,7 +128,7 @@ constexpr ULONGLONG TrimEveryMs() { return kTrimEveryMs; }
 constexpr uint32_t MaxTextSlots() { return kMaxTextSlots; }
 constexpr int64_t TextBudgetUs() { return kTextFrameBudgetUs; }
 constexpr uint64_t ReadbackBytes() { return kReadbackBytes; }
-inline void SlowRead(size_t) {}
+inline void SlowRead(size_t, uint32_t) {}
 #endif
 
 struct Entry {
