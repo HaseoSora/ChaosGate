@@ -137,6 +137,9 @@ struct Own {
     // g_execLock: the first write is recorded (the resource left COPY_DEST), and the fence value of the last list that wrote it.
     bool recorded = false;
     uint64_t lastUse = 0;
+    // g_lock: in g_waitArt / g_waitSubmit (kListArt, kListSubmit). g_execLock: a Fill is staging a write for it.
+    uint8_t listed = 0;
+    bool filling = false;
 
     ~Own()
     {
@@ -222,11 +225,31 @@ struct Tag final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override;
 };
 
+// staging is a buffer of the write's own, or Ring::buf of `span` (not referenced; the span goes back to the ring).
 struct Write {
     std::shared_ptr<Own> own;
     ID3D12Resource* staging = nullptr;
     UINT pitch = 0;
     uint32_t shown = 0;
+    RingSpan span;
+};
+
+enum : uint8_t { kListArt = 1, kListSubmit = 2 };
+
+// A live write staged row band by row band, up to kStreamBytesPerSubmit an execute; queued once every row is in.
+struct Fill {
+    std::shared_ptr<Own> own;
+    // Art at sw x sh, which CheapScale turns into the copy's size; null: the game's pixels.
+    std::shared_ptr<const std::vector<uint8_t>> px;
+    uint32_t sw = 0, sh = 0;
+    uint32_t target = 0;
+    uint64_t exact = 0;
+    UINT pitch = 0;
+    // In g_liveRing, or in a buffer of its own when the ring stayed full.
+    RingSpan span;
+    ID3D12Resource* buf = nullptr;
+    uint8_t* map = nullptr;
+    uint32_t rows = 0, ringWaits = 0;
 };
 
 // Lock order: g_execLock, g_regLock, g_lock, g_resLock. A tag is never released with g_lock held: its last release takes
@@ -239,8 +262,13 @@ auto& g_pending = *new std::vector<Write>;
 auto& g_grave = *new std::vector<std::shared_ptr<Own>>;
 std::atomic<uint32_t> g_ownCount{0}, g_pendingCount{0}, g_graveCount{0}, g_tagCount{0};
 std::atomic<uint64_t> g_seenGen{0}, g_seenReady{0};
-// SyncLive left writes for the next execute.
+// The next SyncLive walks every copy.
 std::atomic<bool> g_syncRetry{false};
+// Under g_lock: copies SyncLive looks at without walking all of them. waitArt: once the ready count moves; waitSubmit:
+// at the next execute.
+auto& g_waitArt = *new std::vector<std::shared_ptr<Own>>;
+auto& g_waitSubmit = *new std::vector<std::shared_ptr<Own>>;
+std::atomic<uint32_t> g_waitArtCount{0}, g_waitSubmitCount{0};
 
 // Under g_execLock.
 SRWLOCK g_execLock = SRWLOCK_INIT;
@@ -257,7 +285,10 @@ struct Cmd {
 };
 auto& g_cmds = *new std::vector<Cmd>;
 auto& g_inflight = *new std::vector<std::pair<uint64_t, ID3D12Resource*>>;
-std::atomic<uint32_t> g_inflightCount{0};
+// Live ring spans of submitted writes, by fence value.
+auto& g_liveSpans = *new std::vector<std::pair<uint64_t, RingSpan>>;
+auto& g_fills = *new std::vector<Fill>;
+std::atomic<uint32_t> g_inflightCount{0}, g_fillCount{0};
 
 // Text pages. Under g_lock.
 auto& g_pages = *new std::unordered_map<Page*, std::shared_ptr<Page>>;
@@ -285,6 +316,10 @@ struct Ring {
     std::deque<std::pair<RingSpan, bool>> live;
 };
 auto& g_rings = *new std::array<Ring, kMaxRings>;
+// Staging for live writes, made at the first one and kept with the device.
+Ring& g_liveRing = *new Ring;
+constexpr uint32_t kLiveRing = kMaxRings;
+constexpr uint64_t kLiveRingBytes = uint64_t(16) << 20;
 auto& g_blocks = *new std::vector<std::unique_ptr<PoolBlock>>;
 uint32_t g_poolGen = 0;
 uint64_t g_poolBytes = 0;
@@ -561,14 +596,14 @@ struct Staged {
 // Called with g_regLock held. Writes the entry's art at the texture's size into the game's staging buffer.
 bool WriteHit1x(Entry& e, const Staged& s, long long us)
 {
-    const uint8_t* px = e.rgba.data();
+    const uint8_t* px = e.rgba->data();
     if (e.scale != 1) {
         try {
             t_base.resize(size_t(s.w) * s.h * 4);
         } catch (...) {
             return false;
         }
-        if (!FillRows(t_base.data(), size_t(s.w) * 4, s.w, s.h, e.rgba.data(), e.artW, e.artH, false))
+        if (!FillRows(t_base.data(), size_t(s.w) * 4, s.w, s.h, e.rgba->data(), e.artW, e.artH, false))
             return false;
         px = t_base.data();
     }
@@ -688,6 +723,8 @@ const char* CreateCopy(const D3D12_RESOURCE_DESC& game, Own& o)
     return nullptr;
 }
 
+void ReleaseSpan(const RingSpan& s);
+
 // Called with g_lock held. Returns the staging buffer when the write could not be queued, for release after unlocking.
 ID3D12Resource* QueueLocked(Write&& w)
 {
@@ -696,11 +733,30 @@ ID3D12Resource* QueueLocked(Write&& w)
     try {
         g_pending.push_back(std::move(w));
     } catch (...) {
-        drop = w.staging;
+        if (w.span.len)
+            ReleaseSpan(w.span);
+        else
+            drop = w.staging;
         w.own->failed = true;
     }
     g_pendingCount = (uint32_t)g_pending.size();
     return drop;
+}
+
+// Called with g_lock held. The next SyncLive looks at o: at the next execute, or once the ready count moves.
+void ListWaitLocked(const std::shared_ptr<Own>& o, uint8_t list)
+{
+    if (o->listed & list)
+        return;
+    auto& v = list == kListArt ? g_waitArt : g_waitSubmit;
+    try {
+        v.push_back(o);
+    } catch (...) {
+        g_syncRetry = true;
+        return;
+    }
+    o->listed |= list;
+    (list == kListArt ? g_waitArtCount : g_waitSubmitCount) = (uint32_t)v.size();
 }
 
 void ReleaseAll(std::vector<ID3D12Resource*>& v)
@@ -815,7 +871,7 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         ID3D12Resource* staging = nullptr;
         UINT pitch = 0;
         if (!cwhy)
-            cwhy = hit ? MakeStaging(o->w, o->h, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
+            cwhy = hit ? MakeStaging(o->w, o->h, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
                        : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
         if (cwhy) {
             why = cwhy;
@@ -945,6 +1001,7 @@ bool HoldStream(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd
         } else {
             ListLocked(o, tag);
             drop = QueueLocked(Write{o, staging, pitch, 0});
+            ListWaitLocked(o, kListArt);
         }
     }
     if (drop)
@@ -952,7 +1009,7 @@ bool HoldStream(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd
     if (!o)
         return true;
     g_promoted++;
-    WantStream(*pack, o->w, o->h);
+    WantArt(*pack, o->w, o->h);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
         Log("texswap: promoted %ux%u fmt=%d exact=%016llx to %ux%u with '%s', art follows once loaded (id %u, dx12, hash us=%lld)", w,
             h, (int)s.f, (unsigned long long)exact, o->w, o->h, o->name.c_str(), pack->id, us);
@@ -1011,13 +1068,16 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         return Unreadable(o, tag, "re-upload limit reached", w, h);
     RegLock rl;
     Entry* hit = Desired(w, h, s.f, exact, mask);
-    // Texture pack art comes through SyncLive once loaded; until then the copy shows the game's pixels.
-    Entry* pack = hit && IsStream(*hit) ? hit : nullptr;
-    if (pack)
+    // Pack art, and art that only an area average or a shrink fits to the copy, come through SyncLive once the pack
+    // worker has them; until then the copy shows the game's pixels.
+    Entry* later = hit && (IsStream(*hit) || !CheapScale(o->w, o->h, hit->artW, hit->artH)) ? hit : nullptr;
+    if (later && IsStream(*later) && o->k < kMinScale)
+        later = nullptr;
+    if (hit && (later || IsStream(*hit)))
         hit = nullptr;
     ID3D12Resource* staging = nullptr;
     UINT pitch = 0;
-    const char* why = hit ? MakeStaging(o->w, o->h, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
+    const char* why = hit ? MakeStaging(o->w, o->h, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
                           : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
     if (why)
         return Unreadable(o, tag, why, w, h);
@@ -1030,14 +1090,16 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         if (o->orig.size() == size_t(w) * h * 4)
             memcpy(o->orig.data(), t_copy.data(), o->orig.size());
         drop = QueueLocked(Write{o, staging, pitch, hit ? hit->id : 0});
+        if (later)
+            ListWaitLocked(o, kListArt);
     }
     if (drop)
         drop->Release();
-    if (pack && o->k >= kMinScale)
-        WantStream(*pack, o->w, o->h);
+    if (later)
+        WantArt(*later, o->w, o->h);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
         Log("texswap: copy of %p refreshed after a re-upload (exact=%016llx, %s)", o->game, (unsigned long long)exact,
-            hit ? hit->name.c_str() : "upscaled game pixels");
+            hit ? hit->name.c_str() : later ? "upscaled game pixels, art follows" : "upscaled game pixels");
 }
 
 // ---------------------------------------------------------------- text pages
@@ -1170,10 +1232,11 @@ Page::~Page()
         g_tc.freed++;
 }
 
+Ring* RingAt(uint32_t idx) { return idx < kMaxRings ? &g_rings[idx] : idx == kLiveRing ? &g_liveRing : nullptr; }
+
 // Called with g_resLock held.
-const char* RingInit(uint32_t idx)
+const char* RingCreate(Ring& r, uint64_t size)
 {
-    Ring& r = g_rings[idx];
     if (r.map)
         return nullptr;
     if (r.failed)
@@ -1182,12 +1245,11 @@ const char* RingInit(uint32_t idx)
     if (!dev)
         return "no device";
     r.failed = true;
-    const int64_t t0 = perf::Now();
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC d = {};
     d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    d.Width = RingBytes();
+    d.Width = size;
     d.Height = 1;
     d.DepthOrArraySize = 1;
     d.MipLevels = 1;
@@ -1207,9 +1269,21 @@ const char* RingInit(uint32_t idx)
         return "staging ring map failed";
     }
     r.map = static_cast<uint8_t*>(map);
-    r.size = RingBytes();
+    r.size = size;
     r.failed = false;
     r.emptySince = GetTickCount64();
+    return nullptr;
+}
+
+// Called with g_resLock held.
+const char* RingInit(uint32_t idx)
+{
+    Ring& r = g_rings[idx];
+    if (r.map)
+        return nullptr;
+    const int64_t t0 = perf::Now();
+    if (const char* why = RingCreate(r, RingBytes()))
+        return why;
     g_textIdleWork.store(true, std::memory_order_relaxed);
     g_tc.ringInits++;
     perf::Max(g_tc.allocUs, perf::Since(t0));
@@ -1281,9 +1355,10 @@ const char* RingAlloc(uint64_t len, RingSpan* out)
 // Called with g_resLock held.
 void RingRelease(const RingSpan& s)
 {
-    if (!s.len || s.ring >= kMaxRings)
+    Ring* rp = RingAt(s.ring);
+    if (!s.len || !rp || s.buf != rp->buf)
         return;
-    Ring& r = g_rings[s.ring];
+    Ring& r = *rp;
     for (auto& e : r.live)
         if (e.first.id == s.id) {
             e.second = true;
@@ -1294,7 +1369,8 @@ void RingRelease(const RingSpan& s)
     if (r.live.empty()) {
         r.head = 0;
         r.emptySince = GetTickCount64();
-        g_textIdleWork.store(true, std::memory_order_relaxed);
+        if (s.ring != kLiveRing)
+            g_textIdleWork.store(true, std::memory_order_relaxed);
     }
 }
 
@@ -2087,7 +2163,19 @@ void Retire(uint64_t done)
             ++i;
         }
     }
-    g_inflightCount = (uint32_t)g_inflight.size();
+    if (!g_liveSpans.empty()) {
+        Excl r(&g_resLock);
+        for (size_t i = 0; i < g_liveSpans.size();) {
+            if (g_liveSpans[i].first <= done) {
+                RingRelease(g_liveSpans[i].second);
+                g_liveSpans[i] = g_liveSpans.back();
+                g_liveSpans.pop_back();
+            } else {
+                ++i;
+            }
+        }
+    }
+    g_inflightCount = (uint32_t)(g_inflight.size() + g_liveSpans.size());
     if (!g_graveCount.load(std::memory_order_relaxed))
         return;
     std::vector<std::shared_ptr<Own>> freed;
@@ -2118,92 +2206,228 @@ void Retire(uint64_t done)
     }
 }
 
-// Called with g_execLock held. Brings every copy in line with the registry.
+template <class T>
+void SafeRelease(T*& p);
+
+// An UPLOAD buffer of `bytes`, mapped until it is released. Returns null on success, else the reason.
+const char* MakeOwnStaging(uint64_t bytes, ID3D12Resource** out, uint8_t** map)
+{
+    ID3D12Device* dev = Device();
+    if (!dev)
+        return "no device";
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = bytes;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buf = nullptr;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                            IID_PPV_ARGS(&buf))) ||
+        !buf)
+        return "staging buffer creation failed";
+    void* p = nullptr;
+    const D3D12_RANGE none = {0, 0};
+    if (FAILED(buf->Map(0, &none, &p)) || !p) {
+        buf->Release();
+        return "staging buffer map failed";
+    }
+    *out = buf;
+    *map = static_cast<uint8_t*>(p);
+    return nullptr;
+}
+
+// Called with g_execLock held. Gives back what f staged; nothing of it reached the GPU.
+void DropFill(Fill& f)
+{
+    ReleaseSpan(f.span);
+    SafeRelease(f.buf);
+    f.span = RingSpan{};
+    f.own->filling = false;
+}
+
+// Submits a full ring may wait before a write takes a buffer of its own.
+constexpr uint32_t kMaxRingWaits = 8;
+
+// Called with g_execLock held. Brings the copies in line with the registry: a registry change walks every copy, otherwise
+// only those waiting for pack worker art (once it moved) or for the next execute. Writes are staged up to
+// kStreamBytesPerSubmit an execute and queued once complete.
 void SyncLive()
 {
     const uint64_t gen = g_regGen.load(), ready = StreamReadyGen();
-    if (gen == g_seenGen.load() && ready == g_seenReady.load() && !g_syncRetry.load())
+    const bool full = gen != g_seenGen.load() || g_syncRetry.load();
+    const bool artMoved = ready != g_seenReady.load();
+    if (!full && !(artMoved && g_waitArtCount.load()) && !g_waitSubmitCount.load() && g_fills.empty())
         return;
+    g_seenGen = gen;
     g_seenReady = ready;
     g_syncRetry = false;
     RegLock rl;
     std::vector<std::shared_ptr<Own>> owns;
     {
         Excl lk(&g_lock);
+        auto take = [&](std::vector<std::shared_ptr<Own>>& v, uint8_t bit, std::atomic<uint32_t>& count) {
+            for (auto& o : v)
+                o->listed &= uint8_t(~bit);
+            if (!full)
+                owns.insert(owns.end(), v.begin(), v.end());
+            v.clear();
+            count = 0;
+        };
         try {
-            owns = g_owns;
+            if (full)
+                owns = g_owns;
+            take(g_waitSubmit, kListSubmit, g_waitSubmitCount);
+            if (full || artMoved)
+                take(g_waitArt, kListArt, g_waitArtCount);
         } catch (...) {
             g_syncRetry = true;
             return;
         }
     }
-    size_t streamBytes = 0, areaBytes = 0;
-    bool retry = false;
+    auto desired = [](const Own& o) {
+        Entry* want = Desired(o.w / o.k, o.h / o.k, o.vkf, o.exact, o.mask);
+        return want && IsStream(*want) && o.k < kMinScale ? nullptr : want;
+    };
     for (auto& o : owns) {
-        if (!o->res || o->orig.empty())
+        if (!o->res || o->orig.empty() || o->filling)
             continue;
-        Entry* want = Desired(o->w / o->k, o->h / o->k, o->vkf, o->exact, o->mask);
-        if (want && IsStream(*want) && o->k < kMinScale)
-            want = nullptr;
+        Entry* want = desired(*o);
         const uint32_t target = want ? want->id : 0;
         {
             Excl lk(&g_lock);
             if (!o->active || o->failed || o->target == target)
                 continue;
         }
-        ID3D12Resource* staging = nullptr;
-        UINT pitch = 0;
         const uint32_t gw = o->w / o->k, gh = o->h / o->k;
-        std::shared_ptr<const std::vector<uint8_t>> art;
-        if (want && IsStream(*want)) {
-            const size_t bytes = size_t(o->w) * o->h * 4;
-            if (streamBytes && streamBytes + bytes > kStreamBytesPerSubmit) {
-                retry = true;
+        Fill f;
+        f.own = o;
+        f.target = target;
+        f.exact = o->exact;
+        f.pitch = Align256(o->w * 4);
+        if (want) {
+            ArtSrc src;
+            const ArtState st = LiveArt(*want, o->w, o->h, &src);
+            if (st == ArtState::Waiting) {
+                Excl lk(&g_lock);
+                ListWaitLocked(o, kListArt);
                 continue;
             }
-            // Not loaded yet: the worker's next finished load brings SyncLive back.
-            if (!(art = StreamPixels(*want, o->w, o->h)))
-                continue;
-            streamBytes += bytes;
-        } else if (want && AreaScaled(o->w, o->h, want->artW, want->artH)) {
-            const size_t bytes = size_t(o->w) * o->h * 4;
-            if (areaBytes && areaBytes + bytes > kAreaBytesPerSubmit) {
-                retry = true;
+            if (st == ArtState::Failed) {
+                HdNote("live change not applied; texture keeps its current look:", "art could not be scaled to the image", gw, gh);
+                Excl lk(&g_lock);
+                o->failed = true;
                 continue;
             }
-            areaBytes += bytes;
+            f.px = std::move(src.px);
+            f.sw = src.w;
+            f.sh = src.h;
+        } else {
+            f.sw = gw;
+            f.sh = gh;
         }
-        const char* why = want ? art ? MakeStaging(o->w, o->h, art->data(), o->w, o->h, IsBgra8(o->vkf), &staging, &pitch)
-                                     : MakeStaging(o->w, o->h, want->rgba.data(), want->artW, want->artH, IsBgra8(o->vkf), &staging,
-                                                   &pitch)
-                               : MakeStaging(o->w, o->h, o->orig.data(), gw, gh, false, &staging, &pitch);
-        if (why) {
-            HdNote("live change not applied; texture keeps its current look:", why, gw, gh);
-            Excl lk(&g_lock);
-            o->failed = true;
+        try {
+            g_fills.push_back(std::move(f));
+        } catch (...) {
+            g_syncRetry = true;
             continue;
         }
+        o->filling = true;
+    }
+
+    // Oldest fill first; one that cannot get ring space holds back the ones after it, so small writes cannot starve it.
+    size_t budget = kStreamBytesPerSubmit;
+    bool ringBlocked = false;
+    for (Fill& f : g_fills) {
+        Own& o = *f.own;
+        const uint32_t gw = o.w / o.k, gh = o.h / o.k;
+        bool alive;
+        {
+            Excl lk(&g_lock);
+            alive = o.active && !o.failed && o.res;
+        }
+        bool keep = alive && o.exact == f.exact;
+        if (keep) {
+            Entry* want = desired(o);
+            keep = (want ? want->id : 0) == f.target;
+        }
+        if (!keep) {
+            DropFill(f);
+            if (alive) {
+                Excl lk(&g_lock);
+                ListWaitLocked(f.own, kListSubmit);
+            }
+            f.own.reset();
+            continue;
+        }
+        const size_t rowBytes = size_t(o.w) * 4;
+        const uint64_t bytes = uint64_t(f.pitch) * o.h;
+        if (!f.span.len && !f.buf) {
+            if (ringBlocked)
+                continue;
+            const char* why = nullptr;
+            {
+                Excl r(&g_resLock);
+                why = RingCreate(g_liveRing, kLiveRingBytes);
+                if (!why && RingAllocIn(g_liveRing, AlignUp(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT), &f.span)) {
+                    f.span.ring = kLiveRing;
+                    g_liveRing.live.back().first.ring = kLiveRing;
+                }
+            }
+            if (!f.span.len) {
+                if (!why && ++f.ringWaits < kMaxRingWaits) {
+                    ringBlocked = true;
+                    continue;
+                }
+                if (const char* own = MakeOwnStaging(bytes, &f.buf, &f.map)) {
+                    HdNote("live change not applied; texture keeps its current look:", own, gw, gh);
+                    DropFill(f);
+                    Excl lk(&g_lock);
+                    o.failed = true;
+                    f.own.reset();
+                    continue;
+                }
+            }
+        }
+        if (f.rows < o.h && budget >= rowBytes) {
+            const uint32_t n = uint32_t(std::min<size_t>(o.h - f.rows, budget / rowBytes));
+            uint8_t* base = f.span.len ? g_liveRing.map + f.span.off : f.map;
+            const uint8_t* src = f.px ? f.px->data() : o.orig.data();
+            FillBand(base + size_t(f.rows) * f.pitch, f.pitch, o.w, src, f.sw, f.px && IsBgra8(o.vkf), f.rows, f.rows + n);
+            f.rows += n;
+            budget -= size_t(n) * rowBytes;
+        }
+        if (f.rows < o.h)
+            continue;
+        Entry* want = desired(o);
         if (want) {
             want->hits++;
-            want->lastFormat = o->vkf;
+            want->lastFormat = o.vkf;
         }
         ID3D12Resource* drop = nullptr;
         {
             Excl lk(&g_lock);
-            drop = QueueLocked(Write{o, staging, pitch, target});
+            drop = QueueLocked(Write{f.own, f.span.len ? f.span.buf : f.buf, f.pitch, f.target, f.span});
         }
         if (drop)
             drop->Release();
+        o.filling = false;
         if (g_swapLogs.fetch_add(1) < kMaxSwapLogs) {
-            if (want)
-                Log("texswap: live change of %p (%ux%u): shows id %u at %ux", o->game, gw, gh, target, o->k);
+            if (f.target)
+                Log("texswap: live change of %p (%ux%u): shows id %u at %ux", o.game, gw, gh, f.target, o.k);
             else
-                Log("texswap: live change of %p (%ux%u): shows the game's pixels at %ux", o->game, gw, gh, o->k);
+                Log("texswap: live change of %p (%ux%u): shows the game's pixels at %ux", o.game, gw, gh, o.k);
         }
+        f.span = RingSpan{};
+        f.buf = nullptr;
+        f.own.reset();
     }
-    g_seenGen = gen;
-    if (retry)
-        g_syncRetry = true;
+    g_fills.erase(std::remove_if(g_fills.begin(), g_fills.end(), [](const Fill& f) { return !f.own; }), g_fills.end());
+    g_fillCount = (uint32_t)g_fills.size();
 }
 
 bool EnsureFence(ID3D12Device* dev)
@@ -2644,7 +2868,9 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         }
         for (auto& w : work)
             if (!w.own->active || !w.own->res) {
-                if (drop.size() < drop.capacity())
+                if (w.span.len)
+                    ReleaseSpan(w.span);
+                else if (drop.size() < drop.capacity())
                     drop.push_back(w.staging);
                 w.staging = nullptr;
             }
@@ -2665,7 +2891,9 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
                 try {
                     g_pending.push_back(std::move(w));
                 } catch (...) {
-                    if (drop.size() < drop.capacity())
+                    if (w.span.len)
+                        ReleaseSpan(w.span);
+                    else if (drop.size() < drop.capacity())
                         drop.push_back(w.staging);
                 }
             }
@@ -2694,6 +2922,7 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         D3D12_TEXTURE_COPY_LOCATION from = {};
         from.pResource = w.staging;
         from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Offset = w.span.len ? w.span.off : 0;
         from.PlacedFootprint.Footprint = {o.copyFmt, o.w, o.h, 1, w.pitch};
         copy(c->list, &to, 0, 0, 0, &from, nullptr);
         Barrier(c->list, o.res, D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead);
@@ -2722,12 +2951,15 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         w.own->shown = w.shown;
         w.own->written = true;
         try {
-            g_inflight.emplace_back(v, w.staging);
+            if (w.span.len)
+                g_liveSpans.emplace_back(v, w.span);
+            else
+                g_inflight.emplace_back(v, w.staging);
         } catch (...) {
             // Leaked rather than freed under the GPU.
         }
     }
-    g_inflightCount = (uint32_t)g_inflight.size();
+    g_inflightCount = (uint32_t)(g_inflight.size() + g_liveSpans.size());
 }
 
 // ---------------------------------------------------------------- device loss
@@ -2811,7 +3043,14 @@ void DropDeviceLocked(DWORD waitMs)
     for (auto& f : g_inflight)
         SafeRelease(f.second);
     g_inflight.clear();
+    g_liveSpans.clear();
     g_inflightCount = 0;
+    for (auto& f : g_fills) {
+        SafeRelease(f.buf);
+        f.own->filling = false;
+    }
+    g_fills.clear();
+    g_fillCount = 0;
     for (Cmd& c : g_cmds) {
         SafeRelease(c.list);
         SafeRelease(c.alloc);
@@ -2827,10 +3066,16 @@ void DropDeviceLocked(DWORD waitMs)
         g_textOps.clear();
         g_textOpCount = 0;
         for (auto& w : g_pending)
-            if (w.staging)
+            if (w.staging && !w.span.len)
                 w.staging->Release();
         g_pending.clear();
         g_pendingCount = 0;
+        for (auto* v : {&g_waitArt, &g_waitSubmit}) {
+            for (auto& o : *v)
+                o->listed = 0;
+            v->clear();
+        }
+        g_waitArtCount = g_waitSubmitCount = 0;
         for (auto* v : {&g_owns, &g_grave})
             for (auto& o : *v) {
                 o->active = false;
@@ -2860,13 +3105,16 @@ void DropDeviceLocked(DWORD waitMs)
     }
     {
         Excl r(&g_resLock);
-        for (Ring& ring : g_rings) {
+        auto retire = [](Ring& ring) {
             if (ring.buf)
                 RetireLocked(ring.buf);
             const uint64_t next = ring.nextId;
             ring = Ring{};
             ring.nextId = next;
-        }
+        };
+        for (Ring& ring : g_rings)
+            retire(ring);
+        retire(g_liveRing);
         for (auto& b : g_blocks)
             RetireLocked(b->heap);
         g_blocks.clear();
@@ -3139,9 +3387,12 @@ void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig)
     Run("debug messages", [] { DrainMessages(); });
 #endif
     g_textFrameUs.store(0, std::memory_order_relaxed);
-    const bool live = g_ownCount.load(std::memory_order_relaxed) &&
-                      (g_seenGen.load(std::memory_order_relaxed) != g_regGen.load() ||
-                       g_seenReady.load(std::memory_order_relaxed) != StreamReadyGen() || g_syncRetry.load(std::memory_order_relaxed));
+    const bool live = g_fillCount.load(std::memory_order_relaxed) ||
+                      (g_ownCount.load(std::memory_order_relaxed) &&
+                       (g_seenGen.load(std::memory_order_relaxed) != g_regGen.load() || g_syncRetry.load(std::memory_order_relaxed) ||
+                        g_waitSubmitCount.load(std::memory_order_relaxed) ||
+                        (g_waitArtCount.load(std::memory_order_relaxed) &&
+                         g_seenReady.load(std::memory_order_relaxed) != StreamReadyGen())));
     const bool text = g_textActive.load(std::memory_order_relaxed) || g_pageCount.load(std::memory_order_relaxed) ||
                       g_textDeadCount.load(std::memory_order_relaxed) || g_textOpCount.load(std::memory_order_relaxed) ||
                       g_textIdleWork.load(std::memory_order_relaxed);

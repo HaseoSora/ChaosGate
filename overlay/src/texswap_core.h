@@ -139,7 +139,8 @@ struct Entry {
     uint32_t artW = 0, artH = 0, scale = 1;
     // Texture pack rows: the pack's handle and the row's index in it.
     uint32_t streamPack = 0, streamRow = 0;
-    std::vector<uint8_t> rgba;
+    // Null for texture pack rows. Shared so the pack worker can scale it after the entry is removed.
+    std::shared_ptr<const std::vector<uint8_t>> rgba;
     std::string name;
     bool enabled = true;
     uint64_t hits = 0;
@@ -254,10 +255,11 @@ extern thread_local std::vector<uint8_t> t_base;
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb);
 // Sizes FillRows accepts; with them its only failure is an allocation.
 bool FillSizesOk(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh);
-// True when FillRows takes the area average (no whole factor), which costs tens of ms at 2048x2048.
-bool AreaScaled(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh);
-// Output of area-averaged live writes per submit; one write always goes, the rest wait for the next submit.
-constexpr size_t kAreaBytesPerSubmit = size_t(4) << 20;
+// Same size or a whole-factor enlargement: about memcpy speed, so a game thread may run it in bands. Every other ratio
+// (area averages, shrinks) costs 10-60 ms at 2048x2048 and runs on the pack worker.
+bool CheapScale(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh);
+// Rows y0 to y1 (exclusive) of FillRows' output for a CheapScale ratio; dst points at row y0.
+void FillBand(uint8_t* dst, size_t pitch, uint32_t dw, const uint8_t* src, uint32_t sw, bool swapRb, uint32_t y0, uint32_t y1);
 // Scale of a new HD image: the promote scale while the art's scale divides it (sharper art can follow later without
 // resampling), else the art's own scale; 1 when neither asks for HD.
 uint32_t HdScale(uint32_t promoteScale, const Entry* art);

@@ -18,8 +18,9 @@ struct StreamTexture {
 
 // Original pixels of textures shown through packs, kept to undo them; separate from kMaxLiveBytes.
 constexpr size_t kMaxStreamLiveBytes = size_t(128) << 20;
-// Art written into HD images per submit; one write always goes.
-constexpr size_t kStreamBytesPerSubmit = size_t(8) << 20;
+// Art bytes the submit thread copies into staging per submit; a bigger write is staged over several submits and goes
+// out whole once complete.
+constexpr size_t kStreamBytesPerSubmit = size_t(4) << 20;
 
 // path is UTF-8. 0 when refused; the reason is logged.
 uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t count, uint32_t maxScale);
@@ -32,11 +33,19 @@ bool StreamPackWants(uint32_t w, uint32_t h, uint32_t f, bool* allLearned);
 bool StreamPrefixPossible(uint32_t w, uint32_t h, uint64_t state);
 void LearnStreamPrefix(const Entry& e, uint64_t state);
 Entry* FindStreamArt(uint32_t w, uint32_t h, uint32_t f, uint64_t hash);
-// Called with g_regLock held. e's art scaled to w x h when cached; else null and a load is queued.
-std::shared_ptr<const std::vector<uint8_t>> StreamPixels(const Entry& e, uint32_t w, uint32_t h);
+
+enum class ArtState : uint8_t { Ready, Waiting, Failed };
+struct ArtSrc {
+    std::shared_ptr<const std::vector<uint8_t>> px;
+    uint32_t w = 0, h = 0;
+};
+// Called with g_regLock held. Ready: *src holds e's art at a size CheapScale turns into w x h. Pack rows and every other
+// ratio are made on the pack worker; until then Waiting, and the ready count moves once it is done. Failed: e's art
+// cannot be had at w x h.
+ArtState LiveArt(const Entry& e, uint32_t w, uint32_t h, ArtSrc* src);
 // Called with g_regLock held, after a texture began to wait for e's art at w x h: brings the next live pass.
-void WantStream(const Entry& e, uint32_t w, uint32_t h);
-// Bumped when a load finished, failed or was dropped; live passes run again on a change.
+void WantArt(const Entry& e, uint32_t w, uint32_t h);
+// Bumped when a load or scale finished, failed or was dropped; live passes run again on a change.
 uint64_t StreamReadyGen();
 
 bool StreamLiveReserve(size_t bytes);
