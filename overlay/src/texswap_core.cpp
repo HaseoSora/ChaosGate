@@ -148,6 +148,10 @@ void ReadConfig()
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOGFXPOOL", v, 4);
     g_cfg.noGraphicsPools = v[0] == L'1';
+    // Every insert into the map of command buffers without graphics fails.
+    v[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_CMDMAPFAIL", v, 4);
+    g_cfg.cmdMapFail = v[0] == L'1';
 #endif
 }
 
