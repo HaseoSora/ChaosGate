@@ -75,7 +75,7 @@ internal static class Program
             return Fail("The DX12 overlay needs 64-bit Windows.", "loader is not a 64-bit process");
 
         var root = Path.GetFullPath(data).TrimEnd('\\') + "\\";
-        // On macOS (D3DMetal) the overlay's swapchain hooks must be in before the game makes its swapchain.
+        // Early on macOS (D3DMetal), so the factory hooks see the game make its swapchain; one made first is left to late capture.
         var early = EarlyInjection(out var earlyWhy);
         if (early)
             Console.WriteLine("LOG dx12 overlay: early injection (" + earlyWhy + ")");
@@ -87,9 +87,9 @@ internal static class Program
                 return Fail("Game not found; the DX12 overlay was not loaded.", $"no client window under the Data folder within {FindTimeout.TotalMinutes:0} min");
             if (pid is int id && Exited(id))
                 return Fail("The game closed before the overlay loaded.", "client exited before its window appeared");
-            game = Pick(root, names, pid, since);
+            game = Pick(root, names, pid, since, out var starting);
             if (game == null)
-                Thread.Sleep(early ? EarlyPollMs : FindPollMs);
+                Thread.Sleep(early && starting ? EarlyPollMs : FindPollMs);
         }
         using (game)
         {
@@ -109,14 +109,20 @@ internal static class Program
     // CHAOSGATE_DX12_EARLY=on|off|auto; auto means only on a macOS host.
     private static bool EarlyInjection(out string why)
     {
-        var mode = (Environment.GetEnvironmentVariable("CHAOSGATE_DX12_EARLY") ?? "").Trim().ToLowerInvariant();
+        var host = HostSystem();
+        if (host != null)
+            Console.WriteLine("LOG dx12 overlay: Wine host system " + host);
+        var raw = Environment.GetEnvironmentVariable("CHAOSGATE_DX12_EARLY");
+        var mode = (raw ?? "").Trim().ToLowerInvariant();
         why = "CHAOSGATE_DX12_EARLY=" + mode;
         if (mode == "on")
             return true;
         if (mode == "off")
             return false;
+        if (mode != "" && mode != "auto")
+            Console.WriteLine($"LOG dx12 overlay: CHAOSGATE_DX12_EARLY='{raw}' is not on, off or auto; auto is used");
         why = "macOS host";
-        return HostSystem() == "Darwin";
+        return host == "Darwin";
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -149,9 +155,11 @@ internal static class Program
         }
     }
 
-    // The newest client under the Data folder that has a main window; the others are disposed.
-    private static Process Pick(string root, List<string> names, int? pid, DateTime since)
+    // The newest client under the Data folder that has a main window; the others are disposed. starting: a client that
+    // matches is running but has no window yet.
+    private static Process Pick(string root, List<string> names, int? pid, DateTime since, out bool starting)
     {
+        starting = false;
         var found = new List<Process>();
         if (pid is int id)
         {
@@ -168,7 +176,8 @@ internal static class Program
         foreach (var p in found)
         {
             var start = StartUtc(p);
-            if (UnderDir(p.Id, root) && (since == DateTime.MinValue || start >= since.AddSeconds(-5)) && HasWindow(p) && (best == null || start > bestStart))
+            var match = UnderDir(p.Id, root) && (since == DateTime.MinValue || start >= since.AddSeconds(-5));
+            if (match && HasWindow(p) && (best == null || start > bestStart))
             {
                 best?.Dispose();
                 best = p;
@@ -176,6 +185,7 @@ internal static class Program
             }
             else
             {
+                starting |= match;
                 p.Dispose();
             }
         }
