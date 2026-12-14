@@ -30,6 +30,13 @@ static class Program
                 "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
+        if (args.Contains(WineMode.UndoArg))
+        {
+            var root = LauncherSettings.Load().InstallRoot;
+            var client = root.Length == 0 ? "" : GameInstall.Load(root).Client;
+            MessageBox.Show(WineMode.Undo(client), "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         var restored = args.Contains(LauncherUpdate.RestoredArg);
         var restoredAgain = args.Contains(LauncherUpdate.RestoredAgainArg);
         var handoff = args.Contains(LauncherUpdate.UpdatedArg) || restored || restoredAgain;

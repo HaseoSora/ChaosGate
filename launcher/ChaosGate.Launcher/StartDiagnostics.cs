@@ -66,6 +66,9 @@ public static class StartDiagnostics
     /// <summary>The status-line warning for a Vulkan start with the overlay on, or null.</summary>
     public static string? Warning(StartFacts f)
     {
+        // Wine reports every process as elevated and ships its own vulkan-1.dll as version 1.0.0.
+        if (WineMode.IsWine)
+            return null;
         if (f.Elevated || f.RunAsAdmin.Count > 0)
             return AdminText;
         if (!f.LoaderFound)
@@ -85,7 +88,8 @@ public static class StartDiagnostics
                + $" overlay-dll={(f.OverlayDll ? "present" : "missing")} elevated={(f.Elevated ? "yes" : "no")}"
                + $" run-as-admin={(f.RunAsAdmin.Count == 0 ? "none" : string.Join(",", f.RunAsAdmin))}"
                + $" vulkan-1.dll={(f.LoaderFound ? (f.LoaderVersion.Length == 0 ? "unknown" : f.LoaderVersion) + (f.LoaderLocal ? " (game folder)" : " (System32)") : "missing")}"
-               + $" env={(set.Length == 0 ? "none" : set)}" + (had.Length == 0 ? "" : " inherited=" + had);
+               + $" env={(set.Length == 0 ? "none" : set)}" + (had.Length == 0 ? "" : " inherited=" + had)
+               + (WineMode.IsWine ? " wine=" + (WineMode.HostSystem.Length == 0 ? "unknown" : WineMode.HostSystem) : "");
     }
 
     /// <summary>Loader variables already set in ChaosGate's own environment, which the client inherits.</summary>

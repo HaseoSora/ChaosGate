@@ -1171,6 +1171,8 @@ public sealed class MainForm : Form
         var facts = StartDiagnostics.Collect(install);
         var warning = overlay && !dx12 ? StartDiagnostics.Warning(facts) : null;
         var envSet = new List<string>();
+        if (overlay && !dx12 && WineMode.OnLinux)
+            Program.Log(await Task.Run(() => WineMode.Prepare(install.Client)));
         var overlayState = overlay ? (dx12 ? "on (dx12)" : "on (vulkan layer)")
                            : !_overlayCheck.Checked ? "off (setting)"
                            : !GameLauncher.OverlayFilesPresent ? "off (files missing)"
