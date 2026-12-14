@@ -33,6 +33,17 @@ public enum ChildFlags { None = 0, Borders = 1 << 0, AlwaysUseWindowPadding = 1 
 
 public enum Cond { None = 0, Always = 1, Once = 2, FirstUseEver = 4, Appearing = 8 }
 
+/// <summary>Sharp windows draw on top of the game as they are. HUD windows (API level 17) also go through the game's CRT
+/// filter while it is on, under the sharp windows; use it for HUD plates, not for menus. The layer belongs to a root window
+/// and all its child windows.</summary>
+public enum UiLayer { Sharp = 0, Hud = 1 }
+
+public struct WindowOptions
+{
+    public WindowFlags Flags { get; set; }
+    public UiLayer Layer { get; set; }
+}
+
 [Flags]
 public enum TableFlags
 {
@@ -168,6 +179,28 @@ public static unsafe class Ui
         open = o != 0;
         return r;
     }
+
+    /// <summary>Begin with a layer (API level 17). In a HUD window, foreground draws go to the HUD foreground: above the
+    /// HUD windows and filtered with them.</summary>
+    public static bool Begin(string name, WindowOptions options)
+    {
+        var r = Begin(name, options.Flags);
+        if (options.Layer != UiLayer.Sharp)
+            SetWindowLayer(options.Layer);
+        return r;
+    }
+
+    public static bool Begin(string name, ref bool open, WindowOptions options)
+    {
+        var r = Begin(name, ref open, options.Flags);
+        if (options.Layer != UiLayer.Sharp)
+            SetWindowLayer(options.Layer);
+        return r;
+    }
+
+    /// <summary>Layer of the current window's root window and all its child windows for this frame (API level 17). Call
+    /// after Begin, every frame.</summary>
+    public static void SetWindowLayer(UiLayer layer) => A->UiSetWindowLayer((int)layer);
 
     public static void End()
     {

@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "dx12.h"
+#include "hudlayer.h"
+#include "hudlayer_vk.h"
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "log.h"
@@ -75,6 +77,7 @@ struct SwapchainData {
     std::vector<VkCommandBuffer> cmds;
     std::vector<VkFence> fences;
     std::vector<VkSemaphore> semaphores;
+    cg::hudlayer::vk::Swap* hud = nullptr;
 };
 
 std::mutex g_mapLock;
@@ -397,6 +400,7 @@ void DestroySwapchainResources(SwapchainData* s)
             live.push_back(f);
     if (!live.empty())
         d->WaitForFences(dev, (uint32_t)live.size(), live.data(), VK_TRUE, 2000000000ull);
+    cg::hudlayer::vk::Destroy(s->hud);
     for (VkFence f : s->fences) d->DestroyFence(dev, f, nullptr);
     for (VkSemaphore x : s->semaphores) d->DestroySemaphore(dev, x, nullptr);
     for (VkFramebuffer fb : s->framebuffers) d->DestroyFramebuffer(dev, fb, nullptr);
@@ -606,16 +610,33 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
             renewFence();
             return VK_NULL_HANDLE;
         }
+        const cg::hudlayer::Plan& plan = cg::hudlayer::Current();
+        const bool planned = plan.active;
+        const cg::hudlayer::vk::Target ht{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size()};
+        const bool layered = cg::hudlayer::vk::Record(s->hud, ht, cmd, index);
         VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rbi.renderPass = s->renderPass;
         rbi.framebuffer = s->framebuffers[index];
         rbi.renderArea.extent = s->extent;
         d->CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        if (layered)
+            cg::hudlayer::vk::Composite(s->hud, cmd);
+        cg::hudlayer::vk::Mark(s->hud, cmd, index, 2);
         // Textures were uploaded by textures::ProcessImGui before any viewport rendered.
-        ImGui_ImplVulkan_RenderDrawData(dd, cmd);
+        if (!planned) {
+            ImGui_ImplVulkan_RenderDrawData(dd, cmd);
+        } else {
+            // The HUD foreground is only in the plan's lists; without the layer they draw sharp, HUD first.
+            if (!layered && plan.hud.CmdLists.Size)
+                ImGui_ImplVulkan_RenderDrawData(const_cast<ImDrawData*>(&plan.hud), cmd);
+            if (plan.sharp.CmdLists.Size)
+                ImGui_ImplVulkan_RenderDrawData(const_cast<ImDrawData*>(&plan.sharp), cmd);
+        }
         d->CmdEndRenderPass(cmd);
+        cg::hudlayer::vk::Mark(s->hud, cmd, index, 3);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");
+            cg::hudlayer::vk::Disarm(s->hud, index);
             renewFence();
             return VK_NULL_HANDLE;
         }
@@ -632,6 +653,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         VkResult r = d->QueueSubmit(queue, 1, &si, fence);
         if (r != VK_SUCCESS) {
             cg::Log("overlay: vkQueueSubmit failed result=%d", r);
+            cg::hudlayer::vk::Disarm(s->hud, index);
             renewFence();
             return VK_NULL_HANDLE;
         }
