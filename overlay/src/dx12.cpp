@@ -1696,22 +1696,40 @@ void ObjectName(wchar_t* out, size_t n, const wchar_t* kind)
 
 bool g_byRequest = false;
 
+// Kept open for the process lifetime.
+void SignalLoader(const wchar_t* kind)
+{
+    wchar_t name[64];
+    ObjectName(name, 64, kind);
+    if (HANDLE e = CreateEventW(nullptr, TRUE, FALSE, name))
+        SetEvent(e);
+}
+
 DWORD WINAPI InitThread(void*)
 {
+    // The dummy device can take long under Proton or D3DMetal; the loader keeps waiting once this is set.
+    SignalLoader(L"Started");
     LogEnvironment();
     Log(g_byRequest ? "dx12: started by the ChaosGate DX12 loader" : "dx12: started by CHAOSGATE_RENDERER=dx12");
     if (LayerRequested()) {
         Log("dx12: the Vulkan layer is requested for this process (VK_INSTANCE_LAYERS); the DX12 entry stays inert");
+        SignalLoader(L"Inert");
         return 0;
     }
     if (!renderer::Claim(renderer::Dx12)) {
         Log("dx12: the Vulkan layer is active in this process; the DX12 entry stays inert");
+        SignalLoader(L"Inert");
         return 0;
     }
     Log("dx12: renderer path DX12; the Vulkan layer is not used in this process");
     overlay::SetDx12Mode();
     bool ok = false;
-    if (ResolveImports())
+#ifdef CG_TEST
+    const bool noHooks = GetEnvironmentVariableW(L"CHAOSGATE_DX12_TEST_NOHOOKS", nullptr, 0) != 0;
+#else
+    constexpr bool noHooks = false;
+#endif
+    if (!noHooks && ResolveImports())
         Guard("hook install", [&ok] { ok = InstallHooks(); });
     if (!ok) {
         Disable("hooks not installed");
@@ -1719,14 +1737,11 @@ DWORD WINAPI InitThread(void*)
         Unpatch(g_createSc);
         Unpatch(g_createScHwnd);
         TakePending(false);
+        SignalLoader(L"Failed");
         return 0;
     }
     Log("dx12: ready; the overlay binds at the game's next Present");
-    wchar_t ready[64];
-    ObjectName(ready, 64, L"Ready");
-    // Kept open for the process lifetime.
-    if (HANDLE e = CreateEventW(nullptr, TRUE, FALSE, ready))
-        SetEvent(e);
+    SignalLoader(L"Ready");
     for (int i = 0; i < 300 && !g_disabled.load(); i++)
         Sleep(100);
     if (g_disabled.load())
