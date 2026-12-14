@@ -137,6 +137,7 @@ internal sealed class FrameworkSettings
     public bool? UiScaleAuto { get; set; }
     public float PluginTextSize { get; set; } = 15f;
     public bool Decorations { get; set; } = true;
+    public bool FadeWhileAdjusting { get; set; } = true;
     public bool Notifications { get; set; } = true;
     public bool CompactCards { get; set; }
     public string Sort { get; set; } = "Name";
