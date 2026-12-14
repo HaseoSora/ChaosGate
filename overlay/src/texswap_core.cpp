@@ -579,18 +579,18 @@ bool AreaFill(uint8_t* row, uint32_t dw, uint32_t dh, const uint8_t* src, uint32
     return true;
 }
 
-} // namespace
-
-// Writes src (sw x sh RGBA8) into dst (dw x dh at pitch). A whole factor uses nearest when enlarging and an
-// alpha-weighted box average when shrinking; other ratios an alpha-weighted area average. Rows are built in cached
-// memory first; dst may be write-combined.
 bool AreaScaled(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
 {
-    if (!dw || !dh || !sw || !sh)
-        return false;
     const bool enlarge = dw >= sw && dh >= sh && !(dw % sw) && !(dh % sh) && dw / sw == dh / sh;
     const bool shrink = sw > dw && sh >= dh && !(sw % dw) && !(sh % dh) && sw / dw == sh / dh;
     return !enlarge && !shrink;
+}
+
+} // namespace
+
+bool CheapScale(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
+{
+    return FillSizesOk(dw, dh, sw, sh) && dw >= sw && dh >= sh && !(dw % sw) && !(dh % sh) && dw / sw == dh / sh;
 }
 
 bool FillSizesOk(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
@@ -598,10 +598,44 @@ bool FillSizesOk(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
     return dw && dh && sw && sh && dw <= kMaxSide && sw <= kMaxSide && dh <= kMaxSide && sh <= kMaxSide;
 }
 
+void FillBand(uint8_t* dst, size_t pitch, uint32_t dw, const uint8_t* src, uint32_t sw, bool swapRb, uint32_t y0, uint32_t y1)
+{
+    const uint32_t m = dw / sw;
+    const size_t rowBytes = size_t(dw) * 4;
+    alignas(16) uint8_t row[4 * kMaxSide];
+    uint32_t built = UINT32_MAX;
+    for (uint32_t y = y0; y < y1; ++y, dst += pitch) {
+        const uint32_t sy = y / m;
+        if (sy != built) {
+            const uint8_t* s = src + size_t(sy) * sw * 4;
+            if (m == 1) {
+                memcpy(row, s, rowBytes);
+            } else {
+                auto* o = reinterpret_cast<uint32_t*>(row);
+                for (uint32_t x = 0; x < sw; ++x) {
+                    uint32_t px;
+                    memcpy(&px, s + size_t(x) * 4, 4);
+                    for (uint32_t j = 0; j < m; ++j)
+                        *o++ = px;
+                }
+            }
+            if (swapRb)
+                for (size_t x = 0; x < rowBytes; x += 4)
+                    std::swap(row[x], row[x + 2]);
+            built = sy;
+        }
+        memcpy(dst, row, rowBytes);
+    }
+}
+
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb)
 {
     if (!FillSizesOk(dw, dh, sw, sh))
         return false;
+    if (CheapScale(dw, dh, sw, sh)) {
+        FillBand(dst, pitch, dw, src, sw, swapRb, 0, dh);
+        return true;
+    }
     uint8_t row[4 * kMaxSide];
     const size_t rowBytes = size_t(dw) * 4;
     auto emit = [&](uint32_t y) {
@@ -612,20 +646,6 @@ bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_
     };
     if (AreaScaled(dw, dh, sw, sh))
         return AreaFill(row, dw, dh, src, sw, sh, emit);
-    if (dw >= sw) {
-        const uint32_t m = dw / sw;
-        for (uint32_t y = 0; y < dh; ++y) {
-            const uint8_t* s = src + size_t(y / m) * sw * 4;
-            if (m == 1) {
-                memcpy(row, s, rowBytes);
-            } else {
-                for (uint32_t x = 0; x < dw; ++x)
-                    memcpy(row + size_t(x) * 4, s + size_t(x / m) * 4, 4);
-            }
-            emit(y);
-        }
-        return true;
-    }
     const uint32_t m = sw / dw, n = m * m;
     try {
         t_sum.resize(size_t(dw) * 4);
@@ -802,7 +822,10 @@ uint32_t Add(const Key* key, const void* rgba, uint32_t width, uint32_t height, 
     try {
         e = std::make_unique<Entry>();
         e->name = label;
-        e->rgba.resize(bytes);
+        auto px = std::make_shared<std::vector<uint8_t>>(bytes);
+        for (uint32_t y = 0; y < height; ++y)
+            memcpy(px->data() + y * row, static_cast<const uint8_t*>(rgba) + y * pitch, row);
+        e->rgba = std::move(px);
     } catch (...) {
         return 0;
     }
@@ -810,8 +833,6 @@ uint32_t Add(const Key* key, const void* rgba, uint32_t width, uint32_t height, 
     e->artW = width;
     e->artH = height;
     e->scale = scale;
-    for (uint32_t y = 0; y < height; ++y)
-        memcpy(e->rgba.data() + y * row, static_cast<const uint8_t*>(rgba) + y * pitch, row);
     std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
     if (!LockRegistry(lk))
         return 0;
@@ -844,7 +865,7 @@ void Remove(uint32_t id)
         if ((*it)->id != id)
             continue;
         Log("texswap: removed '%s' (id %u) after %llu replacements", (*it)->name.c_str(), id, (unsigned long long)(*it)->hits);
-        g_regBytes -= (*it)->rgba.size();
+        g_regBytes -= (*it)->rgba->size();
         g_entries.erase(it);
         g_regCount = (uint32_t)g_entries.size();
         g_regGen++;

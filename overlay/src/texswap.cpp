@@ -114,7 +114,13 @@ struct Live {
     // failed: no further live writes. tracked: counted in trackCount. noHd: a later start would not promote it either.
     // stream: orig counts against the texture pack budget instead of kMaxLiveBytes.
     bool failed = false, tracked = false, noHd = false, stream = false;
+    // In Dev::waitArt / Dev::waitSubmit (kListArt, kListSubmit).
+    uint8_t listed = 0;
+    // d->opLock: a Fill is staging a write for it.
+    bool filling = false;
 };
+
+enum : uint8_t { kListArt = 1, kListSubmit = 2 };
 
 void ReleaseOrig(const Live& lv)
 {
@@ -240,6 +246,24 @@ struct Op {
     int textSlot = -1;
 };
 
+// A live write staged row band by row band, up to kStreamBytesPerSubmit a submit; recorded once every row is in.
+struct Fill {
+    std::shared_ptr<Live> live;
+    // Art at sw x sh, which CheapScale turns into tw x th; null: the live image's game pixels.
+    std::shared_ptr<const std::vector<uint8_t>> px;
+    uint32_t sw = 0, sh = 0, tw = 0, th = 0;
+    // Entry id shown once written, and the game content the write was made for.
+    uint32_t id = 0;
+    uint64_t exact = 0;
+    bool hd = false;
+    // In Dev::liveRing, or in its own buffer when the ring stayed full.
+    RingSpan span;
+    Staging own;
+    uint8_t* ownMap = nullptr;
+    bool ownCoherent = true;
+    uint32_t rows = 0, ringWaits = 0;
+};
+
 // Lock order: d->opLock, g_regLock, g_textLock, g_devLock, d->resLock, d->lock, g_logLock. The texture pack cache and
 // queue locks are leaves under g_regLock.
 struct Dev {
@@ -271,7 +295,15 @@ struct Dev {
     // HD images a layer write may still use after a wait timed out; freed at device close.
     std::vector<std::shared_ptr<Promo>> stuck;
     std::atomic<uint64_t> seenGen{0}, seenReady{0};
+    // The next pass walks every live image.
     std::atomic<bool> retry{false};
+    // Live writes being staged, over one submit or several (d->opLock).
+    std::vector<Fill> fills;
+    std::atomic<uint32_t> fillCount{0};
+    // Under d->lock: lives a pass looks at without walking all of them. waitArt: once the ready count moves; waitSubmit:
+    // at the next submit.
+    std::vector<std::shared_ptr<Live>> waitArt, waitSubmit;
+    std::atomic<uint32_t> waitArtCount{0}, waitSubmitCount{0};
 
     // Text pages. resLock guards the pool, the rings and the slots; never taken while d->lock is held.
     std::mutex resLock;
@@ -299,6 +331,8 @@ struct Dev {
     std::atomic<uint32_t> textCount{0}, textQueued{0}, textDeadCount{0}, textReadCount{0}, textGpuQueued{0};
     // Under resLock.
     Ring rb;
+    // Staging for live writes, made at the first one and kept until device close.
+    Ring liveRing;
     std::atomic<uint64_t> textSeenLook{0}, hdBytes{0};
     std::atomic<bool> textRetry{false};
     std::atomic<int64_t> textFrameUs{0};
@@ -495,7 +529,7 @@ const char* AddStaging(Dev* d, Promo& p, const uint8_t* src, uint32_t sw, uint32
 
 // Barrier into TRANSFER_DST, full copy, barrier into finalLayout, all inside cmd.
 void RecordWrite(Dev* d, VkCommandBuffer cmd, VkImage image, uint32_t w, uint32_t h, VkBuffer staging, VkImageLayout oldLayout,
-                 VkImageLayout finalLayout, VkPipelineStageFlags firstStage, VkAccessFlags firstAccess)
+                 VkImageLayout finalLayout, VkPipelineStageFlags firstStage, VkAccessFlags firstAccess, VkDeviceSize offset = 0)
 {
     VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
     b.srcAccessMask = firstAccess;
@@ -508,6 +542,7 @@ void RecordWrite(Dev* d, VkCommandBuffer cmd, VkImage image, uint32_t w, uint32_
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     d->CmdPipelineBarrier(cmd, firstStage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     VkBufferImageCopy region{};
+    region.bufferOffset = offset;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {w, h, 1};
     d->CmdCopyBufferToImage(cmd, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
@@ -619,6 +654,22 @@ void DropLiveLocked(Dev* d, VkImage image)
     d->recCount = (uint32_t)d->recs.size();
 }
 
+// Called with d->lock held. The next pass looks at lv: at the next submit, or once the ready count moves.
+void ListWaitLocked(Dev* d, const std::shared_ptr<Live>& lv, uint8_t list)
+{
+    if (lv->listed & list)
+        return;
+    auto& v = list == kListArt ? d->waitArt : d->waitSubmit;
+    try {
+        v.push_back(lv);
+    } catch (...) {
+        d->retry = true;
+        return;
+    }
+    lv->listed |= list;
+    (list == kListArt ? d->waitArtCount : d->waitSubmitCount) = (uint32_t)v.size();
+}
+
 void DropLive(Dev* d, VkImage image)
 {
     std::lock_guard<std::mutex> lk(d->lock);
@@ -700,7 +751,7 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     VkBuffer staging = VK_NULL_HANDLE;
     why = CreateHdImage(d, img, *p);
     if (!why)
-        why = art ? AddStaging(d, *p, art->rgba.data(), art->artW, art->artH, IsBgra8(img.format), &staging)
+        why = art ? AddStaging(d, *p, art->rgba->data(), art->artW, art->artH, IsBgra8(img.format), &staging)
                   : AddStaging(d, *p, t_copy.data(), gw, gh, false, &staging);
     if (why) {
         FreePromo(d, *p);
@@ -730,6 +781,8 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     if (auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p, false, false, pack != nullptr, pack != nullptr)) {
         std::lock_guard<std::mutex> lk(d->lock);
         AddRec(d, cmd, lv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, art ? art->id : 0);
+        if (pack)
+            ListWaitLocked(d, lv, kListArt);
     } else if (pack) {
         // Pack art reaches the HD image only through a live write.
         g_promoted++;
@@ -798,12 +851,13 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
 
     std::lock_guard<std::mutex> rl(g_regLock);
     Entry* hit = Desired(w, h, f, exact, mask);
-    // Texture pack art comes with a live write once loaded; until then the HD image shows the game's pixels.
-    Entry* pack = hit && IsStream(*hit) ? hit : nullptr;
-    if (pack)
+    // Pack art, and art that only an area average or a shrink fits to the HD size, come with a live write once the pack
+    // worker has them; until then the HD image shows the game's pixels.
+    Entry* later = hit && (IsStream(*hit) || !CheapScale(p->w, p->h, hit->artW, hit->artH)) ? hit : nullptr;
+    if (later)
         hit = nullptr;
     VkBuffer staging = VK_NULL_HANDLE;
-    const char* why = hit ? AddStaging(d, *p, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(f), &staging)
+    const char* why = hit ? AddStaging(d, *p, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(f), &staging)
                           : AddStaging(d, *p, t_copy.data(), w, h, false, &staging);
     if (why)
         return PromoUnreadable(d, *p, gameImg, why, w, h);
@@ -818,14 +872,16 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
             lv.mask = mask;
             memcpy(lv.orig.data(), t_copy.data(), lv.orig.size());
             AddRec(d, cmd, li->second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, hit ? hit->id : 0);
+            if (later)
+                ListWaitLocked(d, li->second, kListArt);
         }
     }
     RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (pack)
-        WantStream(*pack, p->w, p->h);
+    if (later)
+        WantArt(*later, p->w, p->h);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
         Log("texswap: HD image of %p refreshed after a re-upload (exact=%016llx, %s)", (void*)gameImg, (unsigned long long)exact,
-            hit ? hit->name.c_str() : "upscaled game pixels");
+            hit ? hit->name.c_str() : later ? "upscaled game pixels, art follows" : "upscaled game pixels");
 }
 
 struct Staged {
@@ -880,14 +936,14 @@ bool WriteStaged(Dev* d, const Staged& s, const uint8_t* rgba)
 // Called with g_regLock held. Writes the entry's art at the texture's size into the staged upload.
 bool WriteHit1x(Dev* d, Entry& e, const Staged& s, long long us)
 {
-    const uint8_t* px = e.rgba.data();
+    const uint8_t* px = e.rgba->data();
     if (e.scale != 1) {
         try {
             t_base.resize(size_t(s.w) * s.h * 4);
         } catch (...) {
             return false;
         }
-        if (!FillRows(t_base.data(), size_t(s.w) * 4, s.w, s.h, e.rgba.data(), e.artW, e.artH, false))
+        if (!FillRows(t_base.data(), size_t(s.w) * 4, s.w, s.h, e.rgba->data(), e.artW, e.artH, false))
             return false;
         px = t_base.data();
     }
@@ -912,18 +968,22 @@ void PollOps(Dev* d);
 VkDeviceSize AlignUp(VkDeviceSize v, VkDeviceSize a) { return a > 1 ? (v + a - 1) / a * a : v; }
 
 
+// Ring index of Dev::liveRing in RingSpan::ring.
+constexpr uint32_t kLiveRing = kMaxRings;
+constexpr VkDeviceSize kLiveRingBytes = VkDeviceSize(16) << 20;
+
+Ring* RingAt(Dev* d, uint32_t idx) { return idx < kMaxRings ? &d->rings[idx] : idx == kLiveRing ? &d->liveRing : nullptr; }
+
 // Called with d->resLock held.
-const char* RingInit(Dev* d, uint32_t idx)
+const char* RingCreate(Dev* d, Ring& r, VkDeviceSize size)
 {
-    Ring& r = d->rings[idx];
     if (r.map)
         return nullptr;
     if (r.failed)
         return "staging ring unavailable";
     r.failed = true;
-    const int64_t t0 = perf::Now();
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = RingBytes();
+    bi.size = size;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (d->CreateBuffer(d->device, &bi, nullptr, &r.buf) != VK_SUCCESS || !r.buf) {
@@ -971,9 +1031,21 @@ const char* RingInit(Dev* d, uint32_t idx)
         return why;
     }
     r.map = static_cast<uint8_t*>(map);
-    r.size = RingBytes();
+    r.size = size;
     r.failed = false;
     r.emptySince = GetTickCount64();
+    return nullptr;
+}
+
+// Called with d->resLock held.
+const char* RingInit(Dev* d, uint32_t idx)
+{
+    Ring& r = d->rings[idx];
+    if (r.map)
+        return nullptr;
+    const int64_t t0 = perf::Now();
+    if (const char* why = RingCreate(d, r, RingBytes()))
+        return why;
     d->textIdleWork.store(true, std::memory_order_relaxed);
     g_tc.ringInits++;
     perf::Max(g_tc.allocUs, perf::Since(t0));
@@ -1057,11 +1129,11 @@ bool ReleaseIn(Ring& r, const RingSpan& s)
 // Called with d->resLock held.
 void RingRelease(Dev* d, const RingSpan& s)
 {
-    if (!s.len || s.ring >= kMaxRings)
+    Ring* r = RingAt(d, s.ring);
+    if (!s.len || !r)
         return;
-    Ring& r = d->rings[s.ring];
-    if (ReleaseIn(r, s)) {
-        r.emptySince = GetTickCount64();
+    if (ReleaseIn(*r, s) && s.ring != kLiveRing) {
+        r->emptySince = GetTickCount64();
         d->textIdleWork.store(true, std::memory_order_relaxed);
     }
 }
@@ -1076,9 +1148,10 @@ void ReleaseSpan(Dev* d, const RingSpan& s)
 
 void FlushSpan(Dev* d, const RingSpan& s)
 {
-    const Ring& r = d->rings[s.ring];
-    if (r.coherent || !s.len)
+    const Ring* rp = RingAt(d, s.ring);
+    if (!rp || rp->coherent || !s.len)
         return;
+    const Ring& r = *rp;
     const VkDeviceSize atom = d->atom ? d->atom : 1;
     VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
     range.memory = r.mem;
@@ -2206,7 +2279,7 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     if (hit && IsStream(*hit)) {
         // Promoted with the game's pixels; the art follows through Pump once the pack worker has it.
         if (Promote(d, cmd, dstImage, k, nullptr, exact, mask, us, &noHd, hit))
-            WantStream(*hit, w * k, h * k);
+            WantArt(*hit, w * k, h * k);
         else
             countMiss();
         return;
@@ -2334,25 +2407,96 @@ void Stash(Dev* d, std::shared_ptr<Promo>& p)
     p.reset();
 }
 
-struct Work {
-    std::shared_ptr<Live> live;
-    uint32_t id;
-    Staging st;
-    VkImage target;
-    uint32_t tw, th;
-    VkImageLayout layout;
-    bool hd;
-};
+// A host-visible TRANSFER_SRC buffer of `bytes`, mapped until it is freed. Returns null on success, else the reason.
+const char* MakeOwnStaging(Dev* d, VkDeviceSize bytes, Staging* out, uint8_t** map, bool* coherent)
+{
+    Staging s;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (d->CreateBuffer(d->device, &bi, nullptr, &s.buf) != VK_SUCCESS || !s.buf)
+        return "staging buffer creation failed";
+    VkMemoryRequirements req{};
+    d->GetBufferMemoryRequirements(d->device, s.buf, &req);
+    *coherent = true;
+    uint32_t type = MemType(d, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == UINT32_MAX) {
+        type = MemType(d, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        *coherent = false;
+    }
+    const char* why = nullptr;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    void* p = nullptr;
+    if (type == UINT32_MAX)
+        why = "no host-visible memory for a staging buffer";
+    else if (d->AllocateMemory(d->device, &ai, nullptr, &s.mem) != VK_SUCCESS || !s.mem)
+        why = (s.mem = VK_NULL_HANDLE, "staging memory allocation failed");
+    else if (d->BindBufferMemory(d->device, s.buf, s.mem, 0) != VK_SUCCESS)
+        why = "staging memory bind failed";
+    else if (d->MapMemory(d->device, s.mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+        why = "staging memory map failed";
+    if (why) {
+        FreeStaging(d, s);
+        return why;
+    }
+    *out = s;
+    *map = static_cast<uint8_t*>(p);
+    return nullptr;
+}
+
+// Called with d->opLock held. Gives back what f staged; nothing of it reached the GPU.
+void DropFill(Dev* d, Fill& f)
+{
+    if (f.span.len) {
+        std::lock_guard<std::mutex> lk(d->resLock);
+        RingRelease(d, f.span);
+    }
+    FreeStaging(d, f.own);
+    f.span = RingSpan{};
+    f.own = Staging{};
+    f.live->filling = false;
+}
+
+// Called with d->lock held. Whether a write into lv can be recorded for this queue now; sets the image to write.
+// False with *gaveUp after kMaxLiveWaits passes.
+bool WritableLocked(Live& lv, VkQueue queue, VkImage* target, VkImageLayout* layout, bool* gaveUp)
+{
+    bool wait;
+    if (lv.promo) {
+        wait = !lv.promo->uploadSubmitted || lv.promo->uploadQueue != queue;
+        *target = lv.promo->hd;
+        *layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    } else {
+        wait = lv.layout == VK_IMAGE_LAYOUT_UNDEFINED || lv.layout == VK_IMAGE_LAYOUT_PREINITIALIZED || lv.queue != queue;
+        *target = lv.game;
+        *layout = lv.layout;
+    }
+    *gaveUp = false;
+    if (wait) {
+        *gaveUp = ++lv.waits >= kMaxLiveWaits;
+        lv.failed = *gaveUp;
+    }
+    return !wait;
+}
+
+// Submits a full ring may wait before a write takes a buffer of its own.
+constexpr uint32_t kMaxRingWaits = 8;
 
 // Runs inside the app's vkQueueSubmit, before its batches: the queue is externally synchronised by the app here, and
-// every command buffer submitted earlier is ordered before the layer's write.
+// every command buffer submitted earlier is ordered before the layer's write. A registry change walks every live image;
+// otherwise only those waiting for pack worker art (once it moved) or for a later submit are looked at.
 void Pump(Dev* d, VkQueue queue)
 {
     std::lock_guard<std::mutex> ol(d->opLock);
     if (!d->ops.empty())
         PollOps(d);
     const uint64_t gen = g_regGen.load(), ready = StreamReadyGen();
-    if (d->seenGen.load() == gen && d->seenReady.load() == ready && !d->retry.load())
+    const bool full = d->seenGen.load() != gen || d->retry.load();
+    const bool artMoved = d->seenReady.load() != ready;
+    if (!full && !(artMoved && d->waitArtCount.load()) && !d->waitSubmitCount.load() && d->fills.empty())
         return;
     d->seenGen = gen;
     d->seenReady = ready;
@@ -2370,10 +2514,29 @@ void Pump(Dev* d, VkQueue queue)
         auto qi = d->queues.find(queue);
         if (qi != d->queues.end())
             family = qi->second;
+        if (family == UINT32_MAX) {
+            d->retry = true;
+            return;
+        }
+        auto take = [&](std::vector<std::shared_ptr<Live>>& v, uint8_t bit, std::atomic<uint32_t>& count) {
+            for (auto& lv : v)
+                lv->listed &= uint8_t(~bit);
+            if (!full)
+                lives.insert(lives.end(), v.begin(), v.end());
+            v.clear();
+            count = 0;
+        };
         try {
-            lives.reserve(d->lives.size());
-            for (auto& kv : d->lives)
-                lives.push_back(kv.second);
+            if (full) {
+                lives.reserve(d->lives.size());
+                for (auto& kv : d->lives)
+                    lives.push_back(kv.second);
+            } else {
+                lives.reserve(d->waitSubmit.size() + (artMoved ? d->waitArt.size() : 0));
+            }
+            take(d->waitSubmit, kListSubmit, d->waitSubmitCount);
+            if (full || artMoved)
+                take(d->waitArt, kListArt, d->waitArtCount);
         } catch (...) {
             lives.clear();
             d->retry = true;
@@ -2384,94 +2547,186 @@ void Pump(Dev* d, VkQueue queue)
         std::vector<std::shared_ptr<Live>>& v;
         ~Release() { v.clear(); }
     } release{lives};
-    if (lives.empty())
-        return;
-    if (family == UINT32_MAX) {
-        d->retry = true;
-        return;
-    }
 
-    std::vector<Work> work;
-    size_t streamBytes = 0, areaBytes = 0;
-    {
-        std::lock_guard<std::mutex> rl(g_regLock);
-        for (auto& lv : lives) {
-            Entry* want = Desired(lv->w, lv->h, lv->format, lv->exact, lv->mask);
-            if (want && IsStream(*want) && !lv->promo)
-                want = nullptr;
-            const uint32_t id = want ? want->id : 0;
-            Work wk{lv, id, {}, VK_NULL_HANDLE, lv->w, lv->h, VK_IMAGE_LAYOUT_UNDEFINED, false};
-            bool gaveUp = false, wait = false;
-            {
-                std::lock_guard<std::mutex> lk(d->lock);
-                if (lv->failed || lv->shown == id)
-                    continue;
-                if (lv->promo) {
-                    const Promo& p = *lv->promo;
-                    if (!p.active || !p.hd) {
-                        lv->failed = true;
-                        continue;
-                    }
-                    wait = !p.uploadSubmitted || p.uploadQueue != queue;
-                    wk.hd = true;
-                    wk.target = p.hd;
-                    wk.tw = p.w;
-                    wk.th = p.h;
-                } else {
-                    wait = lv->layout == VK_IMAGE_LAYOUT_UNDEFINED || lv->layout == VK_IMAGE_LAYOUT_PREINITIALIZED || lv->queue != queue;
-                    wk.target = lv->game;
-                    wk.layout = lv->layout;
-                }
-                if (wait) {
-                    gaveUp = ++lv->waits >= kMaxLiveWaits;
-                    lv->failed = gaveUp;
-                    d->retry = d->retry || !gaveUp;
-                }
-            }
-            if (gaveUp)
-                LiveNote(wk.hd ? "the game did not use the HD image's queue" : "the texture's layout stayed unknown on this queue",
-                         lv->w, lv->h);
-            if (wait)
+    std::lock_guard<std::mutex> rl(g_regLock);
+    auto desired = [](const Live& lv) {
+        Entry* want = Desired(lv.w, lv.h, lv.format, lv.exact, lv.mask);
+        return want && IsStream(*want) && !lv.promo ? nullptr : want;
+    };
+    for (auto& lv : lives) {
+        Entry* want = desired(*lv);
+        const uint32_t id = want ? want->id : 0;
+        VkImage target = VK_NULL_HANDLE;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool gaveUp = false, writable = false, hd = false;
+        uint32_t tw = 0, th = 0;
+        {
+            std::lock_guard<std::mutex> lk(d->lock);
+            auto li = d->lives.find(lv->game);
+            if (li == d->lives.end() || li->second != lv || lv->failed || lv->shown == id)
                 continue;
-            std::shared_ptr<const std::vector<uint8_t>> pack;
-            if (want && IsStream(*want)) {
-                const size_t bytes = size_t(wk.tw) * wk.th * 4;
-                if (streamBytes && streamBytes + bytes > kStreamBytesPerSubmit) {
-                    d->retry = true;
-                    continue;
-                }
-                // Not loaded yet: the worker's next finished load brings Pump back.
-                if (!(pack = StreamPixels(*want, wk.tw, wk.th)))
-                    continue;
-                streamBytes += bytes;
-            } else if (want && AreaScaled(wk.tw, wk.th, want->artW, want->artH)) {
-                const size_t bytes = size_t(wk.tw) * wk.th * 4;
-                if (areaBytes && areaBytes + bytes > kAreaBytesPerSubmit) {
-                    d->retry = true;
-                    continue;
-                }
-                areaBytes += bytes;
+            if (lv->promo && (!lv->promo->active || !lv->promo->hd)) {
+                lv->failed = true;
+                continue;
             }
-            const char* why = want ? pack ? MakeStaging(d, wk.tw, wk.th, pack->data(), wk.tw, wk.th, IsBgra8(lv->format), &wk.st)
-                                          : MakeStaging(d, wk.tw, wk.th, want->rgba.data(), want->artW, want->artH,
-                                                        IsBgra8(lv->format), &wk.st)
-                                   : MakeStaging(d, wk.tw, wk.th, lv->orig.data(), lv->w, lv->h, false, &wk.st);
-            if (why) {
-                LiveNote(why, lv->w, lv->h);
+            hd = lv->promo != nullptr;
+            tw = hd ? lv->promo->w : lv->w;
+            th = hd ? lv->promo->h : lv->h;
+            if (lv->filling)
+                continue;
+            writable = WritableLocked(*lv, queue, &target, &layout, &gaveUp);
+            if (!writable && !gaveUp)
+                ListWaitLocked(d, lv, kListSubmit);
+        }
+        if (gaveUp)
+            LiveNote(hd ? "the game did not use the HD image's queue" : "the texture's layout stayed unknown on this queue", lv->w, lv->h);
+        if (!writable)
+            continue;
+        Fill f;
+        f.live = lv;
+        f.id = id;
+        f.exact = lv->exact;
+        f.tw = tw;
+        f.th = th;
+        f.hd = hd;
+        if (want) {
+            ArtSrc src;
+            const ArtState st = LiveArt(*want, tw, th, &src);
+            if (st == ArtState::Waiting) {
+                std::lock_guard<std::mutex> lk(d->lock);
+                ListWaitLocked(d, lv, kListArt);
+                continue;
+            }
+            if (st == ArtState::Failed) {
+                LiveNote("art could not be scaled to the image", lv->w, lv->h);
                 std::lock_guard<std::mutex> lk(d->lock);
                 lv->failed = true;
                 continue;
             }
-            try {
-                work.push_back(wk);
-            } catch (...) {
-                FreeStaging(d, wk.st);
-                d->retry = true;
+            f.px = std::move(src.px);
+            f.sw = src.w;
+            f.sh = src.h;
+        } else {
+            f.sw = lv->w;
+            f.sh = lv->h;
+        }
+        try {
+            d->fills.push_back(std::move(f));
+        } catch (...) {
+            d->retry = true;
+            continue;
+        }
+        lv->filling = true;
+    }
+
+    // Stage up to kStreamBytesPerSubmit of rows, oldest fill first; a fill that cannot get ring space holds back the
+    // ones after it, so a large write is not starved by small ones.
+    size_t budget = kStreamBytesPerSubmit;
+    bool ringBlocked = false;
+    std::vector<size_t> done;
+    for (size_t i = 0; i < d->fills.size(); ++i) {
+        Fill& f = d->fills[i];
+        Live& lv = *f.live;
+        bool alive, keep;
+        {
+            std::lock_guard<std::mutex> lk(d->lock);
+            auto li = d->lives.find(lv.game);
+            alive = li != d->lives.end() && li->second == f.live && !lv.failed;
+            keep = alive && lv.exact == f.exact && (!lv.promo || (lv.promo->active && lv.promo->hd));
+        }
+        if (keep) {
+            Entry* want = desired(lv);
+            keep = (want ? want->id : 0) == f.id;
+        }
+        if (!keep) {
+            DropFill(d, f);
+            if (alive) {
+                std::lock_guard<std::mutex> lk(d->lock);
+                ListWaitLocked(d, f.live, kListSubmit);
+            }
+            f.live.reset();
+            continue;
+        }
+        const size_t rowBytes = size_t(f.tw) * 4, bytes = rowBytes * f.th;
+        if (!f.span.len && !f.own.buf) {
+            if (ringBlocked)
+                continue;
+            const char* why = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(d->resLock);
+                why = RingCreate(d, d->liveRing, kLiveRingBytes);
+                if (!why && RingAllocIn(d->liveRing, AlignUp(bytes, kRingAlign), &f.span)) {
+                    f.span.ring = kLiveRing;
+                    d->liveRing.live.back().first.ring = kLiveRing;
+                }
+            }
+            if (!f.span.len) {
+                if (!why && ++f.ringWaits < kMaxRingWaits) {
+                    ringBlocked = true;
+                    continue;
+                }
+                if (const char* own = MakeOwnStaging(d, bytes, &f.own, &f.ownMap, &f.ownCoherent)) {
+                    LiveNote(own, lv.w, lv.h);
+                    DropFill(d, f);
+                    std::lock_guard<std::mutex> lk(d->lock);
+                    lv.failed = true;
+                    f.live.reset();
+                    continue;
+                }
             }
         }
+        if (f.rows < f.th && budget >= rowBytes) {
+            const uint32_t n = uint32_t(std::min<size_t>(f.th - f.rows, budget / rowBytes));
+            uint8_t* base = f.span.len ? d->liveRing.map + f.span.off : f.ownMap;
+            const uint8_t* src = f.px ? f.px->data() : lv.orig.data();
+            FillBand(base + size_t(f.rows) * rowBytes, rowBytes, f.tw, src, f.sw, f.px && IsBgra8(lv.format), f.rows, f.rows + n);
+            f.rows += n;
+            budget -= size_t(n) * rowBytes;
+        }
+        if (f.rows == f.th)
+            try {
+                done.push_back(i);
+            } catch (...) {
+            }
     }
-    if (work.empty())
+
+    struct Ready {
+        size_t fill;
+        VkImage target;
+        VkImageLayout layout;
+    };
+    std::vector<Ready> work;
+    for (size_t i : done) {
+        Fill& f = d->fills[i];
+        VkImage target;
+        VkImageLayout layout;
+        bool gaveUp = false, writable;
+        {
+            std::lock_guard<std::mutex> lk(d->lock);
+            writable = WritableLocked(*f.live, queue, &target, &layout, &gaveUp);
+        }
+        if (gaveUp) {
+            LiveNote(f.hd ? "the game did not use the HD image's queue" : "the texture's layout stayed unknown on this queue", f.live->w,
+                     f.live->h);
+            DropFill(d, f);
+            f.live.reset();
+            continue;
+        }
+        if (!writable)
+            continue;
+        try {
+            work.push_back(Ready{i, target, layout});
+        } catch (...) {
+        }
+    }
+    auto prune = [&] {
+        d->fills.erase(std::remove_if(d->fills.begin(), d->fills.end(), [](const Fill& f) { return !f.live; }), d->fills.end());
+        d->fillCount = (uint32_t)d->fills.size();
+    };
+    if (work.empty()) {
+        prune();
         return;
+    }
 
     Op op;
     op.pool = PoolFor(d, family);
@@ -2495,20 +2750,32 @@ void Pump(Dev* d, VkQueue queue)
         why = "command buffer begin failed";
     try {
         op.staging.reserve(work.size());
+        op.spans.reserve(work.size());
         op.lives.reserve(work.size());
     } catch (...) {
         why = why ? why : "out of memory";
     }
     if (!why) {
-        for (auto& wk : work) {
-            if (wk.hd)
-                RecordWrite(d, op.cmd, wk.target, wk.tw, wk.th, wk.st.buf, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0);
+        for (auto& w : work) {
+            Fill& f = d->fills[w.fill];
+            VkBuffer buf = f.own.buf;
+            VkDeviceSize off = 0;
+            if (f.span.len) {
+                FlushSpan(d, f.span);
+                buf = d->liveRing.buf;
+                off = f.span.off;
+            } else if (!f.ownCoherent || g_cfg.forceNonCoherent) {
+                VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+                range.memory = f.own.mem;
+                range.size = VK_WHOLE_SIZE;
+                d->FlushMappedMemoryRanges(d->device, 1, &range);
+            }
+            if (f.hd)
+                RecordWrite(d, op.cmd, w.target, f.tw, f.th, buf, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, off);
             else
-                RecordWrite(d, op.cmd, wk.target, wk.tw, wk.th, wk.st.buf, wk.layout, wk.layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                            VK_ACCESS_MEMORY_WRITE_BIT);
-            op.staging.push_back(wk.st);
-            op.lives.push_back(wk.live);
+                RecordWrite(d, op.cmd, w.target, f.tw, f.th, buf, w.layout, w.layout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            VK_ACCESS_MEMORY_WRITE_BIT, off);
         }
         if (d->EndCommandBuffer(op.cmd) != VK_SUCCESS) {
             why = "command buffer end failed";
@@ -2523,30 +2790,53 @@ void Pump(Dev* d, VkQueue queue)
     }
     if (why) {
         // Nothing reached the queue: the images keep their current look.
-        op.staging.clear();
-        op.lives.clear();
-        for (auto& wk : work)
-            FreeStaging(d, wk.st);
         if (op.cmd)
             d->FreeCommandBuffers(d->device, op.pool, 1, &op.cmd);
         if (op.fence)
             d->DestroyFence(d->device, op.fence, nullptr);
-        {
-            std::lock_guard<std::mutex> lk(d->lock);
-            for (auto& wk : work)
-                wk.live->failed = true;
+        const uint32_t fw = d->fills[work[0].fill].live->w, fh = d->fills[work[0].fill].live->h;
+        for (auto& w : work) {
+            Fill& f = d->fills[w.fill];
+            DropFill(d, f);
+            {
+                std::lock_guard<std::mutex> lk(d->lock);
+                f.live->failed = true;
+            }
+            f.live.reset();
         }
-        LiveNote(why, work[0].live->w, work[0].live->h);
+        prune();
+        LiveNote(why, fw, fh);
         return;
+    }
+    for (auto& w : work) {
+        Fill& f = d->fills[w.fill];
+        if (f.span.len)
+            op.spans.push_back(f.span);
+        else
+            op.staging.push_back(f.own);
+        op.lives.push_back(f.live);
+        f.span = RingSpan{};
+        f.own = Staging{};
     }
     {
         std::lock_guard<std::mutex> lk(d->lock);
-        for (auto& wk : work) {
-            wk.live->shown = wk.id;
-            wk.live->inflight++;
-            wk.live->waits = 0;
+        for (auto& w : work) {
+            Fill& f = d->fills[w.fill];
+            f.live->shown = f.id;
+            f.live->inflight++;
+            f.live->waits = 0;
+            f.live->filling = false;
         }
     }
+    for (auto& w : work) {
+        Fill& f = d->fills[w.fill];
+        g_liveWrites++;
+        if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
+            Log("texswap: live change of %p (%ux%u): shows %s%s at %s", (void*)f.live->game, f.live->w, f.live->h,
+                f.id ? "id " : "the game's pixels", f.id ? std::to_string(f.id).c_str() : "", f.hd ? "HD" : "the texture's size");
+        f.live.reset();
+    }
+    prune();
     try {
         d->ops.push_back(std::move(op));
     } catch (...) {
@@ -2555,12 +2845,6 @@ void Pump(Dev* d, VkQueue queue)
         FreeOp(d, op);
     }
     d->opsInFlight = (uint32_t)d->ops.size();
-    for (auto& wk : work) {
-        g_liveWrites++;
-        if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
-            Log("texswap: live change of %p (%ux%u): shows %s%s at %s", (void*)wk.live->game, wk.live->w, wk.live->h,
-                wk.id ? "id " : "the game's pixels", wk.id ? std::to_string(wk.id).c_str() : "", wk.hd ? "HD" : "the texture's size");
-    }
 }
 
 // Clear, copy of the composed lines, and the move to SHADER_READ_ONLY for each write, batched per step. The previous
@@ -3180,17 +3464,18 @@ void ApplyRecs(Dev* d, VkQueue queue, VkCommandBuffer cmd)
         // A write Pump queued before this batch may be overwritten by it; the next submit reconciles.
         if ((r.what & kRecShown) && lv.shown != r.shown) {
             lv.shown = r.shown;
-            d->retry = true;
+            ListWaitLocked(d, r.live, kListSubmit);
         }
     }
 }
 
 bool LiveBusy(Dev* d)
 {
-    return d->opsInFlight.load(std::memory_order_relaxed) ||
+    return d->opsInFlight.load(std::memory_order_relaxed) || d->fillCount.load(std::memory_order_relaxed) ||
            (d->liveCount.load(std::memory_order_relaxed) &&
             (d->seenGen.load(std::memory_order_relaxed) != g_regGen.load(std::memory_order_relaxed) ||
-             d->seenReady.load(std::memory_order_relaxed) != StreamReadyGen() || d->retry.load(std::memory_order_relaxed)));
+             d->retry.load(std::memory_order_relaxed) || d->waitSubmitCount.load(std::memory_order_relaxed) ||
+             (d->waitArtCount.load(std::memory_order_relaxed) && d->seenReady.load(std::memory_order_relaxed) != StreamReadyGen())));
 }
 
 // ---------------------------------------------------------------- hooks
@@ -4070,6 +4355,10 @@ void OnDestroyDevice(void* key)
         for (auto& op : d->ops)
             FreeOp(d, op);
         d->ops.clear();
+        for (auto& f : d->fills)
+            FreeStaging(d, f.own);
+        d->fills.clear();
+        d->fillCount = 0;
         for (auto& p : d->pools)
             d->DestroyCommandPool(d->device, p.second, nullptr);
         d->pools.clear();
@@ -4102,6 +4391,7 @@ void OnDestroyDevice(void* key)
         for (auto& r : d->rings)
             RingDestroy(d, r);
         RingDestroy(d, d->rb);
+        RingDestroy(d, d->liveRing);
         for (auto& t : d->textSlots) {
             d->DestroyFence(d->device, t.fence, nullptr);
             d->DestroyCommandPool(d->device, t.pool, nullptr);
@@ -4130,6 +4420,8 @@ void OnDestroyDevice(void* key)
         for (auto& kv : d->lives)
             ReleaseOrig(*kv.second);
         d->lives.clear();
+        d->waitArt.clear();
+        d->waitSubmit.clear();
         d->recs.clear();
         d->promos.clear();
         d->hdViews.clear();

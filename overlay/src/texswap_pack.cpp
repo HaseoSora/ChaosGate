@@ -89,13 +89,16 @@ std::atomic<uint32_t> g_readFaults{0};
 
 // Lock order: g_regLock, then g_cache.lock, g_queue.lock or g_open.lock; no two of the last three are held together.
 // Pack::fileLock is held alone. All outlive static destruction: the worker may still run when the module's globals go.
-// Art is cached at the size it is written at: entry id and target size.
+// Art is cached at the size it is written at: entry id and target size. Registry ids never repeat in a session.
 uint64_t ArtKey(uint32_t id, uint32_t w, uint32_t h) { return (uint64_t(id) << 32) | (uint64_t(w) << 16) | h; }
+
+using Pixels = std::shared_ptr<const std::vector<uint8_t>>;
 
 struct Cached {
     uint64_t key;
+    // 0 for registry art scaled by the worker.
     uint32_t pack;
-    std::shared_ptr<const std::vector<uint8_t>> px;
+    Pixels px;
 };
 struct Cache {
     std::mutex lock;
@@ -103,15 +106,23 @@ struct Cache {
     std::list<Cached> lru;
     std::unordered_map<uint64_t, std::list<Cached>::iterator> byKey;
     size_t bytes = 0;
+    // Registry art the worker could not scale, by ArtKey.
+    std::unordered_set<uint64_t> scaleFailed;
 };
 Cache& g_cache = *new Cache;
 
+enum class Kind : uint8_t { Load, Scale, Drop };
+
 struct Request {
+    Kind kind = Kind::Load;
     std::shared_ptr<Pack> pack;
     uint64_t key = 0;
     // artW x artH: the row's art size; outW x outH: the size it is written at.
     uint32_t row = 0, artW = 0, artH = 0, outW = 0, outH = 0;
     StreamTexture atlas{};
+    // Scale: the registry entry's art. Drop: pixels freed here, off the game's threads.
+    Pixels art;
+    std::vector<Pixels> drop;
 };
 struct Queue {
     std::mutex lock;
@@ -220,16 +231,36 @@ bool ReadAt(HANDLE file, uint64_t offset, uint8_t* out, size_t bytes, DWORD* err
     return true;
 }
 
-// Called with g_cache.lock held.
-void EvictLocked(size_t need)
+// Called with g_cache.lock held. The evicted pixels go to `freed`, released once the lock is let go: a render thread
+// may be waiting for it.
+void EvictLocked(size_t need, std::vector<Pixels>& freed)
 {
     const size_t limit = CacheLimit();
     while (!g_cache.lru.empty() && g_cache.bytes + need > limit) {
         g_cache.bytes -= g_cache.lru.back().px->size();
         g_cache.byKey.erase(g_cache.lru.back().key);
+        try {
+            freed.push_back(std::move(g_cache.lru.back().px));
+        } catch (...) {
+        }
         g_cache.lru.pop_back();
         g_evictions++;
     }
+}
+
+// Called with g_cache.lock held. False when it could not be listed.
+bool InsertLocked(uint64_t key, uint32_t pack, const Pixels& px, std::vector<Pixels>& freed)
+{
+    EvictLocked(px->size(), freed);
+    g_cache.lru.push_front(Cached{key, pack, px});
+    try {
+        g_cache.byKey[key] = g_cache.lru.begin();
+    } catch (...) {
+        g_cache.lru.pop_front();
+        return false;
+    }
+    g_cache.bytes += px->size();
+    return true;
 }
 
 void LoadFailed(const Request& r, DWORD error)
@@ -371,20 +402,40 @@ bool Load(Request& r, std::vector<uint8_t>& src, std::vector<uint8_t>& mid)
     r.pack->lowDrops[r.row] = 0;
     r.pack->loads++;
     g_loads++;
+    std::vector<Pixels> freed;
     std::lock_guard<std::mutex> lk(g_cache.lock);
     // Checked under the cache lock: CloseStreamPack sets closed before it purges.
-    if (r.pack->closed.load() || g_cache.byKey.count(r.key))
-        return true;
-    EvictLocked(px->size());
-    g_cache.lru.push_front(Cached{r.key, r.pack->handle, px});
-    try {
-        g_cache.byKey[r.key] = g_cache.lru.begin();
-    } catch (...) {
-        g_cache.lru.pop_front();
-        return true;
-    }
-    g_cache.bytes += px->size();
+    if (!r.pack->closed.load() && !g_cache.byKey.count(r.key))
+        InsertLocked(r.key, r.pack->handle, px, freed);
     return true;
+}
+
+// Registry art at a ratio the game's threads must not resample. Always ends with live passes looking again.
+void Scale(Request& r)
+{
+    std::shared_ptr<std::vector<uint8_t>> px;
+    try {
+        px = std::make_shared<std::vector<uint8_t>>(size_t(r.outW) * r.outH * 4);
+        if (!FillRows(px->data(), size_t(r.outW) * 4, r.outW, r.outH, r.art->data(), r.artW, r.artH, false))
+            px.reset();
+    } catch (...) {
+        px.reset();
+    }
+    r.art.reset();
+    std::vector<Pixels> freed;
+    std::lock_guard<std::mutex> lk(g_cache.lock);
+    if (!px) {
+        try {
+            g_cache.scaleFailed.insert(r.key);
+        } catch (...) {
+        }
+        return;
+    }
+    if (!g_cache.byKey.count(r.key) && !InsertLocked(r.key, 0, px, freed))
+        try {
+            g_cache.scaleFailed.insert(r.key);
+        } catch (...) {
+        }
 }
 
 void Worker()
@@ -413,11 +464,21 @@ void Worker()
                 g_queue.items.pop_front();
             }
             try {
-                ready = Load(r, src, mid);
+                if (r.kind == Kind::Load)
+                    ready = Load(r, src, mid);
+                else if (r.kind == Kind::Scale)
+                    Scale(r);
+                else
+                    ready = false;
             } catch (...) {
             }
-            std::lock_guard<std::mutex> lk(g_queue.lock);
-            g_queue.pending.erase(r.key);
+            r.drop.clear();
+            r.art.reset();
+            r.pack.reset();
+            if (r.kind != Kind::Drop) {
+                std::lock_guard<std::mutex> lk(g_queue.lock);
+                g_queue.pending.erase(r.key);
+            }
         } catch (...) {
         }
         if (ready)
@@ -436,6 +497,47 @@ const Row* RowOf(const Entry& e, std::shared_ptr<Pack>* pack)
     return nullptr;
 }
 
+// Called with g_queue.lock held. False when the worker cannot be started.
+bool StartWorkerLocked()
+{
+    if (g_queue.running)
+        return true;
+    try {
+        std::thread(Worker).detach();
+    } catch (...) {
+        return false;
+    }
+    g_queue.running = true;
+    return true;
+}
+
+// A full queue turns the request away; the worker's next finished request moves the ready count, so the texture asks again.
+void Post(Request&& r)
+{
+    std::lock_guard<std::mutex> lk(g_queue.lock);
+    if (g_queue.pending.count(r.key))
+        return;
+    if (g_queue.items.size() >= kMaxQueued) {
+        g_rejected++;
+        return;
+    }
+    if (!StartWorkerLocked())
+        return;
+    const uint64_t key = r.key;
+    try {
+        g_queue.pending.insert(key);
+        try {
+            g_queue.items.push_back(std::move(r));
+        } catch (...) {
+            g_queue.pending.erase(key);
+            throw;
+        }
+    } catch (...) {
+        return;
+    }
+    g_queue.cv.notify_one();
+}
+
 // Called with g_regLock held.
 void Enqueue(const Entry& e, uint32_t w, uint32_t h)
 {
@@ -452,30 +554,62 @@ void Enqueue(const Entry& e, uint32_t w, uint32_t h)
     r.outW = w;
     r.outH = h;
     r.atlas = row->atlas;
-    std::lock_guard<std::mutex> lk(g_queue.lock);
-    if (g_queue.pending.count(r.key))
-        return;
-    if (g_queue.items.size() >= kMaxQueued) {
-        g_rejected++;
-        return;
-    }
-    try {
-        if (!g_queue.running) {
-            std::thread(Worker).detach();
-            g_queue.running = true;
-        }
-        const uint64_t key = r.key;
-        g_queue.pending.insert(key);
+    Post(std::move(r));
+}
+
+// Called with g_regLock held. The request holds the art, so removing the entry meanwhile frees nothing under the worker.
+void EnqueueScale(const Entry& e, uint32_t w, uint32_t h)
+{
+    Request r;
+    r.kind = Kind::Scale;
+    r.key = ArtKey(e.id, w, h);
+    r.art = e.rgba;
+    r.artW = e.artW;
+    r.artH = e.artH;
+    r.outW = w;
+    r.outH = h;
+    Post(std::move(r));
+}
+
+// Frees px, and pack once nothing else holds it, on the worker; inline only when the worker cannot take them.
+void DropOnWorker(std::vector<Pixels>& px, std::shared_ptr<Pack>& pack)
+{
+    Request r;
+    r.kind = Kind::Drop;
+    {
+        std::lock_guard<std::mutex> lk(g_queue.lock);
+        if (!StartWorkerLocked())
+            return;
+        r.drop.swap(px);
+        r.pack.swap(pack);
         try {
             g_queue.items.push_back(std::move(r));
         } catch (...) {
-            g_queue.pending.erase(key);
-            throw;
+            r.drop.swap(px);
+            r.pack.swap(pack);
+            return;
         }
-    } catch (...) {
-        return;
     }
     g_queue.cv.notify_one();
+}
+
+// Called with g_regLock held. Cached art of e at w x h, or null and a request is queued.
+Pixels StreamPixels(const Entry& e, uint32_t w, uint32_t h)
+{
+    if (!IsStream(e) || !w || !h || w > kMaxSide || h > kMaxSide)
+        return nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_cache.lock);
+        auto it = g_cache.byKey.find(ArtKey(e.id, w, h));
+        if (it != g_cache.byKey.end()) {
+            g_cache.lru.splice(g_cache.lru.begin(), g_cache.lru, it->second);
+            g_hits++;
+            return it->second->px;
+        }
+    }
+    g_misses++;
+    Enqueue(e, w, h);
+    return nullptr;
 }
 
 } // namespace
@@ -625,6 +759,8 @@ void CloseStreamPack(uint32_t handle)
             g_dropped++;
         }
     }
+    // Up to the whole cache (64 MB): freed on the worker, not on the present thread this runs on.
+    std::vector<Pixels> freed;
     {
         std::lock_guard<std::mutex> lk(g_cache.lock);
         for (auto it = g_cache.lru.begin(); it != g_cache.lru.end();) {
@@ -634,10 +770,15 @@ void CloseStreamPack(uint32_t handle)
             }
             g_cache.bytes -= it->px->size();
             g_cache.byKey.erase(it->key);
+            try {
+                freed.push_back(std::move(it->px));
+            } catch (...) {
+            }
             it = g_cache.lru.erase(it);
         }
     }
     Log("texswap: texture pack %u closed after %llu loads", handle, (unsigned long long)pack->loads.load());
+    DropOnWorker(freed, pack);
 }
 
 bool HasStreamPacks() { return g_packCount.load(std::memory_order_relaxed) != 0; }
@@ -698,27 +839,45 @@ Entry* FindStreamArt(uint32_t w, uint32_t h, uint32_t f, uint64_t hash)
     return nullptr;
 }
 
-std::shared_ptr<const std::vector<uint8_t>> StreamPixels(const Entry& e, uint32_t w, uint32_t h)
+ArtState LiveArt(const Entry& e, uint32_t w, uint32_t h, ArtSrc* src)
 {
-    if (!IsStream(e) || !w || !h || w > kMaxSide || h > kMaxSide)
-        return nullptr;
+    if (IsStream(e)) {
+        if (!(src->px = StreamPixels(e, w, h)))
+            return ArtState::Waiting;
+        src->w = w;
+        src->h = h;
+        return ArtState::Ready;
+    }
+    if (!e.rgba || !FillSizesOk(w, h, e.artW, e.artH))
+        return ArtState::Failed;
+    if (CheapScale(w, h, e.artW, e.artH)) {
+        src->px = e.rgba;
+        src->w = e.artW;
+        src->h = e.artH;
+        return ArtState::Ready;
+    }
+    const uint64_t key = ArtKey(e.id, w, h);
     {
         std::lock_guard<std::mutex> lk(g_cache.lock);
-        auto it = g_cache.byKey.find(ArtKey(e.id, w, h));
+        if (g_cache.scaleFailed.count(key))
+            return ArtState::Failed;
+        auto it = g_cache.byKey.find(key);
         if (it != g_cache.byKey.end()) {
             g_cache.lru.splice(g_cache.lru.begin(), g_cache.lru, it->second);
-            g_hits++;
-            return it->second->px;
+            src->px = it->second->px;
+            src->w = w;
+            src->h = h;
+            return ArtState::Ready;
         }
     }
-    g_misses++;
-    Enqueue(e, w, h);
-    return nullptr;
+    EnqueueScale(e, w, h);
+    return ArtState::Waiting;
 }
 
-void WantStream(const Entry& e, uint32_t w, uint32_t h)
+void WantArt(const Entry& e, uint32_t w, uint32_t h)
 {
-    if (StreamPixels(e, w, h))
+    ArtSrc src;
+    if (LiveArt(e, w, h, &src) != ArtState::Waiting)
         g_ready++;
 }
 
