@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -15,6 +16,7 @@
 
 #include "log.h"
 #include "perf.h"
+#include "roottrap.h"
 #include "safemem.h"
 
 #ifndef PAGE_EXECUTE_WRITECOPY
@@ -24,15 +26,25 @@
 #define CONTEXT_DEBUG_REGISTERS 0x00100010L
 #endif
 
+// Debug-register probe target; the volatile store keeps it a real function.
+volatile uint32_t g_drProbeSink = 0;
+extern "C" __attribute__((noinline, used)) void CgDrProbe() { g_drProbeSink = g_drProbeSink + 1; }
+
 namespace cg::memory {
 namespace {
 
 constexpr uint32_t kSlotCount = 4;
+constexpr uint8_t kKindBreakpoint = 1, kKindTrap = 2;
 
 struct SlotState {
     std::atomic<uint64_t> address{0}; // 0 = disarmed
     std::atomic<uint64_t> hits{0};
     std::atomic<uint64_t> rcx{0}, rdx{0}, r8{0}, r9{0}, rsp{0};
+    // Set at arm; a slot keeps its kind after a mode switch.
+    std::atomic<uint8_t> kind{0};
+    std::atomic<int> site{-1};
+    std::atomic<uint64_t> hitsBase{0};
+    std::atomic<bool> firstHitLogged{false};
 };
 SlotState g_slots[kSlotCount];
 std::atomic<bool> g_vehInstalled{false};
@@ -40,6 +52,12 @@ std::atomic<void*> g_vehHandle{nullptr};
 
 std::mutex g_threadMutex;
 std::unordered_set<uint32_t> g_armedThreads;
+
+std::atomic<uint8_t> g_mode{kModePending};
+std::once_flag g_modeOnce;
+// CHAOSGATE_ROOTS=breakpoints: no switch to entry traps.
+std::atomic<bool> g_modeForced{false};
+std::atomic<bool> g_drProbeHit{false};
 
 // Module facts, fixed once per process.
 std::atomic<uint64_t> g_base{0};
@@ -114,12 +132,21 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
 {
     if (!info || !info->ContextRecord || !info->ExceptionRecord)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (info->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT)
+        return roottrap::Handle(*info->ContextRecord, (uint64_t)info->ExceptionRecord->ExceptionAddress) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                                                        : EXCEPTION_CONTINUE_SEARCH;
     if (info->ExceptionRecord->ExceptionCode != 0x80000004 /* STATUS_SINGLE_STEP */)
         return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT& c = *info->ContextRecord;
     const uint64_t dr6 = c.Dr6 & 0xF; // B0..B3, the instruction-breakpoint class only; TF (BS) passes through
     if (!dr6)
         return EXCEPTION_CONTINUE_SEARCH;
+    if (c.Rip == (uint64_t)&CgDrProbe) {
+        g_drProbeHit.store(true, std::memory_order_relaxed);
+        c.Dr6 = 0;
+        c.EFlags |= 0x10000;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     // Only these breakpoints raise instruction-class single-steps here, so every one is consumed,
     // including hits racing a disarm. An escaped step is an unhandled exception in the game.
     bool anyArmed = false;
@@ -132,7 +159,7 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
             continue;
         SlotState& s = g_slots[slot];
         const uint64_t armed = s.address.load(std::memory_order_relaxed);
-        if (armed > 1) {
+        if (armed > 1 && s.kind.load(std::memory_order_relaxed) == kKindBreakpoint) {
             s.rcx.store(c.Rcx, std::memory_order_relaxed);
             s.rdx.store(c.Rdx, std::memory_order_relaxed);
             s.r8.store(c.R8, std::memory_order_relaxed);
@@ -162,6 +189,21 @@ bool EnsureVeh()
     }
     g_vehInstalled.store(true, std::memory_order_release);
     return true;
+}
+
+// Registers the handler again as first, then drops the older registration, so a handler added since start does not
+// see our int3 before us. Once, at the first entry trap.
+std::once_flag g_vehReorder;
+void PutVehFirst()
+{
+    std::call_once(g_vehReorder, [] {
+        void* h = AddVectoredExceptionHandler(1, &RootHandler);
+        if (!h)
+            return;
+        if (void* old = g_vehHandle.exchange(h))
+            RemoveVectoredExceptionHandler(old);
+        g_vehInstalled.store(true, std::memory_order_release);
+    });
 }
 
 bool LoadModuleFacts()
@@ -266,6 +308,10 @@ std::vector<std::pair<uint64_t, uint64_t>> ScanRanges()
 
 const uint8_t* Memchr(const uint8_t* p, uint8_t v, size_t n) { return (const uint8_t*)memchr(p, v, n); }
 
+#ifdef CG_TEST
+std::atomic<bool> g_testAnchorFirst{false};
+#endif
+
 // Byte counts over a sample of the scanned image, so each scan can memchr for its rarest byte.
 std::once_flag g_freqOnce;
 uint32_t g_byteFreq[256];
@@ -277,10 +323,17 @@ void CountBytes()
             g_byteFreq[*(const uint8_t*)a]++;
 }
 
+// Compares against the original bytes where an entry trap sits.
 bool MatchesAt(const Pattern& pat, const uint8_t* p)
 {
+    if (!roottrap::AnyPublished()) {
+        for (size_t j = 0; j < pat.bytes.size(); j++)
+            if (pat.mask[j] && p[j] != pat.bytes[j])
+                return false;
+        return true;
+    }
     for (size_t j = 0; j < pat.bytes.size(); j++)
-        if (pat.mask[j] && p[j] != pat.bytes[j])
+        if (pat.mask[j] && roottrap::Original((uint64_t)p + j, p[j]) != pat.bytes[j])
             return false;
     return true;
 }
@@ -293,11 +346,19 @@ uint64_t ScanOnce(const Pattern& pat, int* matches)
     for (size_t j = 0; j < pat.mask.size(); j++)
         if (pat.mask[j] && (anchor == pat.mask.size() || g_byteFreq[pat.bytes[j]] < g_byteFreq[pat.bytes[anchor]]))
             anchor = j;
+#ifdef CG_TEST
+    if (g_testAnchorFirst.load(std::memory_order_relaxed))
+        for (anchor = 0; anchor < pat.mask.size() && !pat.mask[anchor]; anchor++) {
+        }
+#endif
     if (anchor == pat.mask.size())
         return 0; // all wildcards match everywhere; meaningless
     *matches = 0;
     uint64_t found = 0;
     const uint8_t key = pat.bytes[anchor];
+    // memchr cannot stop on an anchor that sits on a trapped byte; those starts are tried below.
+    uint64_t trapped[roottrap::kClientSites + 1];
+    const uint32_t trappedCount = roottrap::AnyPublished() && key != 0xCC ? roottrap::TrappedSites(trapped, roottrap::kClientSites + 1) : 0;
     for (const auto& range : ScanRanges()) {
         const uint8_t* p = (const uint8_t*)range.first;
         size_t n = (size_t)(range.second - range.first);
@@ -316,6 +377,16 @@ uint64_t ScanOnce(const Pattern& pat, int* matches)
                 found = range.first + pos;
             }
             pos++;
+        }
+        for (uint32_t k = 0; k < trappedCount; k++) {
+            if (trapped[k] < range.first + anchor || trapped[k] - anchor - range.first > last)
+                continue;
+            const size_t at = (size_t)(trapped[k] - anchor - range.first);
+            if (MatchesAt(pat, p + at)) {
+                if (++*matches > 1)
+                    return 0;
+                found = range.first + at;
+            }
         }
     }
     return found;
@@ -435,6 +506,23 @@ uint64_t VerifyAt(const Pattern& pat, uint64_t offset)
     return 0;
 }
 
+#ifdef CG_TEST
+std::atomic<uint64_t> g_testSetContexts{0};
+// CHAOSGATE_TEST_DRSET=fail: every debug-register write of a root arm fails, as on a host that refuses them.
+BOOL SetContext(HANDLE t, const CONTEXT* c)
+{
+    static const bool fail = [] {
+        wchar_t v[8] = L"";
+        GetEnvironmentVariableW(L"CHAOSGATE_TEST_DRSET", v, 8);
+        return wcscmp(v, L"fail") == 0;
+    }();
+    g_testSetContexts.fetch_add(1, std::memory_order_relaxed);
+    return fail ? FALSE : SetThreadContext(t, c);
+}
+#else
+BOOL SetContext(HANDLE t, const CONTEXT* c) { return SetThreadContext(t, c); }
+#endif
+
 // Sets or clears DR registers on the calling thread, which ApplyToThreads skips.
 void ApplySelf(int slot, uint64_t address)
 {
@@ -449,16 +537,26 @@ void ApplySelf(int slot, uint64_t address)
         c.Dr7 &= ~(1ull << (2 * slot));
     }
     c.Dr6 = 0;
-    SetThreadContext(GetCurrentThread(), &c);
+    SetContext(GetCurrentThread(), &c);
 }
 
-// Sets DR registers on every other thread of this process. Returns threads touched; their ids go to done.
-int ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done = nullptr)
+struct Applied {
+    bool snapshot = false;
+    int attempts = 0; // other threads opened and suspended
+    int touched = 0;  // of those, SetThreadContext succeeded
+};
+
+// Sets DR registers on every other thread of this process, then on the caller. Ids of threads touched go to done.
+Applied ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done = nullptr)
 {
-    int touched = 0;
+    Applied r;
+    int& touched = r.touched;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE)
-        return 0;
+    if (snap == INVALID_HANDLE_VALUE) {
+        ApplySelf(slot, address);
+        return r;
+    }
+    r.snapshot = true;
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
     const DWORD pid = GetCurrentProcessId();
@@ -476,6 +574,7 @@ int ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done = nul
                 CloseHandle(t);
                 continue;
             }
+            r.attempts++;
             bool set = false;
             CONTEXT c{};
             c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
@@ -488,7 +587,7 @@ int ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done = nul
                     c.Dr7 &= ~(1ull << (2 * slot));
                 }
                 c.Dr6 = 0;
-                set = SetThreadContext(t, &c) != 0;
+                set = SetContext(t, &c) != 0;
             }
             ResumeThread(t);
             CloseHandle(t);
@@ -502,7 +601,7 @@ int ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done = nul
     }
     CloseHandle(snap);
     ApplySelf(slot, address);
-    return touched;
+    return r;
 }
 
 // 1 when the address is inside a loaded PE image, so breakpoints only land on mapped code.
@@ -550,7 +649,9 @@ bool ArmThread(DWORD tid)
     uint64_t address[kSlotCount];
     bool any = false;
     for (uint32_t slot = 0; slot < kSlotCount; slot++) {
-        address[slot] = g_slots[slot].address.load(std::memory_order_relaxed);
+        address[slot] = g_slots[slot].kind.load(std::memory_order_relaxed) == kKindBreakpoint
+                            ? g_slots[slot].address.load(std::memory_order_relaxed)
+                            : 0;
         any = any || address[slot] >= 2; // <2: disarmed, or mid-arm sentinel
     }
     if (!any)
@@ -570,7 +671,7 @@ bool ArmThread(DWORD tid)
                 c.Dr7 |= (1ull << (2 * slot));
             }
             c.Dr6 = 0;
-            set = SetThreadContext(t, &c) != 0;
+            set = SetContext(t, &c) != 0;
         }
         ResumeThread(t);
     }
@@ -582,15 +683,17 @@ void ArmSelf()
 {
     for (int slot = 0; slot < (int)kSlotCount; slot++) {
         const uint64_t address = g_slots[slot].address.load(std::memory_order_relaxed);
-        if (address >= 2)
+        if (address >= 2 && g_slots[slot].kind.load(std::memory_order_relaxed) == kKindBreakpoint)
             ApplySelf(slot, address);
     }
 }
 
+// Breakpoint slots only: entry traps need no thread work.
 bool AnyArmed()
 {
     for (uint32_t i = 0; i < kSlotCount; i++)
-        if (g_slots[i].address.load(std::memory_order_relaxed) > 1) // >1: skip the arming sentinel
+        if (g_slots[i].address.load(std::memory_order_relaxed) > 1 && // >1: skip the arming sentinel
+            g_slots[i].kind.load(std::memory_order_relaxed) == kKindBreakpoint)
             return true;
     return false;
 }
@@ -729,7 +832,390 @@ void WakeWorker()
         SetEvent(wake);
 }
 
+std::wstring Env(const wchar_t* name)
+{
+    wchar_t buf[64];
+    const DWORD n = GetEnvironmentVariableW(name, buf, 64);
+    std::wstring v = n && n < 64 ? std::wstring(buf, n) : std::wstring();
+    for (wchar_t& c : v)
+        c = (wchar_t)towlower(c);
+    return v;
+}
+
+#ifdef CG_TEST
+std::wstring TestEnv(const wchar_t* name) { return Env(name); }
+#else
+std::wstring TestEnv(const wchar_t*) { return {}; }
+#endif
+
+uint16_t HostMachine()
+{
+    if (const std::wstring t = TestEnv(L"CHAOSGATE_TEST_HOST"); !t.empty())
+        return (uint16_t)wcstoul(t.c_str(), nullptr, 16);
+    using Fn = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    auto fn = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2");
+    USHORT process = 0, native = 0;
+    return fn && fn(GetCurrentProcess(), &process, &native) ? native : 0;
+}
+
+std::string HostSysname()
+{
+    if (const std::wstring t = TestEnv(L"CHAOSGATE_TEST_SYSNAME"); !t.empty())
+        return t == L"darwin" ? "Darwin" : ToUtf8(t);
+    using Fn = void(CDECL*)(const char**, const char**);
+    auto fn = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version");
+    const char* sys = nullptr;
+    const char* release = nullptr;
+    if (fn)
+        fn(&sys, &release);
+    return sys ? sys : "";
+}
+
+void NameThread(HANDLE h, const wchar_t* name)
+{
+    using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    if (auto fn = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))
+        fn(h, name);
+}
+
+const char* ModeName(uint8_t m)
+{
+    return m == kModeBreakpoints ? "breakpoints" : m == kModeTrap ? "trap" : m == kModeUnavailable ? "unavailable" : "pending";
+}
+
+// A crash inside the self-test leaves the marker behind; the next launch then keeps entry traps off.
+bool SelfTestPasses(bool ignoreMarker, std::string& why)
+{
+    const std::wstring marker = HomeDir() + L"\\roots-selftest.marker";
+    if (!ignoreMarker && GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        Log("memory: an earlier entry trap self-test did not finish; delete %s to try again", ToUtf8(marker).c_str());
+        why = "earlier self-test did not finish";
+        return false;
+    }
+    HANDLE f = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
+        WriteFile(f, "1", 1, &wrote, nullptr);
+        FlushFileBuffers(f);
+        CloseHandle(f);
+    }
+    if (TestEnv(L"CHAOSGATE_TEST_SELFTEST") == L"crash")
+        TerminateProcess(GetCurrentProcess(), 0xC6);
+    if (!EnsureVeh()) {
+        DeleteFileW(marker.c_str());
+        why = "no exception handler";
+        return false;
+    }
+    PutVehFirst();
+    double perHit = 0, untrapped = 0;
+    const char* failure = nullptr;
+    const bool ok = roottrap::SelfTest(&perHit, &untrapped, &failure);
+    DeleteFileW(marker.c_str());
+    if (ok)
+        Log("memory: entry trap self-test passed: %.2f us per hit, untrapped call %.3f us", perHit, untrapped);
+    else
+        Log("memory: entry trap self-test failed: %s", failure ? failure : "?");
+    if (!ok)
+        why = std::string("self-test failed: ") + (failure ? failure : "?");
+    return ok;
+}
+
+struct DrProbe {
+    HANDLE ready = nullptr, go = nullptr;
+    std::atomic<bool> ran{false};
+    bool stall = false;
+};
+DrProbe g_drProbe;
+
+DWORD WINAPI DrProbeThread(void* p)
+{
+    auto* d = (DrProbe*)p;
+    // Debug registers set before a new thread finishes its start-up are lost; the probe waits for this.
+    SetEvent(d->ready);
+    WaitForSingleObject(d->go, 10000);
+    if (d->stall)
+        Sleep(4000);
+    CgDrProbe();
+    d->ran.store(true, std::memory_order_release);
+    return 0;
+}
+
+// Sets DR0 on a helper thread of ours and lets it call CgDrProbe. Never touches g_slots.
+uint8_t ProbeDebugRegisters(std::string& why)
+{
+    if (!EnsureVeh()) {
+        why = "no exception handler";
+        return kModeUnavailable;
+    }
+    const std::wstring dr = TestEnv(L"CHAOSGATE_TEST_DR");
+    g_drProbe.stall = TestEnv(L"CHAOSGATE_TEST_PROBE") == L"stall";
+    g_drProbe.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_drProbe.go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE t = g_drProbe.go && g_drProbe.ready ? CreateThread(nullptr, 64 * 1024, &DrProbeThread, &g_drProbe, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)
+                            : nullptr;
+    if (!t) {
+        Log("memory: root probe thread not started (error %lu)", GetLastError());
+        why = "probe not started";
+        return kModeBreakpoints;
+    }
+    NameThread(t, L"chaosgate roots probe");
+    HANDLE started[2] = {g_drProbe.ready, t};
+    WaitForMultipleObjects(2, started, FALSE, 2500);
+    bool set = true, readBack = true;
+    if (SuspendThread(t) != (DWORD)-1) {
+        if (dr != L"noop") {
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            set = dr != L"fail" && GetThreadContext(t, &c);
+            if (set) {
+                c.Dr0 = (uint64_t)&CgDrProbe;
+                c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1; // L0, execute, one byte
+                c.Dr6 = 0;
+#ifdef CG_TEST
+                g_testSetContexts.fetch_add(1, std::memory_order_relaxed);
+#endif
+                set = SetThreadContext(t, &c) != 0;
+            }
+            if (set) {
+                CONTEXT r{};
+                r.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                readBack = GetThreadContext(t, &r) && r.Dr0 == (uint64_t)&CgDrProbe && (r.Dr7 & 1);
+            }
+        }
+        ResumeThread(t);
+    }
+    SetEvent(g_drProbe.go);
+    uint8_t mode = kModeBreakpoints;
+    if (!set) {
+        why = "SetThreadContext failed";
+        mode = kModeTrap;
+    } else if (!readBack) {
+        why = "debug registers did not read back";
+        mode = kModeTrap;
+    } else {
+        WaitForSingleObject(t, 500);
+        if (!g_drProbe.ran.load(std::memory_order_acquire)) {
+            Log("memory: the root probe thread did not run within 0.5 s; waiting 2 s more");
+            WaitForSingleObject(t, 2000);
+        }
+        if (!g_drProbe.ran.load(std::memory_order_acquire)) {
+            Log("memory: the root probe thread did not run; keeping hardware breakpoints");
+            why = "probe did not run";
+        } else if (g_drProbeHit.load(std::memory_order_relaxed)) {
+            why = "probe hit";
+        } else {
+            why = "probe ran without a hit";
+            mode = kModeTrap;
+        }
+    }
+    CloseHandle(t);
+    return mode;
+}
+
+void DecideMode()
+{
+    const uint16_t machine = HostMachine();
+    const std::string sysname = HostSysname();
+    const std::wstring env = Env(L"CHAOSGATE_ROOTS");
+    if (IsDebuggerPresent())
+        Log("memory: debugger attached, probe and entry traps may be caught by it");
+    std::string why;
+    uint8_t mode;
+    bool trap = false, ignoreMarker = false;
+    if (env == L"off") {
+        mode = kModeUnavailable;
+        why = "CHAOSGATE_ROOTS=off";
+    } else if (env == L"breakpoints") {
+        g_modeForced.store(true, std::memory_order_relaxed);
+        mode = kModeBreakpoints;
+        why = "CHAOSGATE_ROOTS=breakpoints";
+    } else if (env == L"trap") {
+        trap = ignoreMarker = true;
+        why = "CHAOSGATE_ROOTS=trap";
+    } else {
+        if (!env.empty() && env != L"auto")
+            Log("memory: CHAOSGATE_ROOTS=%s is not auto, breakpoints, trap or off; using auto", ToUtf8(env).c_str());
+        if (machine && machine != IMAGE_FILE_MACHINE_AMD64) {
+            trap = true;
+            why = "host is not x64";
+        } else if (sysname == "Darwin") {
+            trap = true;
+            why = "macOS host";
+        } else {
+            mode = ProbeDebugRegisters(why);
+            trap = mode == kModeTrap;
+        }
+    }
+    if (trap) {
+        std::string failed;
+        mode = SelfTestPasses(ignoreMarker, failed) ? kModeTrap : kModeUnavailable;
+        if (!failed.empty())
+            why += "; " + failed;
+    }
+    g_mode.store(mode, std::memory_order_release);
+    Log("memory: roots by %s (%s, host 0x%04X, sysname %s)", ModeName(mode), why.c_str(), (unsigned)machine,
+        sysname.empty() ? "-" : sysname.c_str());
+}
+
+DWORD WINAPI ModeThread(void*)
+{
+    DecideMode();
+    return 0;
+}
+
+// Debug registers were set on none of the threads tried: entry traps from here on, after the self-test.
+DWORD WINAPI LateSwitchThread(void*)
+{
+    std::string why;
+    const uint8_t mode = SelfTestPasses(false, why) ? kModeTrap : kModeUnavailable;
+    g_mode.store(mode, std::memory_order_release);
+    Log("memory: roots by %s (debug registers were set on no thread%s%s)", ModeName(mode), why.empty() ? "" : "; ", why.c_str());
+    return 0;
+}
+
+uint32_t ArmBreakpoint(int32_t slot, uint64_t address)
+{
+    SlotState& s = g_slots[slot];
+    if (!InAnyImage(address))
+        return kOutsideImage;
+    if (!EnsureVeh())
+        return kArmUnavailable;
+    s.hits.store(0, std::memory_order_relaxed);
+    s.rcx.store(0, std::memory_order_relaxed);
+    s.rdx.store(0, std::memory_order_relaxed);
+    s.r8.store(0, std::memory_order_relaxed);
+    s.r9.store(0, std::memory_order_relaxed);
+    s.rsp.store(0, std::memory_order_relaxed);
+    Applied applied;
+    uint32_t result = kArmed;
+    bool switchNow = false;
+    {
+        // Same lock as Disarm and Maintain: each rewrites whole debug-register sets.
+        std::lock_guard<std::mutex> l(g_threadMutex);
+        // Only threads actually set count as armed; Maintain covers the rest.
+        std::vector<uint32_t> done;
+        applied = ApplyToThreads(slot, address, &done);
+        if (!applied.snapshot || (applied.attempts > 0 && applied.touched == 0)) {
+            ApplySelf(slot, 0);
+            result = kArmPending;
+            if (applied.snapshot) {
+                bool live = false;
+                for (uint32_t i = 0; i < kSlotCount; i++)
+                    live = live || (i != (uint32_t)slot && g_slots[i].address.load(std::memory_order_relaxed) != 0);
+                uint8_t expected = kModeBreakpoints;
+                if (g_modeForced.load(std::memory_order_relaxed))
+                    result = kNoThreadArmed;
+                else if (!live)
+                    switchNow = g_mode.compare_exchange_strong(expected, kModePending, std::memory_order_acq_rel);
+            }
+        } else {
+            s.address.store(address, std::memory_order_release);
+            g_armedThreads.insert(done.begin(), done.end());
+            g_armedThreads.insert(GetCurrentThreadId());
+        }
+    }
+    if (result != kArmed) {
+        if (!applied.snapshot)
+            Log("memory: root slot %d not armed: thread snapshot failed", slot);
+        else
+            Log("memory: root slot %d not armed: debug registers were set on none of %d thread(s)", slot, applied.attempts);
+        if (switchNow) {
+            HANDLE h = CreateThread(nullptr, 64 * 1024, &LateSwitchThread, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+            if (h) {
+                NameThread(h, L"chaosgate roots");
+                CloseHandle(h);
+            } else {
+                g_mode.store(kModeUnavailable, std::memory_order_release);
+                Log("memory: roots by unavailable (no thread for the entry trap self-test, error %lu)", GetLastError());
+            }
+        }
+        return result;
+    }
+    Log("memory: root slot %d armed at 0x%llX", slot, (unsigned long long)address);
+    // Threads started during the pass above were queued while the slot was still the sentinel.
+    g_fullPass.store(true, std::memory_order_release);
+    StartWorker();
+    WakeWorker();
+    return kArmed;
+}
+
+uint32_t ArmTrap(int32_t slot, uint64_t address)
+{
+    SlotState& s = g_slots[slot];
+    uint64_t base = 0, size = 0;
+    if (!ClientImage(&base, &size) || address < base || address - base >= size)
+        return kOutsideImage;
+    if (!roottrap::FunctionStart(base, address))
+        return kNotPatchable;
+    if (!EnsureVeh())
+        return kArmUnavailable;
+    PutVehFirst();
+    uint32_t reason = kNotPatchable;
+    const int site = roottrap::Arm(address, false, &reason);
+    if (site < 0)
+        return reason;
+    s.site.store(site, std::memory_order_relaxed);
+    s.hitsBase.store(roottrap::Hits(site), std::memory_order_relaxed);
+    s.firstHitLogged.store(false, std::memory_order_relaxed);
+    s.address.store(address, std::memory_order_release);
+    Log("memory: root slot %d trapped at 0x%llX", slot, (unsigned long long)address);
+    return kArmed;
+}
+
+uint32_t ArmAs(int32_t slot, uint64_t address, uint8_t kind)
+{
+    if (slot < 0 || slot >= (int)kSlotCount)
+        return kSlotBusy;
+    if (!address)
+        return kOutsideImage;
+    SlotState& s = g_slots[slot];
+    uint64_t expected = 0;
+    if (!s.address.compare_exchange_strong(expected, (uint64_t)1)) // 1 = arming, blocks a second owner
+        return kSlotBusy;
+    s.kind.store(kind, std::memory_order_relaxed);
+    const uint32_t r = kind == kKindTrap ? ArmTrap(slot, address) : ArmBreakpoint(slot, address);
+    if (r != kArmed)
+        s.address.store(0, std::memory_order_release);
+    return r;
+}
+
 } // namespace
+
+void StartRootMode()
+{
+    std::call_once(g_modeOnce, [] {
+        HANDLE h = CreateThread(nullptr, 64 * 1024, &ModeThread, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+        if (!h) {
+            g_mode.store(kModeBreakpoints, std::memory_order_release);
+            Log("memory: roots by breakpoints (no thread for the mode decision, error %lu)", GetLastError());
+            return;
+        }
+        NameThread(h, L"chaosgate roots");
+        CloseHandle(h);
+    });
+}
+
+uint8_t RootMode()
+{
+    StartRootMode();
+    return g_mode.load(std::memory_order_acquire);
+}
+
+uint8_t ArmEx(int32_t slot, uint64_t address, uint32_t* reason)
+{
+    uint32_t r;
+    switch (RootMode()) {
+        case kModeBreakpoints: r = ArmAs(slot, address, kKindBreakpoint); break;
+        case kModeTrap: r = ArmAs(slot, address, kKindTrap); break;
+        case kModeUnavailable: r = kArmUnavailable; break;
+        default: r = kArmPending; break;
+    }
+    if (reason)
+        *reason = r;
+    return r == kArmed ? 1 : 0;
+}
+
+uint8_t Arm(int32_t slot, uint64_t address) { return ArmEx(slot, address, nullptr); }
 
 uint64_t ImageBase()
 {
@@ -840,6 +1326,8 @@ uint32_t Read(uint64_t addr, void* out, uint32_t len)
             src += chunk;
         }
     }
+    if (done && roottrap::AnyPublished())
+        roottrap::Substitute(addr, (uint8_t*)out, done);
     return done;
 }
 
@@ -860,46 +1348,6 @@ uint8_t Probe(uint64_t addr, uint32_t len)
     return 1;
 }
 
-uint8_t Arm(int32_t slot, uint64_t address)
-{
-    if (slot < 0 || slot >= (int)kSlotCount || !address)
-        return 0;
-    SlotState& s = g_slots[slot];
-    uint64_t expected = 0;
-    if (!s.address.compare_exchange_strong(expected, (uint64_t)1)) // 1 = arming, blocks a second owner
-        return 0;
-    if (!InAnyImage(address)) {
-        s.address.store(0, std::memory_order_release);
-        return 0;
-    }
-    if (!EnsureVeh()) {
-        s.address.store(0, std::memory_order_release);
-        return 0;
-    }
-    s.hits.store(0, std::memory_order_relaxed);
-    s.rcx.store(0, std::memory_order_relaxed);
-    s.rdx.store(0, std::memory_order_relaxed);
-    s.r8.store(0, std::memory_order_relaxed);
-    s.r9.store(0, std::memory_order_relaxed);
-    s.rsp.store(0, std::memory_order_relaxed);
-    {
-        // Same lock as Disarm and Maintain: each rewrites whole debug-register sets.
-        std::lock_guard<std::mutex> l(g_threadMutex);
-        // Only threads actually set count as armed; Maintain covers the rest.
-        std::vector<uint32_t> done;
-        ApplyToThreads(slot, address, &done);
-        s.address.store(address, std::memory_order_release);
-        g_armedThreads.insert(done.begin(), done.end());
-        g_armedThreads.insert(GetCurrentThreadId());
-    }
-    Log("memory: root slot %d armed at 0x%llX", slot, (unsigned long long)address);
-    // Threads started during the pass above were queued while the slot was still the sentinel.
-    g_fullPass.store(true, std::memory_order_release);
-    StartWorker();
-    WakeWorker();
-    return 1;
-}
-
 void Disarm(int32_t slot)
 {
     if (slot < 0 || slot >= (int)kSlotCount)
@@ -908,6 +1356,15 @@ void Disarm(int32_t slot)
     const uint64_t was = s.address.exchange(0, std::memory_order_release);
     if (!was)
         return;
+    if (s.kind.load(std::memory_order_relaxed) == kKindTrap) {
+        if (was > 1) {
+            const int site = s.site.load(std::memory_order_relaxed);
+            const uint64_t hits = roottrap::Hits(site) - s.hitsBase.load(std::memory_order_relaxed);
+            roottrap::Disarm(site);
+            Log("memory: root slot %d disarmed (hits %llu)", slot, (unsigned long long)hits);
+        }
+        return;
+    }
     // Held across the clear so Maintain cannot re-arm this slot afterwards.
     {
         std::lock_guard<std::mutex> l(g_threadMutex);
@@ -929,7 +1386,8 @@ void OnThreadAttach()
         return;
     bool any = false;
     for (uint32_t i = 0; i < kSlotCount; i++)
-        any = any || g_slots[i].address.load(std::memory_order_relaxed) != 0;
+        any = any || (g_slots[i].address.load(std::memory_order_relaxed) != 0 &&
+                      g_slots[i].kind.load(std::memory_order_relaxed) == kKindBreakpoint);
     if (!any)
         return;
     const uint32_t tid = GetCurrentThreadId(), limit = g_attachLimit.load(std::memory_order_relaxed);
@@ -947,6 +1405,31 @@ void OnThreadAttach()
 
 #ifdef CG_TEST
 void TestAttachSlots(uint32_t n) { g_attachLimit.store(n < kAttachSlots ? n : kAttachSlots, std::memory_order_relaxed); }
+
+uint8_t TestArmAs(int32_t slot, uint64_t address, bool trap, uint32_t* reason)
+{
+    const uint32_t r = ArmAs(slot, address, trap ? kKindTrap : kKindBreakpoint);
+    if (reason)
+        *reason = r;
+    return r == kArmed;
+}
+
+void TestAnchorFirst(bool on) { g_testAnchorFirst.store(on); }
+
+uint64_t TestSetContexts() { return g_testSetContexts.load(); }
+
+long TestHandler(void* exceptionPointers) { return RootHandler((PEXCEPTION_POINTERS)exceptionPointers); }
+
+bool TestWaitMode(uint32_t ms)
+{
+    StartRootMode();
+    for (uint32_t waited = 0; g_mode.load(std::memory_order_acquire) == kModePending; waited += 5) {
+        if (waited >= ms)
+            return false;
+        Sleep(5);
+    }
+    return true;
+}
 #endif
 
 void Maintain()
@@ -960,6 +1443,25 @@ uint8_t Latest(int32_t slot, uint64_t* outArgs, uint64_t* outHits)
     if (slot < 0 || slot >= (int)kSlotCount)
         return 0;
     SlotState& s = g_slots[slot];
+    if (s.kind.load(std::memory_order_relaxed) == kKindTrap) {
+        // Site hits count from this slot's arm; no hit yet reads as zero arguments, as a fresh breakpoint slot does.
+        const uint64_t armed = s.address.load(std::memory_order_acquire);
+        uint64_t hits = 0, args[5] = {};
+        if (armed > 1) {
+            const int site = s.site.load(std::memory_order_relaxed);
+            hits = roottrap::Hits(site) - s.hitsBase.load(std::memory_order_relaxed);
+            if (hits) {
+                roottrap::Args(site, args);
+                if (!s.firstHitLogged.exchange(true, std::memory_order_relaxed))
+                    Log("memory: root slot %d first trap hit", slot);
+            }
+        }
+        if (outArgs)
+            memcpy(outArgs, args, sizeof(args));
+        if (outHits)
+            *outHits = hits;
+        return armed > 1 ? 1 : 0;
+    }
     // Hits first: a hit landing between the loads must not pair a count with empty arguments.
     const uint64_t hits = s.hits.load(std::memory_order_acquire);
     if (outArgs) {
