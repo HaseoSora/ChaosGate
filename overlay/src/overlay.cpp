@@ -13,7 +13,9 @@
 #include "imgui_impl_vulkan.h"
 #include "imgui_impl_win32.h"
 #include "codewrite.h"
+#include "crt.h"
 #include "graphics.h"
+#include "hudlayer.h"
 #include "log.h"
 #include "login.h"
 #include "perf.h"
@@ -711,6 +713,11 @@ void DrawUi(const FrameInfo& t)
             row("Framework", "%s", host::Status());
             row("Client", "%s", g_clientVersion.empty() ? "?" : g_clientVersion.c_str());
             row("Base", "%p", (void*)GetModuleHandleW(nullptr));
+            char crtText[160], hudText[96];
+            crt::Describe(crtText, sizeof(crtText));
+            hudlayer::Describe(hudText, sizeof(hudText));
+            row("CRT filter", "%s", crtText);
+            row("HUD layer", "%s", hudText);
             ImGui::EndTable();
         }
         ImGui::Separator();
@@ -814,6 +821,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         else
             io.ConfigFlags &= ~kNoInput;
         ImGui::NewFrame();
+        hudlayer::BeginFrame();
         // Combo lists and popups are windows of their own that the suppress scope cannot reach.
         if ((io.ConfigFlags & ImGuiConfigFlags_NoMouse) && GImGui->OpenPopupStack.Size > 0)
             ImGui::ClosePopupToLevel(0, false);
@@ -855,6 +863,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         g_wantKeyboard = io.WantCaptureKeyboard && !noInput;
         dd = ImGui::GetDrawData();
         platformUs = perf::Since(platformStart);
+        hudlayer::AfterRender(dd, {!info.dx12, ops.Linear(), info.images});
     }
     const uint64_t lockedUs = perf::Since(frameStart);
     perf::build.Add(lockedUs > g_managedUs + platformUs ? lockedUs - g_managedUs - platformUs : 0);
