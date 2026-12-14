@@ -230,8 +230,8 @@ struct Write {
 };
 
 // Lock order: g_execLock, g_regLock, g_lock, g_resLock. A tag is never released with g_lock held: its last release takes
-// g_lock. g_resLock (rings, pool blocks, text slots) is a leaf. Containers are never destroyed: the module is pinned and
-// textures may be released after static destruction.
+// g_lock. g_resLock (rings, pool blocks, text slots) is a leaf. The texture pack cache and queue locks are leaves under
+// g_regLock. Containers are never destroyed: the module is pinned and textures may be released after static destruction.
 SRWLOCK g_lock = SRWLOCK_INIT;
 SRWLOCK g_resLock = SRWLOCK_INIT;
 auto& g_owns = *new std::vector<std::shared_ptr<Own>>;

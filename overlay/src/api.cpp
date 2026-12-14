@@ -462,11 +462,8 @@ uint32_t TexStreamOpen(const char* path, const TexStreamRow* rows, uint32_t coun
     }
     return texswap::core::OpenStreamPack(path, reinterpret_cast<const texswap::core::StreamTexture*>(rows), count, maxScale);
 }
-void TexStreamClose(uint32_t handle)
-{
-    if (!SwapUnavailable())
-        texswap::core::CloseStreamPack(handle);
-}
+// Also when swap became unavailable: the pack's file must not stay open for the session.
+void TexStreamClose(uint32_t handle) { texswap::core::CloseStreamPack(handle); }
 uint8_t TexSwapShown_(uint32_t id, TexSwapShown* out)
 {
     if (SwapUnavailable()) {

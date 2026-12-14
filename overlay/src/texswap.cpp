@@ -239,7 +239,8 @@ struct Op {
     int textSlot = -1;
 };
 
-// Lock order: d->opLock, g_regLock, g_textLock, g_devLock, d->resLock, d->lock, g_logLock.
+// Lock order: d->opLock, g_regLock, g_textLock, g_devLock, d->resLock, d->lock, g_logLock. The texture pack cache and
+// queue locks are leaves under g_regLock.
 struct Dev {
     VkDevice device = VK_NULL_HANDLE;
     VkDeviceSize atom = 1;
@@ -619,7 +620,7 @@ void LiveNote(const char* why, uint32_t w, uint32_t h) { HdNote("live change not
 
 // Called with g_regLock held. Promotes the image to a k-times HD image holding art (scaled), or the game's pixels
 // upscaled when art is null. pack: a texture pack row whose art a live write brings once loaded. False after a fallback,
-// which is logged.
+// or when pack art cannot follow; both are logged.
 bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* art, uint64_t exact, uint64_t mask, long long us,
              bool* forGood, Entry* pack = nullptr)
 {
@@ -707,6 +708,11 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     if (auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p, false, false, pack != nullptr)) {
         std::lock_guard<std::mutex> lk(d->lock);
         AddRec(d, cmd, lv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, art ? art->id : 0);
+    } else if (pack) {
+        // Pack art reaches the HD image only through a live write.
+        g_promoted++;
+        HdNote("texture pack art not used; HD copy shows the game's pixels:", "its game pixels could not be kept", gw, gh);
+        return false;
     }
     g_promoted++;
     if (art) {

@@ -21,6 +21,7 @@ constexpr uint32_t kMaxRows = 20000;
 constexpr uint64_t kMaxFileBytes = uint64_t(32) << 30;
 constexpr size_t kCacheBytes = size_t(64) << 20;
 constexpr size_t kMaxQueued = 64;
+constexpr int kReadTries = 3;
 
 struct Row {
     StreamTexture atlas{};
@@ -36,30 +37,44 @@ struct SizeInfo {
 
 struct Pack {
     uint32_t handle = 0;
+    // Leaf lock. Held for every read, so closing never frees a handle a read still uses.
+    std::mutex fileLock;
     HANDLE file = INVALID_HANDLE_VALUE;
     // Fixed after open, except Row::learned/failed and SizeInfo, which change under g_regLock.
     std::vector<Row> rows;
     std::unordered_multimap<uint64_t, uint32_t> byHash;
     std::unordered_map<uint64_t, SizeInfo> sizes;
-    std::atomic<bool> closed{false}, readErrorLogged{false};
+    std::atomic<bool> closed{false}, readErrorLogged{false}, lowMemoryLogged{false};
     std::atomic<uint64_t> loads{0};
-    ~Pack()
+    ~Pack() { CloseFile(); }
+    void CloseFile()
     {
+        std::lock_guard<std::mutex> lk(fileLock);
         if (file != INVALID_HANDLE_VALUE)
             CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
     }
 };
 
 // Under g_regLock. Never destroyed: uploads can still be inspected during static destruction.
 auto& g_packs = *new std::vector<std::shared_ptr<Pack>>;
+// Open packs by handle, so a close still releases the file when g_regLock cannot be taken after a fault. Leaf lock.
+struct OpenPacks {
+    std::mutex lock;
+    std::vector<std::shared_ptr<Pack>> packs;
+};
+OpenPacks& g_open = *new OpenPacks;
 uint32_t g_nextHandle = 1, g_nextRow = 1;
 std::atomic<uint32_t> g_packCount{0};
 std::atomic<uint64_t> g_ready{0};
 std::atomic<size_t> g_streamLive{0};
 std::atomic<uint64_t> g_loads{0}, g_hits{0}, g_misses{0}, g_evictions{0}, g_dropped{0}, g_failedLoads{0}, g_rejected{0};
+#ifdef CG_TEST
+std::atomic<uint32_t> g_readFaults{0};
+#endif
 
-// Lock order: g_regLock, then g_cache.lock or g_queue.lock; the last two are never held together. Both outlive static
-// destruction: the worker may still run when the module's globals go.
+// Lock order: g_regLock, then g_cache.lock, g_queue.lock or g_open.lock; no two of the last three are held together.
+// Pack::fileLock is held alone. All outlive static destruction: the worker may still run when the module's globals go.
 struct Cached {
     uint32_t id, pack;
     std::shared_ptr<const std::vector<uint8_t>> px;
@@ -76,7 +91,6 @@ Cache& g_cache = *new Cache;
 struct Request {
     std::shared_ptr<Pack> pack;
     uint32_t id = 0, row = 0, outW = 0, outH = 0;
-    uint64_t gen = 0;
     StreamTexture atlas{};
 };
 struct Queue {
@@ -211,9 +225,42 @@ void LoadFailed(const Request& r, DWORD error)
             r.pack->handle, (unsigned long long)r.atlas.offset, (unsigned long)error);
 }
 
+bool LowMemory(DWORD error)
+{
+    return error == ERROR_OUTOFMEMORY || error == ERROR_NOT_ENOUGH_MEMORY || error == ERROR_NO_SYSTEM_RESOURCES ||
+           error == ERROR_NONPAGED_SYSTEM_RESOURCES || error == ERROR_PAGED_SYSTEM_RESOURCES || error == ERROR_WORKING_SET_QUOTA ||
+           error == ERROR_COMMITMENT_LIMIT;
+}
+
+enum class ReadResult { Done, Closed, Failed };
+
+// Transient errors get kReadTries tries; end of file does not.
+ReadResult ReadArt(Pack& pack, uint64_t offset, std::vector<uint8_t>& out, DWORD* error)
+{
+    for (int attempt = 0;; ++attempt) {
+        if (attempt)
+            Sleep(DWORD(20 * attempt));
+        {
+            std::lock_guard<std::mutex> lk(pack.fileLock);
+            if (pack.file == INVALID_HANDLE_VALUE)
+                return ReadResult::Closed;
+            bool fault = false;
+#ifdef CG_TEST
+            fault = g_cfg.streamReadFaults && g_readFaults.fetch_add(1) < g_cfg.streamReadFaults;
+            if (fault)
+                *error = g_cfg.streamReadFaultError;
+#endif
+            if (!fault && ReadAt(pack.file, offset, out.data(), out.size(), error))
+                return ReadResult::Done;
+        }
+        if (*error == ERROR_HANDLE_EOF || LowMemory(*error) || attempt + 1 >= kReadTries)
+            return ReadResult::Failed;
+    }
+}
+
 void Load(Request& r, std::vector<uint8_t>& src)
 {
-    if (r.pack->closed.load() || r.gen != g_regGen.load()) {
+    if (r.pack->closed.load()) {
         g_dropped++;
         return;
     }
@@ -225,13 +272,28 @@ void Load(Request& r, std::vector<uint8_t>& src)
     DWORD error = 0;
     try {
         src.resize(size_t(r.atlas.artWidth) * r.atlas.artHeight * 4);
-        if (ReadAt(r.pack->file, r.atlas.offset, src.data(), src.size(), &error)) {
+        switch (ReadArt(*r.pack, r.atlas.offset, src, &error)) {
+        case ReadResult::Closed:
+            g_dropped++;
+            return;
+        case ReadResult::Failed:
+            break;
+        case ReadResult::Done:
             px = std::make_shared<std::vector<uint8_t>>();
             Resize(r.atlas, src.data(), r.outW, r.outH, *px);
+            break;
         }
     } catch (...) {
         px.reset();
         error = ERROR_OUTOFMEMORY;
+    }
+    if (!px && LowMemory(error)) {
+        // Not the row's fault: the next draw that misses asks again.
+        std::vector<uint8_t>().swap(src);
+        g_dropped++;
+        if (!r.pack->lowMemoryLogged.exchange(true))
+            Log("texswap: texture pack %u: art skipped for now, low on memory (error %lu)", r.pack->handle, (unsigned long)error);
+        return;
     }
     if (!px)
         return LoadFailed(r, error);
@@ -301,7 +363,6 @@ void Enqueue(const Entry& e)
     r.row = e.streamRow;
     r.outW = e.artW;
     r.outH = e.artH;
-    r.gen = g_regGen.load();
     r.atlas = row->atlas;
     std::lock_guard<std::mutex> lk(g_queue.lock);
     if (g_queue.pending.count(e.id))
@@ -408,7 +469,14 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
         }
         const uint32_t handle = pack->handle;
         const size_t usable = pack->rows.size(), sizes = pack->sizes.size();
-        g_packs.push_back(std::move(pack));
+        g_packs.push_back(pack);
+        try {
+            std::lock_guard<std::mutex> ol(g_open.lock);
+            g_open.packs.push_back(pack);
+        } catch (...) {
+            g_packs.pop_back();
+            return Refuse("out of memory");
+        }
         g_packCount = uint32_t(g_packs.size());
         g_regGen++;
         lk.unlock();
@@ -422,22 +490,34 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
 
 void CloseStreamPack(uint32_t handle)
 {
-    if (g_backendFailed.load())
-        return;
     std::shared_ptr<Pack> pack;
     {
-        std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
-        if (!LockRegistry(lk))
-            return;
-        auto it = std::find_if(g_packs.begin(), g_packs.end(), [=](const auto& p) { return p->handle == handle; });
-        if (it == g_packs.end())
+        std::lock_guard<std::mutex> ol(g_open.lock);
+        auto it = std::find_if(g_open.packs.begin(), g_open.packs.end(), [=](const auto& p) { return p->handle == handle; });
+        if (it == g_open.packs.end())
             return;
         pack = *it;
-        g_packs.erase(it);
-        g_packCount = uint32_t(g_packs.size());
-        g_regGen++;
+        g_open.packs.erase(it);
+    }
+    bool listed = false;
+    if (!g_backendFailed.load()) {
+        std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
+        if (LockRegistry(lk)) {
+            auto it = std::find(g_packs.begin(), g_packs.end(), pack);
+            if (it != g_packs.end())
+                g_packs.erase(it);
+            g_packCount = uint32_t(g_packs.size());
+            g_regGen++;
+            listed = true;
+        }
     }
     pack->closed = true;
+    pack->CloseFile();
+    if (!listed) {
+        // The registry may be held by the faulted thread; the worker drops the pack's requests on its own.
+        Log("texswap: texture pack %u file closed; texture swap is off after a fault", handle);
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_queue.lock);
         for (auto it = g_queue.items.begin(); it != g_queue.items.end();) {
