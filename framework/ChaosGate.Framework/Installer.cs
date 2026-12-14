@@ -172,7 +172,8 @@ internal static unsafe partial class Installer
         if (_placeBar)
         {
             _placeBar = false;
-            Ui.SetNextWindowPos(_barPos, Cond.Always);
+            // The bar is pinned to the game viewport; a manager dragged outside the game window would leave it off-screen.
+            Ui.SetNextWindowPos(Vector2.Clamp(_barPos, Vector2.Zero, Vector2.Max(Vector2.Zero, Ui.DisplaySize - new Vector2(width, strip))), Cond.Always);
         }
         Ui.SetNextWindowSize(new Vector2(width, strip), Cond.Always);
         var open = true;
