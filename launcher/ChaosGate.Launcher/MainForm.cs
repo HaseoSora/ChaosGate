@@ -1168,11 +1168,15 @@ public sealed class MainForm : Form
         var overlay = wanted && block == null;
         var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists;
         var dx12 = overlay && install.IsDx12;
+        // Before the facts, so they show the prefix as the game will see it.
+        var wine = overlay && !dx12 && WineMode.OnLinux ? await Task.Run(() => WineMode.Prepare(install.Client)) : (WineMode.Result?)null;
+        if (wine is { } w)
+            Program.Log("wine: Linux Vulkan setup " + (w.Ok ? w.Text : "failed: " + w.Text));
         var facts = StartDiagnostics.Collect(install);
         var warning = overlay && !dx12 ? StartDiagnostics.Warning(facts) : null;
+        if (wine is { Ok: false } bad)
+            warning = "The Linux setup for the overlay failed, so it may not show: " + bad.Text;
         var envSet = new List<string>();
-        if (overlay && !dx12 && WineMode.OnLinux)
-            Program.Log(await Task.Run(() => WineMode.Prepare(install.Client)));
         var overlayState = overlay ? (dx12 ? "on (dx12)" : "on (vulkan layer)")
                            : !_overlayCheck.Checked ? "off (setting)"
                            : !GameLauncher.OverlayFilesPresent ? "off (files missing)"
