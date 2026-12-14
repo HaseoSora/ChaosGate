@@ -45,6 +45,8 @@ struct SlotState {
     std::atomic<int> site{-1};
     std::atomic<uint64_t> hitsBase{0};
     std::atomic<bool> firstHitLogged{false};
+    // Last address put in debug registers; kept through the set and clear passes for Dr6-clear hits.
+    std::atomic<uint64_t> drAddress{0};
 };
 SlotState g_slots[kSlotCount];
 std::atomic<bool> g_vehInstalled{false};
@@ -146,11 +148,10 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     uint64_t dr6 = c.Dr6 & 0xF; // B0..B3, the instruction-breakpoint class only; TF (BS) passes through
-    // Wine reports hits on threads armed by another thread with Dr6 clear: match Rip to the armed addresses.
+    // Wine reports hits on threads armed by another thread with Dr6 clear: match Rip to the debug-register addresses.
     if (!dr6 && !(c.EFlags & 0x100))
         for (uint32_t slot = 0; slot < kSlotCount; slot++)
-            if (g_slots[slot].kind.load(std::memory_order_relaxed) == kKindBreakpoint &&
-                g_slots[slot].address.load(std::memory_order_relaxed) == c.Rip)
+            if (g_slots[slot].drAddress.load(std::memory_order_relaxed) == c.Rip)
                 dr6 |= 1ull << slot;
     if (!dr6)
         return EXCEPTION_CONTINUE_SEARCH;
@@ -194,7 +195,7 @@ bool EnsureVeh()
 }
 
 // Registers the handler again as first, then drops the older registration, so a handler added since start does not
-// see our int3 before us. Once, at the first entry trap.
+// see the trap int3 first. Once, at the first entry trap.
 std::once_flag g_vehReorder;
 void PutVehFirst()
 {
@@ -384,6 +385,9 @@ uint64_t ScanOnce(const Pattern& pat, int* matches)
             if (trapped[k] < range.first + anchor || trapped[k] - anchor - range.first > last)
                 continue;
             const size_t at = (size_t)(trapped[k] - anchor - range.first);
+            // A site disarmed during the scan may already have been counted by the memchr pass.
+            if (found == range.first + at)
+                continue;
             if (MatchesAt(pat, p + at)) {
                 if (++*matches > 1)
                     return 0;
@@ -942,7 +946,7 @@ DWORD WINAPI DrProbeThread(void* p)
     return 0;
 }
 
-// Sets DR0 on a helper thread of ours and lets it call CgDrProbe. Never touches g_slots.
+// Sets DR0 on the overlay's helper thread and lets it call CgDrProbe. Never touches g_slots.
 uint8_t ProbeDebugRegisters(std::string& why)
 {
     if (!EnsureVeh()) {
@@ -962,9 +966,10 @@ uint8_t ProbeDebugRegisters(std::string& why)
     }
     NameThread(t, L"chaosgate roots probe");
     HANDLE started[2] = {g_drProbe.ready, t};
-    WaitForMultipleObjects(2, started, FALSE, 2500);
-    bool set = true, readBack = true;
-    if (SuspendThread(t) != (DWORD)-1) {
+    const bool ready = WaitForMultipleObjects(2, started, FALSE, 2500) == WAIT_OBJECT_0;
+    bool set = true, readBack = true, suspended = false;
+    if (ready && SuspendThread(t) != (DWORD)-1) {
+        suspended = true;
         if (dr != L"noop") {
             CONTEXT c{};
             c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
@@ -988,7 +993,10 @@ uint8_t ProbeDebugRegisters(std::string& why)
     }
     SetEvent(g_drProbe.go);
     uint8_t mode = kModeBreakpoints;
-    if (!set) {
+    if (!suspended) {
+        Log("memory: the root probe thread did not start in time; keeping hardware breakpoints");
+        why = "probe did not run";
+    } else if (!set) {
         why = "SetThreadContext failed";
         mode = kModeTrap;
     } else if (!readBack) {
@@ -1096,6 +1104,7 @@ uint32_t ArmBreakpoint(int32_t slot, uint64_t address)
         std::lock_guard<std::mutex> l(g_threadMutex);
         // Only threads actually set count as armed; Maintain covers the rest.
         std::vector<uint32_t> done;
+        s.drAddress.store(address, std::memory_order_relaxed);
         applied = ApplyToThreads(slot, address, &done);
         if (!applied.snapshot || (applied.attempts > 0 && applied.touched == 0)) {
             ApplySelf(slot, 0);
@@ -1355,7 +1364,7 @@ void Disarm(int32_t slot)
     if (slot < 0 || slot >= (int)kSlotCount)
         return;
     SlotState& s = g_slots[slot];
-    const uint64_t was = s.address.exchange(0, std::memory_order_release);
+    const uint64_t was = s.address.exchange(0, std::memory_order_acq_rel);
     if (!was)
         return;
     if (s.kind.load(std::memory_order_relaxed) == kKindTrap) {

@@ -13,9 +13,9 @@ enum : uint8_t { kDone = 0, kMismatch = 1, kProtectFailed = 2, kRefused = 3 };
 // trap byte. Restore (restore 1) takes the exact live range back; the range is forgotten on kDone or kMismatch.
 uint8_t Swap(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t* to, uint8_t restore);
 
-// One trap byte, from -> to. Arming refuses a byte inside a live patch (kRefused). The byte counts as armed after an
-// arming kDone and stops counting after a disarming kDone or kMismatch.
-uint8_t TrapByte(uint64_t at, uint8_t from, uint8_t to, bool arm);
+// One trap byte, from -> to; span is the entry's displaced length. Arming refuses when a live patch touches the span
+// (kRefused). The span counts as armed after an arming kDone and stops counting after a disarming kDone or kMismatch.
+uint8_t TrapByte(uint64_t at, uint8_t span, uint8_t from, uint8_t to, bool arm);
 
 // True when a live patch covers the byte.
 bool Patched(uint64_t at);

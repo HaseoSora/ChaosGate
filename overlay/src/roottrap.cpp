@@ -82,8 +82,6 @@ uint64_t BuildTrampoline(uint32_t index, const uint8_t* push, uint8_t len, uint6
 using ProbeFn = uint64_t (*)(uint64_t, uint64_t);
 ProbeFn volatile g_probeFn = &CgTrapProbe;
 
-int BreakpointOnly(DWORD code) { return code == EXCEPTION_BREAKPOINT ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH; }
-
 // No C++ objects here: __try needs a frame without unwinding.
 bool CallGuarded(uint64_t a, uint64_t b, uint64_t* out)
 {
@@ -92,7 +90,8 @@ bool CallGuarded(uint64_t a, uint64_t b, uint64_t* out)
         *out = g_probeFn(a, b);
         return true;
     }
-    __except (BreakpointOnly(GetExceptionCode()))
+    // Any exception from the probe means the trap does not work here, whatever code the host reports.
+    __except (EXCEPTION_EXECUTE_HANDLER)
     {
         return false;
     }
@@ -136,8 +135,7 @@ bool FunctionStart(uint64_t moduleBase, uint64_t address)
 int Arm(uint64_t address, bool selfTest, uint32_t* reason)
 {
     *reason = kNotPatchable;
-    uint8_t now[2] = {};
-    if (!address || !safemem::Copy(now, (const void*)address, 2))
+    if (!address)
         return -1;
     if (codewrite::Patched(address)) {
         *reason = kCodePatched;
@@ -148,6 +146,10 @@ int Arm(uint64_t address, bool selfTest, uint32_t* reason)
     uint8_t written = codewrite::kDone;
     {
         std::lock_guard<std::mutex> l(g_trapMutex);
+        // Read under the lock: a disarm of the same site restores the byte under it.
+        uint8_t now[2] = {};
+        if (!safemem::Copy(now, (const void*)address, 2))
+            return -1;
         const uint32_t first = selfTest ? kClientSites : 0, last = selfTest ? kSites : kClientSites;
         for (uint32_t i = first; i < last && index < 0; i++)
             if (g_sites[i].at.load(std::memory_order_relaxed) == address)
@@ -178,7 +180,7 @@ int Arm(uint64_t address, bool selfTest, uint32_t* reason)
                 // A different byte means someone else changed the entry since the site was published.
                 if (now[0] != s.orig)
                     return -1;
-                written = codewrite::TrapByte(address, s.orig, 0xCC, true);
+                written = codewrite::TrapByte(address, s.len, s.orig, 0xCC, true);
                 if (written != codewrite::kDone) {
                     if (written == codewrite::kRefused)
                         *reason = kCodePatched;
@@ -209,7 +211,7 @@ void Disarm(int site)
         std::lock_guard<std::mutex> l(g_trapMutex);
         if (!s.refs || --s.refs)
             return;
-        r = codewrite::TrapByte(s.at.load(std::memory_order_relaxed), 0xCC, s.orig, false);
+        r = codewrite::TrapByte(s.at.load(std::memory_order_relaxed), s.len, 0xCC, s.orig, false);
     }
     if (r == codewrite::kMismatch)
         Log("memory: entry trap at 0x%llX: byte changed by someone else, left alone", (unsigned long long)s.at.load());

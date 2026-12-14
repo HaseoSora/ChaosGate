@@ -27,7 +27,7 @@ uint64_t Hits(int site);
 void Args(int site, uint64_t out[5]);
 uint64_t Address(int site);
 
-// VEH branch for EXCEPTION_BREAKPOINT: true when the hit was ours and the context now resumes in the trampoline.
+// VEH branch for EXCEPTION_BREAKPOINT: true when the hit is at a published site and the context now resumes in the trampoline.
 // Lock-free, allocation-free, no logging; bounded scan of the published sites.
 bool Handle(CONTEXT& c, uint64_t exceptionAddress);
 

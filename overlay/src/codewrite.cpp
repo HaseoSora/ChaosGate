@@ -76,11 +76,15 @@ bool OverlapsPatch(uint64_t at, uint32_t len)
     return false;
 }
 
+// A trap entry is the address in the low 56 bits and the displaced length in the top byte.
+constexpr uint64_t kTrapAddress = (1ull << 56) - 1;
+
 bool OverlapsTrap(uint64_t at, uint32_t len)
 {
     for (std::atomic<uint64_t>& t : g_traps) {
-        const uint64_t a = t.load(std::memory_order_relaxed);
-        if (a && a >= at && a < at + len)
+        const uint64_t v = t.load(std::memory_order_relaxed);
+        const uint64_t a = v & kTrapAddress, span = v >> 56;
+        if (v && a < at + len && at < a + span)
             return true;
     }
     return false;
@@ -189,13 +193,13 @@ uint8_t Swap(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t*
     return result;
 }
 
-uint8_t TrapByte(uint64_t at, uint8_t from, uint8_t to, bool arm)
+uint8_t TrapByte(uint64_t at, uint8_t span, uint8_t from, uint8_t to, bool arm)
 {
     uint8_t result;
     DWORD restoreError = 0;
     {
         std::lock_guard<std::mutex> l(TrapLock());
-        if (arm && OverlapsPatch(at, 1))
+        if (arm && OverlapsPatch(at, span))
             return kRefused;
         DWORD old = 0;
         if (!VirtualProtect((void*)at, 1, PAGE_EXECUTE_READWRITE, &old))
@@ -210,12 +214,12 @@ uint8_t TrapByte(uint64_t at, uint8_t from, uint8_t to, bool arm)
         if (arm && result == kDone) {
             for (std::atomic<uint64_t>& t : g_traps) {
                 uint64_t empty = 0;
-                if (t.compare_exchange_strong(empty, at, std::memory_order_relaxed))
+                if (t.compare_exchange_strong(empty, at | (uint64_t)span << 56, std::memory_order_relaxed))
                     break;
             }
         } else if (!arm && result != kProtectFailed) {
             for (std::atomic<uint64_t>& t : g_traps)
-                if (t.load(std::memory_order_relaxed) == at)
+                if ((t.load(std::memory_order_relaxed) & kTrapAddress) == at)
                     t.store(0, std::memory_order_relaxed);
         }
     }
