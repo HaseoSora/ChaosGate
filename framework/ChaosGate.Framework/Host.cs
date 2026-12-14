@@ -64,6 +64,8 @@ internal static unsafe class Host
     {
         Style.FollowDisplay(Ui.DisplaySize.Y);
         Style.ApplyIfDirty();
+        ChaosGate.Draw.Fade = 1f;
+        MenuFade.NewFrame();
         Ui.ResetDisabled();
         Ui.ResetWindows(0);
         PluginManager.FinishRetired();
@@ -128,6 +130,10 @@ internal static unsafe class Host
             Exception? error = null;
             Ui.SetNextWindowSize(new System.Numerics.Vector2(420 * Ui.Scale, 0), Cond.FirstUseEver);
             Ui.PushFont(Font.Body, 15f);
+            var fade = MenuFade.Alpha;
+            if (fade < 1f)
+                Ui.PushStyleVar(StyleVar.Alpha, fade);
+            ChaosGate.Draw.Fade = fade;
             var shown = Ui.Begin($"{e.Display.Name} settings###settings-{e.InternalName}", ref e.SettingsOpen);
             Native.Api->UiCheckpoint();
             Ui.ResetWindows(1, 1);
@@ -140,6 +146,9 @@ internal static unsafe class Host
             Ui.ResetDisabled();
             Ui.ResetWindows(1);
             Ui.End();
+            ChaosGate.Draw.Fade = 1f;
+            if (fade < 1f)
+                Ui.PopStyleVar();
             Ui.PopFont();
             if (error != null)
                 PluginManager.Fault(e, error);
@@ -160,12 +169,13 @@ internal static unsafe class Host
                 }
             }
             else
-                Installer.CapturingKey = false;
+                Installer.MenuClosed();
         }
         catch (Exception ex)
         {
             Log("installer: " + ex);
         }
+        ChaosGate.Draw.Fade = 1f;
         if (Native.Api->UiRecover() != 0)
             Log("installer: unbalanced ImGui stack recovered");
         t = Perf.Now;
