@@ -4,6 +4,7 @@
 #include <dxgi1_6.h>
 
 #include <atomic>
+#include <new>
 #include <cstdio>
 #include <cstring>
 
@@ -39,6 +40,12 @@ constexpr int kVtResizeBuffers = 13;  // IDXGISwapChain::ResizeBuffers
 constexpr int kVtPresent1 = 22;       // IDXGISwapChain1::Present1
 constexpr int kVtResizeBuffers1 = 39; // IDXGISwapChain3::ResizeBuffers1
 constexpr int kVtExecute = 10;        // ID3D12CommandQueue::ExecuteCommandLists
+constexpr int kVtCreateSc = 10;       // IDXGIFactory::CreateSwapChain
+constexpr int kVtCreateScHwnd = 15;   // IDXGIFactory2::CreateSwapChainForHwnd
+// Vtable copy for a queue whose vtable cannot be written: the implementation's own virtuals follow the COM entries, and
+// RTTI reads the two entries before them.
+constexpr int kVtPrefix = 2;
+constexpr int kQueueVtCopy = 256;
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
@@ -46,6 +53,9 @@ using ResizeFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, 
 using Resize1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*,
                                               IUnknown* const*);
 using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+using CreateScFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using CreateScHwndFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
 
 using CreateFactory1Fn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateDeviceFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -65,11 +75,16 @@ struct VSlot {
     void** slot = nullptr;
     void* volatile orig = nullptr;
     bool active = false;
+    bool protectFailed = false;
 };
 
 HMODULE g_self = nullptr;
 std::atomic<bool> g_disabled{false};
-VSlot g_present, g_present1, g_resize, g_resize1, g_execute;
+VSlot g_present, g_present1, g_resize, g_resize1, g_execute, g_createSc, g_createScHwnd;
+// Set when the queue vtable cannot be written (CrossOver/D3DMetal maps it outside Wine's view): each queue the game makes
+// a swapchain with is pointed at a copy of its vtable instead.
+std::atomic<bool> g_queueCopies{false};
+std::atomic<int> g_queueCopied{0};
 
 CreateFactory1Fn g_createFactory1 = nullptr;
 CreateDeviceFn g_createDevice = nullptr;
@@ -156,8 +171,16 @@ bool Patch(VSlot& s, const char* name, void** slot, void* hook)
         return false;
     }
     DWORD old = 0;
+#ifdef CG_TEST
+    if (&s == &g_execute && GetEnvironmentVariableW(L"CHAOSGATE_DX12_TEST_QUEUECOPY", nullptr, 0)) {
+        Log("dx12: hook %s: VirtualProtect failed (test)", name);
+        s.protectFailed = true;
+        return false;
+    }
+#endif
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old)) {
         Log("dx12: hook %s: VirtualProtect failed (%lu)", name, GetLastError());
+        s.protectFailed = true;
         return false;
     }
     s.orig = cur;
@@ -760,7 +783,8 @@ void Render(IDXGISwapChain* sc)
         ID3D12CommandQueue* q = TakeLastDirect();
         if (!q) {
             if (++g_noQueueFrames == 600)
-                Log("dx12: no direct command queue captured after 600 frames; the queue hook is not reached (wrapped by a layer?)");
+                Log(g_queueCopies.load() ? "dx12: no direct command queue captured after 600 frames; no swapchain queue was hooked through a vtable copy"
+                                         : "dx12: no direct command queue captured after 600 frames; the queue hook is not reached (wrapped by a layer?)");
             return;
         }
         ID3D12Device* qd = nullptr;
@@ -951,6 +975,60 @@ void STDMETHODCALLTYPE HkExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandLis
         });
 }
 
+// The queue object stays writable where its vtable is not. Plain loads only: QueryInterface can deadlock on D3DMetal.
+// The copy is never freed: the game calls through it for the queue's lifetime.
+void CopyQueueVtable(IUnknown* obj)
+{
+    if (!obj || g_disabled.load(std::memory_order_relaxed) || !g_queueCopies.load(std::memory_order_acquire))
+        return;
+    void*** at = reinterpret_cast<void***>(obj);
+    void** vt = *at;
+    if (IsBadReadPtr(vt - kVtPrefix, sizeof(void*) * (kVtPrefix + kVtExecute + 1))) {
+        Log("dx12: swapchain made with %p, whose vtable %p cannot be read; left alone", (void*)obj, (void*)vt);
+        return;
+    }
+    if (vt[kVtExecute] == (void*)&HkExecute)
+        return;
+    if (vt[kVtExecute] != g_execute.orig) {
+        Log("dx12: swapchain made with %p, whose ExecuteCommandLists entry %p is not the D3D12 queue's %p; left alone",
+            (void*)obj, vt[kVtExecute], g_execute.orig);
+        return;
+    }
+    int n = kVtExecute + 1;
+    while (n < kQueueVtCopy && !IsBadReadPtr(vt + n, sizeof(void*)))
+        n++;
+    void** block = new (std::nothrow) void*[kVtPrefix + n];
+    if (!block)
+        return;
+    memcpy(block, vt - kVtPrefix, sizeof(void*) * (kVtPrefix + n));
+    void** copy = block + kVtPrefix;
+    copy[kVtExecute] = (void*)&HkExecute;
+    if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(at), copy, vt) != vt) {
+        delete[] block;
+        return;
+    }
+    g_queueCopied.fetch_add(1, std::memory_order_relaxed);
+    Log("dx12: queue %p hooked through a copy of its vtable (%d entries)", (void*)obj, n);
+}
+
+// The copy is made after the original call: the implementation may check the queue's vtable while it builds the swapchain.
+HRESULT STDMETHODCALLTYPE HkCreateSc(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out)
+{
+    const HRESULT hr = ((CreateScFn)g_createSc.orig)(f, dev, d, out);
+    if (SUCCEEDED(hr))
+        Guard("CreateSwapChain", [dev] { CopyQueueVtable(dev); });
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HkCreateScHwnd(IDXGIFactory2* f, IUnknown* dev, HWND hw, const DXGI_SWAP_CHAIN_DESC1* d,
+                                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* o, IDXGISwapChain1** out)
+{
+    const HRESULT hr = ((CreateScHwndFn)g_createScHwnd.orig)(f, dev, hw, d, fs, o, out);
+    if (SUCCEEDED(hr))
+        Guard("CreateSwapChainForHwnd", [dev] { CopyQueueVtable(dev); });
+    return hr;
+}
+
 void LogEnvironment()
 {
     wchar_t exe[MAX_PATH] = L"";
@@ -1037,6 +1115,7 @@ bool InstallHooks()
     void** scVt = nullptr;
     void** sc3Vt = nullptr;
     void** qVt = nullptr;
+    void** fVt = nullptr;
     bool warp = false;
     HRESULT hr = g_createFactory1(IID_PPV_ARGS(&factory));
     if (SUCCEEDED(hr)) {
@@ -1070,6 +1149,7 @@ bool InstallHooks()
     if (SUCCEEDED(hr)) {
         scVt = *reinterpret_cast<void***>(sc1);
         qVt = *reinterpret_cast<void***>(queue);
+        fVt = *reinterpret_cast<void***>(factory);
         if (SUCCEEDED(sc1->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3)
             sc3Vt = *reinterpret_cast<void***>(sc3);
     } else {
@@ -1102,7 +1182,16 @@ bool InstallHooks()
     Log("dx12: Present code in %s%s", ModuleOf(scVt[kVtPresent], m1, sizeof(m1)), DetourHint(scVt[kVtPresent]));
     Log("dx12: ExecuteCommandLists code in %s%s", ModuleOf(qVt[kVtExecute], m1, sizeof(m1)), DetourHint(qVt[kVtExecute]));
 
-    const bool e = Patch(g_execute, "ExecuteCommandLists", &qVt[kVtExecute], (void*)&HkExecute);
+    bool e = Patch(g_execute, "ExecuteCommandLists", &qVt[kVtExecute], (void*)&HkExecute);
+    if (!e && g_execute.protectFailed) {
+        g_execute.orig = qVt[kVtExecute];
+        g_queueCopies.store(true, std::memory_order_release);
+        const bool c = Patch(g_createSc, "CreateSwapChain", &fVt[kVtCreateSc], (void*)&HkCreateSc);
+        const bool ch = Patch(g_createScHwnd, "CreateSwapChainForHwnd", &fVt[kVtCreateScHwnd], (void*)&HkCreateScHwnd);
+        e = c && ch;
+        Log("dx12: ExecuteCommandLists is hooked per queue through a vtable copy, made when the game creates its swapchain "
+            "(CreateSwapChain %s, CreateSwapChainForHwnd %s)", c ? "ok" : "FAILED", ch ? "ok" : "FAILED");
+    }
     const bool r = Patch(g_resize, "ResizeBuffers", &scVt[kVtResizeBuffers], (void*)&HkResizeBuffers);
     const bool r1 = sc3Vt && Patch(g_resize1, "ResizeBuffers1", &scVt[kVtResizeBuffers1], (void*)&HkResizeBuffers1);
     const bool p1 = Patch(g_present1, "Present1", &scVt[kVtPresent1], (void*)&HkPresent1);
@@ -1159,6 +1248,9 @@ DWORD WINAPI InitThread(void*)
         Sleep(100);
     if (g_disabled.load())
         return 0;
+    if (g_queueCopies.load() && g_queueCopied.load() == 0)
+        Log("dx12: after 30 s: no queue hooked through a vtable copy; the game made its swapchain before the overlay loaded, "
+            "or through CreateSwapChainForCoreWindow/ForComposition");
     if (g_presents.load() == 0) {
         if (g_executes.load() > 0)
             Log("dx12: after 30 s: D3D12 work seen but no Present reached the hook (swapchain made by another layer?)");
