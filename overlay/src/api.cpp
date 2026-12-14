@@ -540,4 +540,6 @@ extern "C" __declspec(dllexport) uint8_t cg_test_text_stats(cg::api::TexTextStat
 }
 extern "C" __declspec(dllexport) void cg_test_text_internals(uint64_t out[12]) { cg::texswap::TextInternals(out); }
 extern "C" __declspec(dllexport) uint8_t cg_test_dx12_remove_device() { return cg::texswap::d3d::TestRemoveDevice(); }
+extern "C" __declspec(dllexport) uint8_t cg_test_dx12_block_queue() { return cg::texswap::d3d::TestBlockQueue(); }
+extern "C" __declspec(dllexport) uint8_t cg_test_dx12_unblock_queue() { return cg::texswap::d3d::TestUnblockQueue(); }
 #endif

@@ -53,6 +53,8 @@ using CompileFn = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const D3D_S
                                    const char*, UINT, UINT, ID3DBlob**, ID3DBlob**);
 
 constexpr int kRing = 4;
+// How long one frame waits for a replaced device's queue; while it is busy, later frames look again.
+constexpr DWORD kDrainMs = 100;
 constexpr UINT kSrvSlots = 512;
 // Kept for ImGui's own textures when plugin images have used up the rest.
 constexpr UINT kSrvReserve = 32;
@@ -202,6 +204,10 @@ struct Gpu {
     ID3D12GraphicsCommandList* list = nullptr;
     ID3D12Fence* fence = nullptr;
     UINT64 fenceValue = 0;
+    // Device change: the fence value the old queue must pass, and when the change was seen (0 = none).
+    UINT64 drainAt = 0;
+    ULONGLONG replacing = 0;
+    ULONGLONG busyLogged = 0;
     HANDLE fenceEvent = nullptr;
     bool srvUsed[kSrvSlots] = {};
     UINT srvCount = 0;
@@ -358,10 +364,8 @@ bool ShutdownBackendLocked()
 }
 
 // Outside a frame, with g_lock held.
-void ReleaseGpu(bool wait)
+void ReleaseGpu()
 {
-    if (wait && !WaitIdle(2000))
-        Log("dx12: overlay GPU work did not finish within 2 s before release");
     overlay::WithRenderLocks([] { ShutdownBackendLocked(); });
     SafeRelease(g_gpu.list);
     for (auto& a : g_gpu.alloc)
@@ -384,6 +388,48 @@ void ReleaseGpu(bool wait)
     g_ignoredSc = nullptr;
 }
 
+// g_lock held. A fence signalled on the game's queue passes only after every list queued there before it, the game's own
+// lists included. The signal is made once per device change; false while that work is still running after ms.
+bool OldQueueDone(DWORD ms)
+{
+    if (!g_gpu.fence || !g_gpu.queue || g_gpu.device->GetDeviceRemovedReason() != S_OK)
+        return true;
+    if (!g_gpu.drainAt) {
+        if (FAILED(g_gpu.queue->Signal(g_gpu.fence, g_gpu.fenceValue + 1)))
+            return false;
+        g_gpu.drainAt = ++g_gpu.fenceValue;
+    }
+    return WaitFence(g_gpu.drainAt, ms);
+}
+
+// g_lock held. The old device lives on, so its queue may still run lists that read overlay buffers or layer copies and
+// pages. Until it has, the overlay draws nothing and keeps every object on that device. True once they are released.
+bool ReplaceDevice()
+{
+    if (!g_gpu.replacing) {
+        Log("dx12: swapchain device changed; rebuilding overlay resources");
+        // Texture swap must not take the old device back while this runs.
+        g_scDevice.store(nullptr, std::memory_order_release);
+        g_gpu.replacing = GetTickCount64();
+        if (!OldQueueDone(kDrainMs)) {
+            Log("dx12: old device's queue still busy after %u ms; the overlay draws nothing until it is done", (unsigned)kDrainMs);
+            return false;
+        }
+    } else if (!OldQueueDone(0)) {
+        const ULONGLONG waited = GetTickCount64() - g_gpu.replacing;
+        if (waited / 10000 != g_gpu.busyLogged) {
+            g_gpu.busyLogged = waited / 10000;
+            Log("dx12: old device's queue still busy after %llu s; the overlay still draws nothing", waited / 1000);
+        }
+        return false;
+    }
+    Log("dx12: old device's queue finished its work in %llu ms; releasing the overlay's objects on it",
+        GetTickCount64() - g_gpu.replacing);
+    texswap::d3d::DeviceLost(kDrainMs);
+    ReleaseGpu();
+    return true;
+}
+
 bool CheckRemoved(const char* where)
 {
     if (!g_gpu.device)
@@ -392,8 +438,8 @@ bool CheckRemoved(const char* where)
     if (r == S_OK)
         return false;
     Log("dx12: device removed (%s, reason 0x%08lX); overlay stops drawing and releases its GPU objects", where, (unsigned long)r);
-    ReleaseGpu(false);
-    texswap::d3d::DeviceLost();
+    ReleaseGpu();
+    texswap::d3d::DeviceLost(0);
     g_deviceLost = true;
     g_sc = nullptr;
     g_ignoredSc = nullptr;
@@ -639,10 +685,9 @@ void Render(IDXGISwapChain* sc)
         g_ignoredAt = g_presents.load();
         return;
     }
-    if (g_gpu.device && g_gpu.device != dev) {
-        Log("dx12: swapchain device changed; rebuilding overlay resources");
-        ReleaseGpu(true);
-        texswap::d3d::DeviceLost();
+    if (g_gpu.device && g_gpu.device != dev && !ReplaceDevice()) {
+        dev->Release();
+        return;
     }
     if (!g_gpu.device) {
         if (dev->GetDeviceRemovedReason() != S_OK) {
@@ -661,7 +706,7 @@ void Render(IDXGISwapChain* sc)
             ext::dx12trace::OnDevice(dev);
 #endif
         if (!CreateGpuObjects()) {
-            ReleaseGpu(false);
+            ReleaseGpu();
             if (++g_gpuFailures >= 3)
                 Disable("could not create overlay GPU objects");
             else
