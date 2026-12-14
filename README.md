@@ -16,7 +16,7 @@ Plugins install from the plugin manager in game (Insert).
 
 The overlay works with the game's Vulkan and DX12 renderers; pick one in the official launcher's settings. ChaosGate follows that choice.
 
-The overlay, plugins and auto login are built for Windows. Players report DX12 mode working on Linux through VKD3D; we do not test Linux or Mac.
+The overlay, plugins and auto login are built for Windows. On Linux (Wine or Proton) both renderers work: for Vulkan, ChaosGate puts the Khronos Vulkan loader into the Wine prefix and registers the overlay there. That setup stays after the game closes, so starting the game without ChaosGate also uses that loader. To undo it, run `"ChaosGate Launcher.exe" --wine-undo` in the same prefix. On Mac (CrossOver) use DX12. Linux and Mac are tested by players, not by us.
 
 ## Updates
 
