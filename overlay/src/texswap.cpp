@@ -351,8 +351,8 @@ struct Dev {
     std::atomic<uint64_t> uploadMoved{0};
 
     // HD copies of game pixels by a nearest blit in the game's command buffer: formats that can be blitted (bits as in
-    // OnCreateDevice) and queue family flags.
-    uint32_t blitFormats = 0;
+    // OnCreateDevice) and queue family flags. 0 once a command buffer could not be classified.
+    std::atomic<uint32_t> blitFormats{0};
     std::vector<VkQueueFlags> familyFlags;
     // Under lock: the app's command pools (true: family with graphics), and its command buffers from pools without
     // graphics or of unknown family, where a blit is invalid.
@@ -614,7 +614,7 @@ const char* GpuCopyUnfit(Dev* d, bool noGraphics, VkFormat format, VkImageUsageF
         return "no blit entry point";
     if (noGraphics)
         return "the upload is recorded for a queue without graphics";
-    if (!(d->blitFormats & BlitBit(format)))
+    if (!(d->blitFormats.load(std::memory_order_relaxed) & BlitBit(format)))
         return "the format cannot be blitted";
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
         return "the game image is not a copy source";
@@ -636,7 +636,8 @@ void NoteCopyPath(const char* why)
 // Whether a layer command buffer can later blit the game image into its HD image.
 bool RefreshFits(const Dev* d, VkFormat format, VkImageUsageFlags usage)
 {
-    return !GpuCopyOff() && d->CmdBlitImage && (d->blitFormats & BlitBit(format)) && (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    return !GpuCopyOff() && d->CmdBlitImage && (d->blitFormats.load(std::memory_order_relaxed) & BlitBit(format)) &&
+           (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 }
 
 // After the game's copy: its image goes from the upload's layout to a blit source and back, the HD image is written whole.
@@ -2674,7 +2675,7 @@ bool WritableLocked(Live& lv, VkQueue queue, VkImage* target, VkImageLayout* lay
     *gaveUp = false;
     if (wait) {
         *gaveUp = ++lv.waits >= kMaxLiveWaits;
-        lv.failed = *gaveUp;
+        lv.failed = lv.failed || *gaveUp;
     }
     return !wait;
 }
@@ -2686,7 +2687,7 @@ bool GameReadableLocked(Live& lv, VkQueue queue, VkImageLayout* layout, bool* ga
     if (lv.layout != VK_IMAGE_LAYOUT_UNDEFINED && lv.layout != VK_IMAGE_LAYOUT_PREINITIALIZED && lv.queue == queue)
         return true;
     *gaveUp = ++lv.waits >= kMaxLiveWaits;
-    lv.failed = *gaveUp;
+    lv.failed = lv.failed || *gaveUp;
     return false;
 }
 
@@ -2798,6 +2799,9 @@ void Pump(Dev* d, VkQueue queue)
                         writable = GameReadableLocked(*lv, queue, &gameLayout, &gaveUp);
                     if (!writable && !gaveUp)
                         ListWaitLocked(d, lv, kListSubmit);
+                } else if (noOrig && hd && lv->blitSrc) {
+                    // The refresh blit needs a graphics queue: wait for a submit to one.
+                    ListWaitLocked(d, lv, kListSubmit);
                 } else if (!lv->keptArtNoted) {
                     lv->keptArtNoted = note = true;
                 }
@@ -2946,6 +2950,14 @@ void Pump(Dev* d, VkQueue queue)
         VkImage target;
         VkImageLayout layout, gameLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         bool gaveUp = false, writable;
+        if (f.fromGame && !graphics) {
+            // A blit is invalid on this queue: the next pass decides again.
+            DropFill(d, f);
+            std::lock_guard<std::mutex> lk(d->lock);
+            ListWaitLocked(d, f.live, kListSubmit);
+            f.live.reset();
+            continue;
+        }
         {
             std::lock_guard<std::mutex> lk(d->lock);
             writable = WritableLocked(*f.live, queue, &target, &layout, &gaveUp);
@@ -4261,17 +4273,26 @@ VKAPI_ATTR VkResult VKAPI_CALL H_AllocateCommandBuffers(VkDevice device, const V
     const VkResult r = d->AllocateCommandBuffers(device, ai, out);
     if (r != VK_SUCCESS || !ai || !out)
         return r;
-    std::lock_guard<std::mutex> lk(d->lock);
-    auto pi = d->appPools.find(ai->commandPool);
-    if (pi != d->appPools.end() && pi->second)
-        return r;
-    // A pool created before the hooks counts as one without graphics.
-    try {
-        for (uint32_t i = 0; i < ai->commandBufferCount; ++i)
-            d->noGraphicsCmds[out[i]] = ai->commandPool;
-    } catch (...) {
+    bool lost = false;
+    {
+        std::lock_guard<std::mutex> lk(d->lock);
+        auto pi = d->appPools.find(ai->commandPool);
+        if (pi != d->appPools.end() && pi->second)
+            return r;
+        // A pool the map does not hold counts as one without graphics.
+        try {
+            if (TestCmdMapFail())
+                throw std::bad_alloc();
+            for (uint32_t i = 0; i < ai->commandBufferCount; ++i)
+                d->noGraphicsCmds[out[i]] = ai->commandPool;
+        } catch (...) {
+            // An unrecorded command buffer could be on any queue: no GPU copies from here on.
+            lost = d->blitFormats.exchange(0, std::memory_order_relaxed) != 0;
+        }
+        d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
     }
-    d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
+    if (lost)
+        NoteCopyPath("a command buffer could not be tracked");
     return r;
 }
 
