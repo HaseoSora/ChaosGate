@@ -32,9 +32,13 @@ static class Program
         }
         if (args.Contains(WineMode.UndoArg))
         {
+            ApplicationConfiguration.Initialize();
             var root = LauncherSettings.Load().InstallRoot;
             var client = root.Length == 0 ? "" : GameInstall.Load(root).Client;
-            MessageBox.Show(WineMode.Undo(client), "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            var running = client.Length > 0 && System.Diagnostics.Process.GetProcessesByName(Path.GetFileNameWithoutExtension(client)).Length > 0;
+            var text = running ? "Close the game first, then run this again." : WineMode.Undo(client);
+            Log("wine undo: " + text);
+            MessageBox.Show(text, "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
         var restored = args.Contains(LauncherUpdate.RestoredArg);
