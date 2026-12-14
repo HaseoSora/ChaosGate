@@ -545,12 +545,14 @@ void AddRec(Dev* d, VkCommandBuffer cmd, const std::shared_ptr<Live>& lv, VkImag
     d->recCount = (uint32_t)d->recs.size();
 }
 
-// Called with g_regLock held. Remembers t_copy as the image's game pixels.
+// Called with g_regLock held. Remembers t_copy as the image's game pixels. reserved: the caller already took the pack
+// budget for them; it is given back here on failure.
 std::shared_ptr<Live> MakeLive(Dev* d, VkImage image, uint32_t w, uint32_t h, VkFormat f, uint64_t exact, uint64_t mask,
-                               const std::shared_ptr<Promo>& promo, bool failed = false, bool noHd = false, bool stream = false)
+                               const std::shared_ptr<Promo>& promo, bool failed = false, bool noHd = false, bool stream = false,
+                               bool reserved = false)
 {
     const size_t bytes = size_t(w) * h * 4;
-    if (stream ? !StreamLiveReserve(bytes) : g_liveBytes.load() + bytes > kMaxLiveBytes) {
+    if (stream ? !(reserved || StreamLiveReserve(bytes)) : g_liveBytes.load() + bytes > kMaxLiveBytes) {
         HdNote("texture cannot change while the game runs:",
                stream ? "memory limit for texture pack textures" : "memory limit for remembered textures", w, h);
         return nullptr;
@@ -665,8 +667,20 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
         return fallback("HD size is over the device's image limit");
     // Failures past this point depend on memory or timing, not on the image.
     *forGood = false;
-    if (pack && !StreamLiveRoom(size_t(gw) * gh * 4))
-        return fallback("memory limit for texture pack textures");
+    // The pack budget is taken before the HD image exists, so a listed HD image always gets its live state.
+    struct Hold {
+        size_t bytes = 0;
+        ~Hold()
+        {
+            if (bytes)
+                StreamLiveRelease(bytes);
+        }
+    } hold;
+    if (pack) {
+        if (!StreamLiveReserve(size_t(gw) * gh * 4))
+            return fallback("memory limit for texture pack textures");
+        hold.bytes = size_t(gw) * gh * 4;
+    }
 
     std::shared_ptr<Promo> p;
     try {
@@ -712,7 +726,8 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     }
     // Once listed, the HD image goes only with the game image or its last view: the view hook may already use it.
     RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_UNDEFINED);
-    if (auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p, false, false, pack != nullptr)) {
+    hold.bytes = 0;
+    if (auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p, false, false, pack != nullptr, pack != nullptr)) {
         std::lock_guard<std::mutex> lk(d->lock);
         AddRec(d, cmd, lv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, art ? art->id : 0);
     } else if (pack) {
@@ -807,7 +822,7 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
     }
     RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (pack)
-        WantStream(*pack);
+        WantStream(*pack, p->w, p->h);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
         Log("texswap: HD image of %p refreshed after a re-upload (exact=%016llx, %s)", (void*)gameImg, (unsigned long long)exact,
             hit ? hit->name.c_str() : "upscaled game pixels");
@@ -2191,7 +2206,7 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     if (hit && IsStream(*hit)) {
         // Promoted with the game's pixels; the art follows through Pump once the pack worker has it.
         if (Promote(d, cmd, dstImage, k, nullptr, exact, mask, us, &noHd, hit))
-            WantStream(*hit);
+            WantStream(*hit, w * k, h * k);
         else
             countMiss();
         return;
@@ -2377,7 +2392,7 @@ void Pump(Dev* d, VkQueue queue)
     }
 
     std::vector<Work> work;
-    size_t streamBytes = 0;
+    size_t streamBytes = 0, areaBytes = 0;
     {
         std::lock_guard<std::mutex> rl(g_regLock);
         for (auto& lv : lives) {
@@ -2426,12 +2441,20 @@ void Pump(Dev* d, VkQueue queue)
                     continue;
                 }
                 // Not loaded yet: the worker's next finished load brings Pump back.
-                if (!(pack = StreamPixels(*want)))
+                if (!(pack = StreamPixels(*want, wk.tw, wk.th)))
                     continue;
                 streamBytes += bytes;
+            } else if (want && AreaScaled(wk.tw, wk.th, want->artW, want->artH)) {
+                const size_t bytes = size_t(wk.tw) * wk.th * 4;
+                if (areaBytes && areaBytes + bytes > kAreaBytesPerSubmit) {
+                    d->retry = true;
+                    continue;
+                }
+                areaBytes += bytes;
             }
-            const char* why = want ? MakeStaging(d, wk.tw, wk.th, pack ? pack->data() : want->rgba.data(), want->artW, want->artH,
-                                                 IsBgra8(lv->format), &wk.st)
+            const char* why = want ? pack ? MakeStaging(d, wk.tw, wk.th, pack->data(), wk.tw, wk.th, IsBgra8(lv->format), &wk.st)
+                                          : MakeStaging(d, wk.tw, wk.th, want->rgba.data(), want->artW, want->artH,
+                                                        IsBgra8(lv->format), &wk.st)
                                    : MakeStaging(d, wk.tw, wk.th, lv->orig.data(), lv->w, lv->h, false, &wk.st);
             if (why) {
                 LiveNote(why, lv->w, lv->h);

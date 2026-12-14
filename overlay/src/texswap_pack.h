@@ -32,14 +32,13 @@ bool StreamPackWants(uint32_t w, uint32_t h, uint32_t f, bool* allLearned);
 bool StreamPrefixPossible(uint32_t w, uint32_t h, uint64_t state);
 void LearnStreamPrefix(const Entry& e, uint64_t state);
 Entry* FindStreamArt(uint32_t w, uint32_t h, uint32_t f, uint64_t hash);
-// Called with g_regLock held. The art at e.artW x e.artH when cached; else null and a load is queued.
-std::shared_ptr<const std::vector<uint8_t>> StreamPixels(const Entry& e);
-// Called with g_regLock held, after a texture began to wait for e's art: brings the next live pass.
-void WantStream(const Entry& e);
+// Called with g_regLock held. e's art scaled to w x h when cached; else null and a load is queued.
+std::shared_ptr<const std::vector<uint8_t>> StreamPixels(const Entry& e, uint32_t w, uint32_t h);
+// Called with g_regLock held, after a texture began to wait for e's art at w x h: brings the next live pass.
+void WantStream(const Entry& e, uint32_t w, uint32_t h);
 // Bumped when a load finished, failed or was dropped; live passes run again on a change.
 uint64_t StreamReadyGen();
 
-bool StreamLiveRoom(size_t bytes);
 bool StreamLiveReserve(size_t bytes);
 void StreamLiveRelease(size_t bytes);
 

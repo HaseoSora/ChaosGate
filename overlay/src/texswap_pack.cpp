@@ -22,6 +22,9 @@ constexpr uint64_t kMaxFileBytes = uint64_t(32) << 30;
 constexpr size_t kCacheBytes = size_t(64) << 20;
 constexpr size_t kMaxQueued = 64;
 constexpr int kReadTries = 3;
+// After a low-memory drop the pack's loads wait this long; a row dropped this many times in a row fails.
+constexpr ULONGLONG kLowMemoryWaitMs = 1500;
+constexpr uint8_t kMaxLowMemoryDrops = 5;
 
 struct Row {
     StreamTexture atlas{};
@@ -46,10 +49,19 @@ struct Pack {
     std::unordered_map<uint64_t, SizeInfo> sizes;
     std::atomic<bool> closed{false}, readErrorLogged{false}, lowMemoryLogged{false};
     std::atomic<uint64_t> loads{0};
-    ~Pack() { CloseFile(); }
-    void CloseFile()
+    // GetTickCount64 time before which no load of this pack is queued.
+    std::atomic<ULONGLONG> retryAt{0};
+    // Consecutive low-memory drops per row.
+    std::unique_ptr<std::atomic<uint8_t>[]> lowDrops;
+    ~Pack() { CloseFile(true); }
+    // Without wait, a read in progress keeps the handle and closes it when it ends (closed is set first).
+    void CloseFile(bool wait)
     {
-        std::lock_guard<std::mutex> lk(fileLock);
+        std::unique_lock<std::mutex> lk(fileLock, std::defer_lock);
+        if (wait)
+            lk.lock();
+        else if (!lk.try_lock())
+            return;
         if (file != INVALID_HANDLE_VALUE)
             CloseHandle(file);
         file = INVALID_HANDLE_VALUE;
@@ -67,6 +79,8 @@ OpenPacks& g_open = *new OpenPacks;
 uint32_t g_nextHandle = 1, g_nextRow = 1;
 std::atomic<uint32_t> g_packCount{0};
 std::atomic<uint64_t> g_ready{0};
+// Latest low-memory wait end of any pack; the worker bumps g_ready once it passes, so waiting textures ask again.
+std::atomic<ULONGLONG> g_retryAt{0};
 std::atomic<size_t> g_streamLive{0};
 std::atomic<uint64_t> g_loads{0}, g_hits{0}, g_misses{0}, g_evictions{0}, g_dropped{0}, g_failedLoads{0}, g_rejected{0};
 #ifdef CG_TEST
@@ -75,30 +89,36 @@ std::atomic<uint32_t> g_readFaults{0};
 
 // Lock order: g_regLock, then g_cache.lock, g_queue.lock or g_open.lock; no two of the last three are held together.
 // Pack::fileLock is held alone. All outlive static destruction: the worker may still run when the module's globals go.
+// Art is cached at the size it is written at: entry id and target size.
+uint64_t ArtKey(uint32_t id, uint32_t w, uint32_t h) { return (uint64_t(id) << 32) | (uint64_t(w) << 16) | h; }
+
 struct Cached {
-    uint32_t id, pack;
+    uint64_t key;
+    uint32_t pack;
     std::shared_ptr<const std::vector<uint8_t>> px;
 };
 struct Cache {
     std::mutex lock;
     // Most recently used first.
     std::list<Cached> lru;
-    std::unordered_map<uint32_t, std::list<Cached>::iterator> byId;
+    std::unordered_map<uint64_t, std::list<Cached>::iterator> byKey;
     size_t bytes = 0;
 };
 Cache& g_cache = *new Cache;
 
 struct Request {
     std::shared_ptr<Pack> pack;
-    uint32_t id = 0, row = 0, outW = 0, outH = 0;
+    uint64_t key = 0;
+    // artW x artH: the row's art size; outW x outH: the size it is written at.
+    uint32_t row = 0, artW = 0, artH = 0, outW = 0, outH = 0;
     StreamTexture atlas{};
 };
 struct Queue {
     std::mutex lock;
     std::condition_variable cv;
     std::deque<Request> items;
-    // Queued or loading.
-    std::unordered_set<uint32_t> pending;
+    // Keys queued or loading.
+    std::unordered_set<uint64_t> pending;
     bool running = false;
 };
 Queue& g_queue = *new Queue;
@@ -206,7 +226,7 @@ void EvictLocked(size_t need)
     const size_t limit = CacheLimit();
     while (!g_cache.lru.empty() && g_cache.bytes + need > limit) {
         g_cache.bytes -= g_cache.lru.back().px->size();
-        g_cache.byId.erase(g_cache.lru.back().id);
+        g_cache.byKey.erase(g_cache.lru.back().key);
         g_cache.lru.pop_back();
         g_evictions++;
     }
@@ -240,9 +260,10 @@ ReadResult ReadArt(Pack& pack, uint64_t offset, std::vector<uint8_t>& out, DWORD
     for (int attempt = 0;; ++attempt) {
         if (attempt)
             Sleep(DWORD(20 * attempt));
+        bool done = false;
         {
             std::lock_guard<std::mutex> lk(pack.fileLock);
-            if (pack.file == INVALID_HANDLE_VALUE)
+            if (pack.file == INVALID_HANDLE_VALUE || pack.closed.load())
                 return ReadResult::Closed;
             bool fault = false;
 #ifdef CG_TEST
@@ -250,19 +271,55 @@ ReadResult ReadArt(Pack& pack, uint64_t offset, std::vector<uint8_t>& out, DWORD
             if (fault)
                 *error = g_cfg.streamReadFaultError;
 #endif
-            if (!fault && ReadAt(pack.file, offset, out.data(), out.size(), error))
-                return ReadResult::Done;
+            done = !fault && ReadAt(pack.file, offset, out.data(), out.size(), error);
         }
+        // A close during the read left the handle to this thread.
+        if (pack.closed.load()) {
+            pack.CloseFile(true);
+            return ReadResult::Closed;
+        }
+        if (done)
+            return ReadResult::Done;
         if (*error == ERROR_HANDLE_EOF || LowMemory(*error) || attempt + 1 >= kReadTries)
             return ReadResult::Failed;
     }
 }
 
-void Load(Request& r, std::vector<uint8_t>& src)
+ULONGLONG LowMemoryWaitMs()
+{
+#ifdef CG_TEST
+    if (g_cfg.lowMemoryWaitMs)
+        return g_cfg.lowMemoryWaitMs;
+#endif
+    return kLowMemoryWaitMs;
+}
+
+// Low memory is not the row's fault: the pack's loads pause, and waiting textures ask again after the pause. A row
+// dropped kMaxLowMemoryDrops times in a row fails. True when live passes must look again now.
+bool LowMemoryDrop(const Request& r, DWORD error)
+{
+    g_dropped++;
+    if (!r.pack->lowMemoryLogged.exchange(true))
+        Log("texswap: texture pack %u: art skipped for now, low on memory (error %lu)", r.pack->handle, (unsigned long)error);
+    if (r.pack->lowDrops[r.row].fetch_add(1) + 1 >= kMaxLowMemoryDrops) {
+        r.pack->lowDrops[r.row] = 0;
+        LoadFailed(r, error);
+        return true;
+    }
+    const ULONGLONG at = GetTickCount64() + LowMemoryWaitMs();
+    r.pack->retryAt = at;
+    ULONGLONG cur = g_retryAt.load();
+    while (cur < at && !g_retryAt.compare_exchange_weak(cur, at)) {
+    }
+    return false;
+}
+
+// True when live passes must look again.
+bool Load(Request& r, std::vector<uint8_t>& src, std::vector<uint8_t>& mid)
 {
     if (r.pack->closed.load()) {
         g_dropped++;
-        return;
+        return true;
     }
 #ifdef CG_TEST
     if (g_cfg.streamDelayMs)
@@ -275,12 +332,22 @@ void Load(Request& r, std::vector<uint8_t>& src)
         switch (ReadArt(*r.pack, r.atlas.offset, src, &error)) {
         case ReadResult::Closed:
             g_dropped++;
-            return;
+            return true;
         case ReadResult::Failed:
             break;
         case ReadResult::Done:
+            // Scaled here, off the game's threads, to the size the live write uses.
             px = std::make_shared<std::vector<uint8_t>>();
-            Resize(r.atlas, src.data(), r.outW, r.outH, *px);
+            if (r.outW == r.artW && r.outH == r.artH) {
+                Resize(r.atlas, src.data(), r.artW, r.artH, *px);
+            } else {
+                Resize(r.atlas, src.data(), r.artW, r.artH, mid);
+                px->resize(size_t(r.outW) * r.outH * 4);
+                if (!FillRows(px->data(), size_t(r.outW) * 4, r.outW, r.outH, mid.data(), r.artW, r.artH, false)) {
+                    error = ERROR_INVALID_DATA;
+                    px.reset();
+                }
+            }
             break;
         }
     } catch (...) {
@@ -288,54 +355,68 @@ void Load(Request& r, std::vector<uint8_t>& src)
         error = ERROR_OUTOFMEMORY;
     }
     if (!px && LowMemory(error)) {
-        // Not the row's fault: the next draw that misses asks again.
         std::vector<uint8_t>().swap(src);
-        g_dropped++;
-        if (!r.pack->lowMemoryLogged.exchange(true))
-            Log("texswap: texture pack %u: art skipped for now, low on memory (error %lu)", r.pack->handle, (unsigned long)error);
-        return;
+        std::vector<uint8_t>().swap(mid);
+        return LowMemoryDrop(r, error);
     }
-    if (!px)
-        return LoadFailed(r, error);
+    if (!px) {
+        LoadFailed(r, error);
+        return true;
+    }
+    r.pack->lowDrops[r.row] = 0;
     r.pack->loads++;
     g_loads++;
     std::lock_guard<std::mutex> lk(g_cache.lock);
     // Checked under the cache lock: CloseStreamPack sets closed before it purges.
-    if (r.pack->closed.load() || g_cache.byId.count(r.id))
-        return;
+    if (r.pack->closed.load() || g_cache.byKey.count(r.key))
+        return true;
     EvictLocked(px->size());
-    g_cache.lru.push_front(Cached{r.id, r.pack->handle, px});
+    g_cache.lru.push_front(Cached{r.key, r.pack->handle, px});
     try {
-        g_cache.byId[r.id] = g_cache.lru.begin();
+        g_cache.byKey[r.key] = g_cache.lru.begin();
     } catch (...) {
         g_cache.lru.pop_front();
-        return;
+        return true;
     }
     g_cache.bytes += px->size();
+    return true;
 }
 
 void Worker()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    std::vector<uint8_t> src;
+    std::vector<uint8_t> src, mid;
     for (;;) {
+        bool ready = true;
         try {
             Request r;
             {
                 std::unique_lock<std::mutex> lk(g_queue.lock);
-                g_queue.cv.wait(lk, [] { return !g_queue.items.empty(); });
+                while (g_queue.items.empty()) {
+                    const ULONGLONG at = g_retryAt.load(), now = GetTickCount64();
+                    if (!at) {
+                        g_queue.cv.wait(lk);
+                    } else if (now >= at) {
+                        ULONGLONG expected = at;
+                        if (g_retryAt.compare_exchange_strong(expected, 0))
+                            g_ready++;
+                    } else {
+                        g_queue.cv.wait_for(lk, std::chrono::milliseconds(at - now));
+                    }
+                }
                 r = std::move(g_queue.items.front());
                 g_queue.items.pop_front();
             }
             try {
-                Load(r, src);
+                ready = Load(r, src, mid);
             } catch (...) {
             }
             std::lock_guard<std::mutex> lk(g_queue.lock);
-            g_queue.pending.erase(r.id);
+            g_queue.pending.erase(r.key);
         } catch (...) {
         }
-        g_ready++;
+        if (ready)
+            g_ready++;
     }
 }
 
@@ -351,21 +432,23 @@ const Row* RowOf(const Entry& e, std::shared_ptr<Pack>* pack)
 }
 
 // Called with g_regLock held.
-void Enqueue(const Entry& e)
+void Enqueue(const Entry& e, uint32_t w, uint32_t h)
 {
     std::shared_ptr<Pack> pack;
     const Row* row = RowOf(e, &pack);
-    if (!row || row->failed)
+    if (!row || row->failed || GetTickCount64() < pack->retryAt.load())
         return;
     Request r;
     r.pack = pack;
-    r.id = e.id;
+    r.key = ArtKey(e.id, w, h);
     r.row = e.streamRow;
-    r.outW = e.artW;
-    r.outH = e.artH;
+    r.artW = e.artW;
+    r.artH = e.artH;
+    r.outW = w;
+    r.outH = h;
     r.atlas = row->atlas;
     std::lock_guard<std::mutex> lk(g_queue.lock);
-    if (g_queue.pending.count(e.id))
+    if (g_queue.pending.count(r.key))
         return;
     if (g_queue.items.size() >= kMaxQueued) {
         g_rejected++;
@@ -376,10 +459,15 @@ void Enqueue(const Entry& e)
             std::thread(Worker).detach();
             g_queue.running = true;
         }
-        g_queue.pending.insert(e.id);
-        g_queue.items.push_back(std::move(r));
+        const uint64_t key = r.key;
+        g_queue.pending.insert(key);
+        try {
+            g_queue.items.push_back(std::move(r));
+        } catch (...) {
+            g_queue.pending.erase(key);
+            throw;
+        }
     } catch (...) {
-        g_queue.pending.erase(e.id);
         return;
     }
     g_queue.cv.notify_one();
@@ -455,6 +543,7 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
         }
         if (pack->rows.empty())
             return Refuse("no texture is 1024 or smaller on both sides");
+        pack->lowDrops.reset(new std::atomic<uint8_t>[pack->rows.size()]());
         std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
         if (!LockRegistry(lk))
             return Refuse("texture swap is off after a fault");
@@ -512,7 +601,8 @@ void CloseStreamPack(uint32_t handle)
         }
     }
     pack->closed = true;
-    pack->CloseFile();
+    // Never waits for a read: this runs on the game's present thread at plugin unload.
+    pack->CloseFile(false);
     if (!listed) {
         // The registry may be held by the faulted thread; the worker drops the pack's requests on its own.
         Log("texswap: texture pack %u file closed; texture swap is off after a fault", handle);
@@ -525,7 +615,7 @@ void CloseStreamPack(uint32_t handle)
                 ++it;
                 continue;
             }
-            g_queue.pending.erase(it->id);
+            g_queue.pending.erase(it->key);
             it = g_queue.items.erase(it);
             g_dropped++;
         }
@@ -538,7 +628,7 @@ void CloseStreamPack(uint32_t handle)
                 continue;
             }
             g_cache.bytes -= it->px->size();
-            g_cache.byId.erase(it->id);
+            g_cache.byKey.erase(it->key);
             it = g_cache.lru.erase(it);
         }
     }
@@ -603,33 +693,31 @@ Entry* FindStreamArt(uint32_t w, uint32_t h, uint32_t f, uint64_t hash)
     return nullptr;
 }
 
-std::shared_ptr<const std::vector<uint8_t>> StreamPixels(const Entry& e)
+std::shared_ptr<const std::vector<uint8_t>> StreamPixels(const Entry& e, uint32_t w, uint32_t h)
 {
-    if (!IsStream(e))
+    if (!IsStream(e) || !w || !h || w > kMaxSide || h > kMaxSide)
         return nullptr;
     {
         std::lock_guard<std::mutex> lk(g_cache.lock);
-        auto it = g_cache.byId.find(e.id);
-        if (it != g_cache.byId.end()) {
+        auto it = g_cache.byKey.find(ArtKey(e.id, w, h));
+        if (it != g_cache.byKey.end()) {
             g_cache.lru.splice(g_cache.lru.begin(), g_cache.lru, it->second);
             g_hits++;
             return it->second->px;
         }
     }
     g_misses++;
-    Enqueue(e);
+    Enqueue(e, w, h);
     return nullptr;
 }
 
-void WantStream(const Entry& e)
+void WantStream(const Entry& e, uint32_t w, uint32_t h)
 {
-    if (StreamPixels(e))
+    if (StreamPixels(e, w, h))
         g_ready++;
 }
 
 uint64_t StreamReadyGen() { return g_ready.load(std::memory_order_relaxed); }
-
-bool StreamLiveRoom(size_t bytes) { return g_streamLive.load() + bytes <= kMaxStreamLiveBytes; }
 
 bool StreamLiveReserve(size_t bytes)
 {
