@@ -582,8 +582,9 @@ void DropOnWorker(std::vector<Pixels>& px, std::shared_ptr<Pack>& pack)
             return;
         r.drop.swap(px);
         r.pack.swap(pack);
+        // Ahead of loads and scales, which can take tens of milliseconds each.
         try {
-            g_queue.items.push_back(std::move(r));
+            g_queue.items.push_front(std::move(r));
         } catch (...) {
             r.drop.swap(px);
             r.pack.swap(pack);

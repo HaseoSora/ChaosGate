@@ -136,6 +136,10 @@ void ReadConfig()
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOCACHED", v, 4);
     g_cfg.noCachedMemory = v[0] == L'1';
+    // The remembered-pixels budget is used up from the start.
+    v[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_LIVEFULL", v, 4);
+    g_cfg.liveFull = v[0] == L'1';
 #endif
 }
 
