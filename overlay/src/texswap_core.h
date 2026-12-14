@@ -91,7 +91,7 @@ struct Config {
     bool uploadFromEnv = false;
     bool forceNonCoherent = false, textHazard = false, tight = false, fault = false, noGpuFirst = false,
          keepDevice = false, loseGpu = false, noCachedMemory = false, liveFull = false, noGpuCopy = false,
-         noGraphicsPools = false, cmdMapFail = false;
+         noGraphicsPools = false, cmdMapFail = false, noLoaderData = false;
     // Microseconds per 64 KB added to each CPU read of staged text pages, as on uncached BAR staging.
     uint32_t slowReadUs = 0;
     // Texture pack loads wait this long first; the pack cache holds this many bytes (0 = default).
@@ -126,6 +126,7 @@ inline size_t MaxLiveBytes() { return g_cfg.liveFull ? 0 : kMaxLiveBytes; }
 inline bool GpuCopyOff() { return g_cfg.noGpuCopy; }
 inline bool TestNoGraphicsPools() { return g_cfg.noGraphicsPools; }
 inline bool TestCmdMapFail() { return g_cfg.cmdMapFail; }
+inline bool TestNoLoaderData() { return g_cfg.noLoaderData; }
 // src: memory property flags of the staging read; host-cached memory is not slowed.
 void SlowRead(size_t bytes, uint32_t src);
 #else
@@ -139,6 +140,7 @@ constexpr size_t MaxLiveBytes() { return kMaxLiveBytes; }
 constexpr bool GpuCopyOff() { return false; }
 constexpr bool TestNoGraphicsPools() { return false; }
 constexpr bool TestCmdMapFail() { return false; }
+constexpr bool TestNoLoaderData() { return false; }
 inline void SlowRead(size_t, uint32_t) {}
 #endif
 
