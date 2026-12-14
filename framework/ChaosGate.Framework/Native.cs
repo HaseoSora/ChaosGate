@@ -165,7 +165,7 @@ internal unsafe struct NativeApi
     public delegate* unmanaged[SuppressGCTransition]<byte> ClientUiHidden;
     public delegate* unmanaged[SuppressGCTransition]<byte, void> UiSuppress;
 
-    public delegate* unmanaged<char*, StreamedTexture*, uint, uint, uint> TexStreamOpen;
+    public delegate* unmanaged<byte*, StreamedTexture*, uint, uint, uint> TexStreamOpen;
     public delegate* unmanaged<uint, void> TexStreamClose;
 }
 

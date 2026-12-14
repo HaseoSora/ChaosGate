@@ -2,10 +2,13 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
+using System.Text;
 
 namespace ChaosGate;
 
-/// <summary>Identifies an exact RGBA8 UNORM upload and its straight-alpha RGBA8 art in a raw pixel file.</summary>
+/// <summary>One texture of a <see cref="StreamedTexturePack"/>: an exact RGBA8 UNORM key (format 37) and its art, a
+/// tightly packed straight-alpha RGBA8 image of ArtWidth x ArtHeight at ByteOffset in the pack file, in the texture's
+/// aspect ratio.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public readonly struct StreamedTexture
 {
@@ -14,8 +17,10 @@ public readonly struct StreamedTexture
 
     public StreamedTexture(TextureKey key, ulong byteOffset, uint artWidth, uint artHeight)
     {
-        if (key.Width <= 0 || key.Height <= 0 || key.Match != TextureMatch.Exact || key.Format is not (0 or 37))
-            throw new ArgumentException("An exact RGBA8 UNORM texture key is required.", nameof(key));
+        if (key.Width <= 0 || key.Height <= 0 || key.Match != TextureMatch.Exact || key.Format != 37)
+            throw new ArgumentException("An exact key with format 37 (RGBA8 UNORM) is required.", nameof(key));
+        if (artWidth == 0 || artHeight == 0)
+            throw new ArgumentOutOfRangeException(nameof(artWidth), "The art size must be positive.");
         Hash = key.Hash;
         ByteOffset = byteOffset;
         Width = (uint)key.Width;
@@ -25,11 +30,15 @@ public readonly struct StreamedTexture
     }
 }
 
-/// <summary>Provides file-backed texture replacements on Vulkan and DX12 (plugin API level 15).</summary>
+/// <summary>Texture replacements read from a file when the game uploads them (plugin API level 15). A texture shows as
+/// the game drew it until its art is loaded, then changes at the next frame; the art is scaled to maxScale times the
+/// texture's size (at most 2048). Like <see cref="TextureSwap"/>, packs are refused while texture swap is off.</summary>
 public sealed unsafe class StreamedTexturePack : IDisposable
 {
+    private static readonly HashSet<StreamedTexturePack> Unowned = new();
+
     private uint _handle;
-    private readonly PluginLoadContext? _owner;
+    private PluginLoadContext? _owner;
 
     private StreamedTexturePack(uint handle, PluginLoadContext? owner)
     {
@@ -37,8 +46,9 @@ public sealed unsafe class StreamedTexturePack : IDisposable
         _owner = owner;
     }
 
-    /// <summary>Registers a raw RGBA8 file and its atlas index. Returns null if the renderer, file, index or
-    /// resource limits prevent registration. The file must remain available until disposal.</summary>
+    /// <summary>Opens the pack file and its index. Returns null when the overlay refuses them; the reason is in the
+    /// overlay log. The file is read until <see cref="Dispose"/>, and must not change meanwhile. At most 4 packs and
+    /// 20000 textures per pack.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static StreamedTexturePack? Register(string path, ReadOnlySpan<StreamedTexture> textures, int maxScale = 4)
     {
@@ -51,16 +61,19 @@ public sealed unsafe class StreamedTexturePack : IDisposable
             return null;
 
         var owner = AssemblyLoadContext.GetLoadContext(Assembly.GetCallingAssembly()) as PluginLoadContext;
-        var fullPath = Path.GetFullPath(path);
+        var file = Encoding.UTF8.GetBytes(Path.GetFullPath(path) + "\0");
         uint handle;
-        fixed (char* filename = fullPath)
+        fixed (byte* p = file)
         fixed (StreamedTexture* rows = textures)
-            handle = Native.Api->TexStreamOpen(filename, rows, (uint)textures.Length, (uint)maxScale);
+            handle = Native.Api->TexStreamOpen(p, rows, (uint)textures.Length, (uint)maxScale);
         if (handle == 0)
             return null;
 
         var pack = new StreamedTexturePack(handle, owner);
-        if (owner != null && !owner.Track(pack))
+        if (owner == null)
+            lock (Unowned)
+                Unowned.Add(pack);
+        else if (!owner.Track(pack))
         {
             pack.Dispose();
             return null;
@@ -68,14 +81,18 @@ public sealed unsafe class StreamedTexturePack : IDisposable
         return pack;
     }
 
-    /// <summary>Stops matching new uploads and restores originals for images the layer still holds.</summary>
+    /// <summary>Stops matching new uploads; textures showing the pack's art get the game's pixels back at the next frame.</summary>
     public void Dispose()
     {
-        uint handle = Interlocked.Exchange(ref _handle, 0);
+        var handle = Interlocked.Exchange(ref _handle, 0);
         if (handle == 0)
             return;
-        _owner?.Forget(this);
         if (Native.Api != null)
             Native.Api->TexStreamClose(handle);
+        if (_owner == null)
+            lock (Unowned)
+                Unowned.Remove(this);
+        _owner?.Forget(this);
+        _owner = null;
     }
 }

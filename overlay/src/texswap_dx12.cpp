@@ -121,6 +121,9 @@ struct Own {
     // The game's upload the copy stands for, in the texture's channel order.
     uint64_t content = 0, exact = 0, mask = 0;
     std::vector<uint8_t> orig;
+    // Bytes of orig counted against the live budget; stream: the texture pack budget.
+    size_t counted = 0;
+    bool stream = false;
     std::string name;
     const void* game = nullptr;
     // Fields below: g_lock.
@@ -139,6 +142,10 @@ struct Own {
     {
         if (res)
             res->Release();
+        if (stream)
+            StreamLiveRelease(counted);
+        else
+            g_liveBytes -= counted;
     }
 };
 
@@ -231,7 +238,9 @@ auto& g_owns = *new std::vector<std::shared_ptr<Own>>;
 auto& g_pending = *new std::vector<Write>;
 auto& g_grave = *new std::vector<std::shared_ptr<Own>>;
 std::atomic<uint32_t> g_ownCount{0}, g_pendingCount{0}, g_graveCount{0}, g_tagCount{0};
-std::atomic<uint64_t> g_seenGen{0};
+std::atomic<uint64_t> g_seenGen{0}, g_seenReady{0};
+// SyncLive left writes for the next execute.
+std::atomic<bool> g_syncRetry{false};
 
 // Under g_execLock.
 SRWLOCK g_execLock = SRWLOCK_INIT;
@@ -778,10 +787,6 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
             o.reset();
         }
     }
-    const bool streamed = hit && (hit->id & kStreamIdBit);
-    // Keep the staged original intact and require a copy that can be restored on unload.
-    if (streamed && (!o || o->orig.empty() || k < kMinScale))
-        return;
     const char* hdWhy = nullptr;
     if (o) {
         uint32_t kk = k;
@@ -800,7 +805,7 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         o->game = gameRes;
         o->noHd = noHd;
         const char* cwhy = CreateCopy(dd, *o);
-        if (cwhy && kk > 1 && !streamed) {
+        if (cwhy && kk > 1) {
             hdWhy = cwhy;
             o->w = w;
             o->h = h;
@@ -809,13 +814,8 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         }
         ID3D12Resource* staging = nullptr;
         UINT pitch = 0;
-        if (streamed && kk < kMinScale)
-            return;
-        const auto pixels = !cwhy && hit ? ReadStagedArt(*hit) : StagedArt{};
         if (!cwhy)
-            cwhy = hit ? (pixels.pixels ? MakeStaging(o->w, o->h, pixels.pixels, hit->artW, hit->artH,
-                                                       IsBgra8(s.f), &staging, &pitch)
-                                        : "replacement pixels unavailable")
+            cwhy = hit ? MakeStaging(o->w, o->h, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
                        : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
         if (cwhy) {
             why = cwhy;
@@ -823,11 +823,12 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         } else {
             if (hdWhy)
                 HdNote(hit ? "HD art not used; shown at the texture's size:" : "HD copy not made; texture stays as uploaded:", hdWhy, w, h);
-            if (kk == 1 && hit && !streamed)
+            if (kk == 1 && hit)
                 WriteHit1x(*hit, s, us);
-            if (!o->orig.empty())
+            if (!o->orig.empty()) {
                 g_liveBytes += o->orig.size();
-            else
+                o->counted = o->orig.size();
+            } else
                 HdNote("texture cannot change while the game runs:", "memory limit for remembered textures", w, h);
             o->failed = o->orig.empty();
             ID3D12Resource* drop = nullptr;
@@ -862,8 +863,6 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
     }
     if (k > 1)
         HdNote(hit ? "HD art not used; shown at the texture's size:" : "HD copy not made; texture stays as uploaded:", why, w, h);
-    if (streamed)
-        return;
     const uint32_t shown = hit && WriteHit1x(*hit, s, us) ? hit->id : 0;
     HdNote("texture cannot change while the game runs:", why, w, h);
     if (!tag)
@@ -886,6 +885,80 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         ListLocked(o, tag);
 }
 
+// Called with g_regLock held, t_copy holding the game's pixels. A copy at k times that shows the game's pixels until
+// SyncLive writes the pack's art. False when the texture stays as the game drew it.
+bool HoldStream(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI_FORMAT copyFmt, uint32_t k, Entry* pack,
+                uint64_t exact, uint64_t mask, const Staged& s, long long us, bool viewed, bool dropped)
+{
+    const uint32_t w = s.w, h = s.h;
+    const size_t bytes = size_t(w) * h * 4;
+    const char* why = viewed ? "a view of the image existed before the upload"
+                      : dropped ? "image was promoted before"
+                      : !Plain(dd) ? "image is not a plain sampled texture"
+                      : !tag ? "too many textures tracked"
+                      : k < kMinScale || w * k > kMaxSide || h * k > kMaxSide ? "HD size is over the device's image limit"
+                      : !StreamLiveReserve(bytes) ? "memory limit for texture pack textures"
+                      : nullptr;
+    std::shared_ptr<Own> o;
+    if (!why) {
+        try {
+            o = std::make_shared<Own>();
+        } catch (...) {
+            StreamLiveRelease(bytes);
+            why = "out of memory";
+        }
+    }
+    ID3D12Resource* staging = nullptr;
+    UINT pitch = 0;
+    if (o) {
+        o->stream = true;
+        o->counted = bytes;
+        try {
+            o->name = pack->name;
+            o->orig.assign(t_copy.begin(), t_copy.begin() + bytes);
+        } catch (...) {
+            why = "out of memory";
+        }
+        o->w = w * k;
+        o->h = h * k;
+        o->k = k;
+        o->vkf = s.f;
+        o->copyFmt = copyFmt;
+        o->content = o->exact = exact;
+        o->mask = mask;
+        o->game = gameRes;
+        if (!why)
+            why = CreateCopy(dd, *o);
+        if (!why)
+            why = MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
+    }
+    if (why) {
+        HdNote("texture pack art not used; texture stays as uploaded:", why, w, h);
+        return false;
+    }
+    ID3D12Resource* drop = nullptr;
+    {
+        Excl lk(&g_lock);
+        if (g_devGen.load() != t_gen) {
+            drop = staging;
+            o.reset();
+        } else {
+            ListLocked(o, tag);
+            drop = QueueLocked(Write{o, staging, pitch, 0});
+        }
+    }
+    if (drop)
+        drop->Release();
+    if (!o)
+        return true;
+    g_promoted++;
+    WantStream(*pack);
+    if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
+        Log("texswap: promoted %ux%u fmt=%d exact=%016llx to %ux%u with '%s', art follows once loaded (id %u, dx12, hash us=%lld)", w,
+            h, (int)s.f, (unsigned long long)exact, o->w, o->h, o->name.c_str(), pack->id, us);
+    return true;
+}
+
 // A re-upload into a texture with a copy; t_copy holds the new pixels. Same content: the copy already shows what the
 // registry asks for. Other content after the view exists refreshes it with matching art, else a nearest upscale.
 void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t mask, const Staged& s, long long us)
@@ -900,7 +973,7 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         if (exact == o->exact) {
             RegLock rl;
             Entry* want = Desired(w, h, s.f, exact, mask);
-            const uint32_t shown = want && !(want->id & kStreamIdBit) && WriteHit1x(*want, s, us) ? want->id : 0;
+            const uint32_t shown = want && !IsStream(*want) && WriteHit1x(*want, s, us) ? want->id : 0;
             Excl lk(&g_lock);
             o->shown = o->target = shown;
         } else {
@@ -924,7 +997,7 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
     if (same) {
         if (o->k == 1) {
             RegLock rl;
-            if (Entry* want = Desired(w, h, s.f, exact, mask); want && !(want->id & kStreamIdBit))
+            if (Entry* want = Desired(w, h, s.f, exact, mask); want && !IsStream(*want))
                 WriteHit1x(*want, s, us);
         }
         return;
@@ -938,14 +1011,13 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         return Unreadable(o, tag, "re-upload limit reached", w, h);
     RegLock rl;
     Entry* hit = Desired(w, h, s.f, exact, mask);
-    if (hit && (hit->id & kStreamIdBit) && (o->orig.empty() || o->k < kMinScale))
+    // Texture pack art comes through SyncLive once loaded; until then the copy shows the game's pixels.
+    Entry* pack = hit && IsStream(*hit) ? hit : nullptr;
+    if (pack)
         hit = nullptr;
     ID3D12Resource* staging = nullptr;
     UINT pitch = 0;
-    const auto pixels = hit ? ReadStagedArt(*hit) : StagedArt{};
-    const char* why = hit ? (pixels.pixels ? MakeStaging(o->w, o->h, pixels.pixels, hit->artW, hit->artH,
-                                                        IsBgra8(s.f), &staging, &pitch)
-                                         : "replacement pixels unavailable")
+    const char* why = hit ? MakeStaging(o->w, o->h, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
                           : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
     if (why)
         return Unreadable(o, tag, why, w, h);
@@ -961,6 +1033,8 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
     }
     if (drop)
         drop->Release();
+    if (pack && o->k >= kMinScale)
+        WantStream(*pack);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
         Log("texswap: copy of %p refreshed after a re-upload (exact=%016llx, %s)", o->game, (unsigned long long)exact,
             hit ? hit->name.c_str() : "upscaled game pixels");
@@ -1882,13 +1956,17 @@ void Inspect(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z, con
             Log("texswap: image %p (%ux%u) matched no key %u times; no longer checked", (void*)gameRes, w, h, kMaxMisses);
     };
     const bool exactOnly = wants.exact && !wants.mask && !logThis && !own;
-    if (exactOnly && wants.prefixKnown && wants.prefixCount) {
+    if (exactOnly && wants.prefixKnown && (wants.prefixCount || wants.streamPrefix)) {
         const uint32_t rows = (uint32_t)(prefixBytes / rowBytes);
         if (safemem::CopyRows(t_copy.data(), map.px, rows, rowBytes, rowBytes, pitch)) {
             const uint64_t state = Fnv(kFnvOffset, t_copy.data(), prefixBytes);
             bool possible = false;
             for (size_t i = 0; i < wants.prefixCount && !possible; ++i)
                 possible = wants.prefixStates[i] == state;
+            if (!possible && wants.streamPrefix) {
+                RegLock rl;
+                possible = StreamPrefixPossible(w, h, state);
+            }
             if (!possible) {
                 perf::prefixRejects.fetch_add(1, std::memory_order_relaxed);
                 if (FirstSighting(Fnv(kFnvOffset, "prefix", 6)))
@@ -1928,6 +2006,11 @@ void Inspect(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z, con
     if (bpp != 4)
         return;
     const uint32_t k = m.promoteScale >= kMinScale ? m.promoteScale : (m.hit && m.hit->scale > 1 ? m.hit->scale : 1);
+    if (m.hit && IsStream(*m.hit)) {
+        if (!HoldStream(gameRes, tag.t, dd, fp.Footprint.Format, k, m.hit, exact, mask, staged, us, viewed, dropped))
+            countMiss();
+        return;
+    }
     Hold(gameRes, tag.t, dd, fp.Footprint.Format, k, m.hit, exact, mask, staged, us, viewed, dropped);
 }
 
@@ -2038,9 +2121,11 @@ void Retire(uint64_t done)
 // Called with g_execLock held. Brings every copy in line with the registry.
 void SyncLive()
 {
-    const uint64_t gen = g_regGen.load();
-    if (gen == g_seenGen.load())
+    const uint64_t gen = g_regGen.load(), ready = StreamReadyGen();
+    if (gen == g_seenGen.load() && ready == g_seenReady.load() && !g_syncRetry.load())
         return;
+    g_seenReady = ready;
+    g_syncRetry = false;
     RegLock rl;
     std::vector<std::shared_ptr<Own>> owns;
     {
@@ -2048,16 +2133,17 @@ void SyncLive()
         try {
             owns = g_owns;
         } catch (...) {
+            g_syncRetry = true;
             return;
         }
     }
-    unsigned streamWrites = 0;
+    size_t streamBytes = 0;
     bool retry = false;
     for (auto& o : owns) {
         if (!o->res || o->orig.empty())
             continue;
         Entry* want = Desired(o->w / o->k, o->h / o->k, o->vkf, o->exact, o->mask);
-        if (want && (want->id & kStreamIdBit) && o->k < kMinScale)
+        if (want && IsStream(*want) && o->k < kMinScale)
             want = nullptr;
         const uint32_t target = want ? want->id : 0;
         {
@@ -2068,21 +2154,20 @@ void SyncLive()
         ID3D12Resource* staging = nullptr;
         UINT pitch = 0;
         const uint32_t gw = o->w / o->k, gh = o->h / o->k;
-        if (target & kStreamIdBit) {
-            if (streamWrites >= kStreamWritesPerSubmit) {
+        std::shared_ptr<const std::vector<uint8_t>> art;
+        if (want && IsStream(*want)) {
+            const size_t bytes = size_t(o->w) * o->h * 4;
+            if (streamBytes && streamBytes + bytes > kStreamBytesPerSubmit) {
                 retry = true;
                 continue;
             }
-            ++streamWrites;
+            // Not loaded yet: the worker's next finished load brings SyncLive back.
+            if (!(art = StreamPixels(*want)))
+                continue;
+            streamBytes += bytes;
         }
-        const auto pixels = want ? ReadStagedArt(*want) : StagedArt{};
-        if (pixels.registryChanged) {
-            retry = true;
-            continue;
-        }
-        const char* why = want ? (pixels.pixels ? MakeStaging(o->w, o->h, pixels.pixels, want->artW, want->artH,
-                                                            IsBgra8(o->vkf), &staging, &pitch)
-                                               : "replacement pixels unavailable")
+        const char* why = want ? MakeStaging(o->w, o->h, art ? art->data() : want->rgba.data(), want->artW, want->artH,
+                                             IsBgra8(o->vkf), &staging, &pitch)
                                : MakeStaging(o->w, o->h, o->orig.data(), gw, gh, false, &staging, &pitch);
         if (why) {
             HdNote("live change not applied; texture keeps its current look:", why, gw, gh);
@@ -2108,8 +2193,9 @@ void SyncLive()
                 Log("texswap: live change of %p (%ux%u): shows the game's pixels at %ux", o->game, gw, gh, o->k);
         }
     }
-    if (!retry)
-        g_seenGen = gen;
+    g_seenGen = gen;
+    if (retry)
+        g_syncRetry = true;
 }
 
 bool EnsureFence(ID3D12Device* dev)
@@ -3045,7 +3131,9 @@ void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig)
     Run("debug messages", [] { DrainMessages(); });
 #endif
     g_textFrameUs.store(0, std::memory_order_relaxed);
-    const bool live = g_ownCount.load(std::memory_order_relaxed) && g_seenGen.load(std::memory_order_relaxed) != g_regGen.load();
+    const bool live = g_ownCount.load(std::memory_order_relaxed) &&
+                      (g_seenGen.load(std::memory_order_relaxed) != g_regGen.load() ||
+                       g_seenReady.load(std::memory_order_relaxed) != StreamReadyGen() || g_syncRetry.load(std::memory_order_relaxed));
     const bool text = g_textActive.load(std::memory_order_relaxed) || g_pageCount.load(std::memory_order_relaxed) ||
                       g_textDeadCount.load(std::memory_order_relaxed) || g_textOpCount.load(std::memory_order_relaxed) ||
                       g_textIdleWork.load(std::memory_order_relaxed);
@@ -3063,31 +3151,6 @@ void DeviceLost(uint32_t waitMs)
 }
 
 #ifdef CG_TEST
-extern "C" __declspec(dllexport) bool cg_test_dx12_stream_install(ID3D12Device* dev)
-{
-    if (!Install(dev))
-        return false;
-    dev->AddRef();
-    ID3D12Device* none = nullptr;
-    if (!g_dev.compare_exchange_strong(none, dev)) {
-        dev->Release();
-        return false;
-    }
-    return true;
-}
-
-extern "C" __declspec(dllexport) void cg_test_dx12_stream_pump(ID3D12CommandQueue* queue)
-{
-    BeforeExecute(queue, [](ID3D12CommandQueue* q, UINT count, ID3D12CommandList* const* lists) {
-        q->ExecuteCommandLists(count, lists);
-    });
-}
-
-extern "C" __declspec(dllexport) void cg_test_dx12_stream_release()
-{
-    DeviceLost(kDropWaitMs);
-}
-
 bool TestRemoveDevice()
 {
     bool done = false;

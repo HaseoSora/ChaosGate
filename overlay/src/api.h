@@ -3,8 +3,6 @@
 
 // Stable C ABI between the overlay and ChaosGate.Framework. Append only; bump kApiVersion on any change.
 // Strings are NUL-terminated UTF-8. bool is uint8_t. Colours are RGBA floats in sRGB.
-namespace cg::texswap::core { struct StreamTexture; }
-
 namespace cg::api {
 
 #ifdef CG_EXT
@@ -22,6 +20,8 @@ struct Vec2 { float x, y; };
 struct TexSwapKey { uint32_t width, height, format, match; uint64_t hash; };
 struct TexSwapInfo { uint64_t hits; uint32_t enabled, lastFormat; };
 struct TexSwapShown { uint32_t scale, loaded, pending, flags; };
+// Mirrors texswap::core::StreamTexture: a straight-alpha RGBA8 slice of artWidth x artHeight at offset in the pack file.
+struct TexStreamRow { uint64_t hash, offset; uint32_t width, height, artWidth, artHeight; };
 // Mirror texswap::TextFont, TextGlyphSet and TextStats.
 struct TexTextFont {
     uint32_t size; uint32_t palette[16]; uint32_t halfCount, fullCount; const uint8_t* half; const uint8_t* full; uint64_t halfLen, fullLen;
@@ -232,7 +232,9 @@ struct NativeApi {
     uint8_t (*clientUiHidden)();
     void (*uiSuppress)(uint8_t on);
 
-    uint32_t (*texStreamOpen)(const wchar_t* path, const texswap::core::StreamTexture* rows, uint32_t count, uint32_t maxScale);
+    // v19: texture packs (texswap_pack.h): exact RGBA8 keys whose art is read from the file at path when the game uploads
+    // them. maxScale 2..8. 0 = refused, the reason is in the log. Refused while texture swap is unavailable.
+    uint32_t (*texStreamOpen)(const char* path, const TexStreamRow* rows, uint32_t count, uint32_t maxScale);
     void (*texStreamClose)(uint32_t handle);
 };
 

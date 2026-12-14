@@ -1,7 +1,7 @@
 #include "api.h"
-#include "texswap_pack.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
 #include "graphics.h"
@@ -14,6 +14,7 @@
 #include "textures_dx12.h"
 #include "texswap.h"
 #include "texswap_dx12.h"
+#include "texswap_pack.h"
 #include "vkcommon.h"
 #ifdef CG_EXT
 #include "ext/ext.h"
@@ -433,12 +434,6 @@ void DrawImage(int32_t l, uint32_t tex, Vec2 a, Vec2 b, Vec2 uv0, Vec2 uv1, Vec4
 
 static_assert(sizeof(TexSwapKey) == sizeof(texswap::Key) && sizeof(TexSwapInfo) == sizeof(texswap::Info) &&
               sizeof(TexSwapShown) == sizeof(texswap::Shown));
-uint32_t TexStreamOpen(const wchar_t* path, const texswap::core::StreamTexture* rows, uint32_t count, uint32_t maxScale)
-{
-    if ((overlay::Dx12Mode() ? texswap::d3d::ApiState() : texswap::Current()) < texswap::On)
-        return 0;
-    return texswap::core::OpenStreamPack(path, rows, count, maxScale);
-}
 int32_t TexSwapState() { return overlay::Dx12Mode() ? texswap::d3d::ApiState() : texswap::Current(); }
 // Unavailable in DX12 mode: the hooks were never installed or a fault turned texture swap off; the backend's locks may
 // stay taken after a fault, so nothing reaches it.
@@ -455,6 +450,22 @@ uint8_t TexSwapEnable(uint32_t id, uint8_t on) { return SwapUnavailable() ? 0 : 
 uint8_t TexSwapInfo_(uint32_t id, TexSwapInfo* out)
 {
     return SwapUnavailable() ? 0 : texswap::GetInfo(id, reinterpret_cast<texswap::Info*>(out));
+}
+
+static_assert(sizeof(TexStreamRow) == sizeof(texswap::core::StreamTexture) &&
+              offsetof(TexStreamRow, artHeight) == offsetof(texswap::core::StreamTexture, artHeight));
+uint32_t TexStreamOpen(const char* path, const TexStreamRow* rows, uint32_t count, uint32_t maxScale)
+{
+    if (SwapUnavailable()) {
+        Log("texswap: texture pack refused (texture swap is unavailable)");
+        return 0;
+    }
+    return texswap::core::OpenStreamPack(path, reinterpret_cast<const texswap::core::StreamTexture*>(rows), count, maxScale);
+}
+void TexStreamClose(uint32_t handle)
+{
+    if (!SwapUnavailable())
+        texswap::core::CloseStreamPack(handle);
 }
 uint8_t TexSwapShown_(uint32_t id, TexSwapShown* out)
 {
@@ -509,7 +520,7 @@ const NativeApi kTable = {
     TexTextFont_, TexTextGlyphs_, TexTextMode, TexTextStats_,
     memory::CompareExchange,
     graphics::UiHidden, UiSuppress,
-    TexStreamOpen, texswap::core::CloseStreamPack,
+    TexStreamOpen, TexStreamClose,
 };
 
 } // namespace
@@ -520,15 +531,13 @@ const NativeApi* Table() { return &kTable; }
 
 #ifdef CG_TEST
 // Registry entry points for the headless harness, which has no framework.
-extern "C" __declspec(dllexport) uint32_t cg_test_stream_open(const wchar_t* path,
-    const cg::texswap::core::StreamTexture* rows, uint32_t count, uint32_t maxScale)
+extern "C" __declspec(dllexport) uint32_t cg_test_stream_open(const char* path, const cg::api::TexStreamRow* rows, uint32_t count,
+                                                              uint32_t maxScale)
 {
     return cg::api::TexStreamOpen(path, rows, count, maxScale);
 }
-extern "C" __declspec(dllexport) void cg_test_stream_close(uint32_t handle)
-{
-    cg::texswap::core::CloseStreamPack(handle);
-}
+extern "C" __declspec(dllexport) void cg_test_stream_close(uint32_t handle) { cg::api::TexStreamClose(handle); }
+extern "C" __declspec(dllexport) void cg_test_stream_stats(uint64_t* out) { cg::texswap::core::StreamStats(out); }
 extern "C" __declspec(dllexport) uint32_t cg_test_texswap_add(const cg::api::TexSwapKey* key, const void* rgba, uint32_t width,
                                                               uint32_t height, const char* name)
 {
