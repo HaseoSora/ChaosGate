@@ -138,22 +138,24 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
     if (info->ExceptionRecord->ExceptionCode != 0x80000004 /* STATUS_SINGLE_STEP */)
         return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT& c = *info->ContextRecord;
-    const uint64_t dr6 = c.Dr6 & 0xF; // B0..B3, the instruction-breakpoint class only; TF (BS) passes through
-    if (!dr6)
-        return EXCEPTION_CONTINUE_SEARCH;
+    // Wine can report this hit with Dr6 clear; nothing else single-steps CgDrProbe.
     if (c.Rip == (uint64_t)&CgDrProbe) {
         g_drProbeHit.store(true, std::memory_order_relaxed);
         c.Dr6 = 0;
         c.EFlags |= 0x10000;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    uint64_t dr6 = c.Dr6 & 0xF; // B0..B3, the instruction-breakpoint class only; TF (BS) passes through
+    // Wine reports hits on threads armed by another thread with Dr6 clear: match Rip to the armed addresses.
+    if (!dr6 && !(c.EFlags & 0x100))
+        for (uint32_t slot = 0; slot < kSlotCount; slot++)
+            if (g_slots[slot].kind.load(std::memory_order_relaxed) == kKindBreakpoint &&
+                g_slots[slot].address.load(std::memory_order_relaxed) == c.Rip)
+                dr6 |= 1ull << slot;
+    if (!dr6)
+        return EXCEPTION_CONTINUE_SEARCH;
     // Only these breakpoints raise instruction-class single-steps here, so every one is consumed,
     // including hits racing a disarm. An escaped step is an unhandled exception in the game.
-    bool anyArmed = false;
-    for (uint32_t slot = 0; slot < kSlotCount; slot++)
-        anyArmed = anyArmed || g_slots[slot].address.load(std::memory_order_relaxed) > 1;
-    if (!dr6 && !anyArmed)
-        return EXCEPTION_CONTINUE_SEARCH;
     for (uint32_t slot = 0; slot < kSlotCount; slot++) {
         if (!(dr6 & (1ull << slot)))
             continue;
@@ -1052,9 +1054,9 @@ void DecideMode()
         if (!failed.empty())
             why += "; " + failed;
     }
-    g_mode.store(mode, std::memory_order_release);
     Log("memory: roots by %s (%s, host 0x%04X, sysname %s)", ModeName(mode), why.c_str(), (unsigned)machine,
         sysname.empty() ? "-" : sysname.c_str());
+    g_mode.store(mode, std::memory_order_release);
 }
 
 DWORD WINAPI ModeThread(void*)
@@ -1068,8 +1070,8 @@ DWORD WINAPI LateSwitchThread(void*)
 {
     std::string why;
     const uint8_t mode = SelfTestPasses(false, why) ? kModeTrap : kModeUnavailable;
-    g_mode.store(mode, std::memory_order_release);
     Log("memory: roots by %s (debug registers were set on no thread%s%s)", ModeName(mode), why.empty() ? "" : "; ", why.c_str());
+    g_mode.store(mode, std::memory_order_release);
     return 0;
 }
 
