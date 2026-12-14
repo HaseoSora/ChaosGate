@@ -15,11 +15,16 @@ void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig);
 // TexSwapState for DX12 mode: Unavailable until the hooks are in.
 int32_t ApiState();
 // The game's device was removed or replaced: releases every layer object on it, so the game can create a new device.
-// Registry entries stay; swaps start again on the next device the game presents with.
-void DeviceLost();
+// A device that is not removed gets up to waitMs for the work already queued on it; while that runs longer, the layer keeps
+// it and swaps nothing until a later upload finds the work done. Registry entries stay; swaps start again on the next device
+// the game presents with.
+void DeviceLost(uint32_t waitMs);
 #ifdef CG_TEST
 // Removes the device texture swap works on (ID3D12Device5::RemoveDevice). False when there is none.
 bool TestRemoveDevice();
+// Makes the game queue the layer's work runs on wait for a fence only TestUnblockQueue signals.
+bool TestBlockQueue();
+bool TestUnblockQueue();
 #endif
 
 } // namespace cg::texswap::d3d

@@ -36,6 +36,8 @@ constexpr int kVtCreatePlaced2 = 77;        // ID3D12Device10::CreatePlacedResou
 
 constexpr GUID kTagGuid = {0x8d2e6b13, 0x4c7a, 0x4f19, {0xa5, 0x3b, 0x1e, 0x90, 0x6c, 0x2d, 0x47, 0xb8}};
 constexpr uint32_t kMaxTags = 65536;
+// How long one call waits for a replaced device's queue; while it is busy, later calls look again.
+constexpr DWORD kDropWaitMs = 100;
 constexpr D3D12_RESOURCE_STATES kShaderRead =
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -234,6 +236,8 @@ std::atomic<uint64_t> g_seenGen{0};
 SRWLOCK g_execLock = SRWLOCK_INIT;
 std::atomic<ID3D12Device*> g_dev{nullptr};
 std::atomic<ID3D12CommandQueue*> g_okQueue{nullptr};
+// The game queue the layer's work runs on, referenced until the device goes.
+ID3D12CommandQueue* g_queueRef = nullptr;
 ID3D12Fence* g_fence = nullptr;
 uint64_t g_fenceValue = 0;
 struct Cmd {
@@ -577,7 +581,7 @@ ID3D12Device* Device() { return g_dev.load(std::memory_order_acquire); }
 
 void PrewarmText(uint32_t k);
 
-void DropDevice();
+void DropDevice(DWORD waitMs);
 
 // Whether dev is the game's device: the first device seen here that the game's swapchain presents with. Before the first
 // present no device is the game's, so earlier uploads stay as drawn. When the game presents with another device, the
@@ -591,7 +595,7 @@ bool GameDevice(ID3D12Device* dev)
             return true;
         if (sc != dev)
             return false;
-        DropDevice();
+        DropDevice(kDropWaitMs);
         if (Device())
             return Device() == dev;
     }
@@ -2444,7 +2448,7 @@ void TextWork(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t
 }
 
 void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t done);
-void DropDeviceLocked();
+void DropDeviceLocked(DWORD waitMs);
 
 void ExecuteWork(ID3D12CommandQueue* q, ExecuteFn orig)
 {
@@ -2479,8 +2483,14 @@ void ExecuteWork(ID3D12CommandQueue* q, ExecuteFn orig)
     const uint64_t done = g_fence->GetCompletedValue();
     // A removed device reports every fence value as reached.
     if (done == UINT64_MAX && dev->GetDeviceRemovedReason() != S_OK) {
-        DropDeviceLocked();
+        DropDeviceLocked(0);
         return;
+    }
+    if (g_queueRef != q) {
+        q->AddRef();
+        if (g_queueRef)
+            g_queueRef->Release();
+        g_queueRef = q;
     }
     Retire(done);
     SyncLive();
@@ -2603,9 +2613,53 @@ void DetachPageLocked(Page& p)
     p.key = 0;
 }
 
+template <class T>
+void SafeRelease(T*& p)
+{
+    if (p)
+        p->Release();
+    p = nullptr;
+}
+
+// Fence value the old device's queue must pass before the layer lets go of that device; 0 when none is signalled.
+uint64_t g_dropAt = 0;
+
+// Called with g_execLock held. A fence signalled on the queue the layer writes on passes only after every list queued
+// there before it, the game's lists that read layer copies and pages included. Only the call that first signals waits up to
+// ms; later calls only look, so uploads on the new device are not held up. False while that work is still running.
+bool DrainQueueLocked(DWORD ms)
+{
+    if (!g_fence)
+        return true;
+    if (g_dropAt)
+        ms = 0;
+    // Layer work queued after the last signal needs a new one.
+    if (g_queueRef && (!g_dropAt || g_fenceValue > g_dropAt)) {
+        if (FAILED(g_queueRef->Signal(g_fence, g_fenceValue + 1)))
+            return g_fence->GetCompletedValue() == UINT64_MAX;
+        g_dropAt = ++g_fenceValue;
+    } else if (!g_dropAt) {
+        g_dropAt = g_fenceValue;
+    }
+    const uint64_t v = g_dropAt;
+    const ULONGLONG end = GetTickCount64() + ms;
+    for (;;) {
+        if (g_fence->GetCompletedValue() >= v)
+            return true;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= end)
+            return false;
+        // The shared event may still be set from an earlier timed-out wait; only the fence value counts.
+        if (!WaitFence(v, (DWORD)(end - now)))
+            Sleep(1);
+    }
+}
+
 // Called with g_execLock held. D3D12CreateDevice hands back a removed device while any reference to it lives, so every
 // layer object on it goes. Game textures of the old device keep their tags; those find no copy or page any more.
-void DropDeviceLocked()
+// A device that is not removed may still run queued work for waitMs; past that the layer keeps it, swaps nothing, and
+// lets go at a later call once that work is done.
+void DropDeviceLocked(DWORD waitMs)
 {
     ID3D12Device* dev = Device();
     if (!dev)
@@ -2618,22 +2672,30 @@ void DropDeviceLocked()
     }
 #endif
     const bool removed = dev->GetDeviceRemovedReason() != S_OK;
-    if (!removed && g_fence && g_fence->GetCompletedValue() < g_fenceValue && !WaitFence(g_fenceValue, 2000))
-        Log("texswap: layer copies on the old DX12 device were still in use after 2 s; released anyway");
+    if (!removed && !DrainQueueLocked(waitMs)) {
+        if (FirstSighting(Fnv(kFnvOffset, "dx12-drop-busy", 14) + g_devGen.load()))
+            Log("texswap: the old DX12 device's queue is still busy; its layer objects go once that work is done");
+        return;
+    }
+    g_dropAt = 0;
     for (auto& f : g_inflight)
-        f.second->Release();
+        SafeRelease(f.second);
     g_inflight.clear();
     g_inflightCount = 0;
     for (Cmd& c : g_cmds) {
-        c.list->Release();
-        c.alloc->Release();
+        SafeRelease(c.list);
+        SafeRelease(c.alloc);
     }
     g_cmds.clear();
-    g_textOps.clear();
-    g_textOpCount = 0;
     uint32_t copies = 0, pages = 0;
     {
         Excl lk(&g_lock);
+        // Pages only a text op still holds would otherwise be released by their destructor.
+        for (auto& op : g_textOps)
+            for (auto& p : op.pages)
+                DetachPageLocked(*p);
+        g_textOps.clear();
+        g_textOpCount = 0;
         for (auto& w : g_pending)
             if (w.staging)
                 w.staging->Release();
@@ -2643,8 +2705,7 @@ void DropDeviceLocked()
             for (auto& o : *v) {
                 o->active = false;
                 if (o->res) {
-                    o->res->Release();
-                    o->res = nullptr;
+                    SafeRelease(o->res);
                     copies++;
                 }
             }
@@ -2684,17 +2745,15 @@ void DropDeviceLocked()
         g_poolBytes = 0;
         g_hdBytes = 0;
         for (TextSlot& t : g_textSlots) {
-            t.list->Release();
-            t.alloc->Release();
+            SafeRelease(t.list);
+            SafeRelease(t.alloc);
         }
         g_textSlots.clear();
         g_textIdleWork = false;
     }
-    if (g_fence) {
-        g_fence->Release();
-        g_fence = nullptr;
-    }
+    SafeRelease(g_fence);
     g_fenceValue = 0;
+    SafeRelease(g_queueRef);
     g_okQueue = nullptr;
     g_textSeenLook = 0;
     g_textRetry = false;
@@ -2705,10 +2764,10 @@ void DropDeviceLocked()
         removed ? "was removed" : "was replaced", copies, pages);
 }
 
-void DropDevice()
+void DropDevice(DWORD waitMs)
 {
     Excl ex(&g_execLock);
-    DropDeviceLocked();
+    DropDeviceLocked(waitMs);
 }
 
 // ---------------------------------------------------------------- hooks
@@ -2960,11 +3019,11 @@ void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig)
     Run("ExecuteCommandLists", [&] { ExecuteWork(q, orig); });
 }
 
-void DeviceLost()
+void DeviceLost(uint32_t waitMs)
 {
     if (!g_installed.load() || g_failed.load())
         return;
-    Run("device loss", [] { DropDevice(); });
+    Run("device loss", [waitMs] { DropDevice(waitMs); });
 }
 
 #ifdef CG_TEST
@@ -2982,6 +3041,33 @@ bool TestRemoveDevice()
         }
     });
     return done;
+}
+
+ID3D12Fence* g_testGate = nullptr;
+
+bool TestBlockQueue()
+{
+    bool done = false;
+    Run("test queue block", [&] {
+        Excl ex(&g_execLock);
+        ID3D12Device* dev = Device();
+        if (!dev || !g_queueRef || g_testGate)
+            return;
+        if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_testGate))))
+            return;
+        done = SUCCEEDED(g_queueRef->Wait(g_testGate, 1));
+    });
+    return done;
+}
+
+bool TestUnblockQueue()
+{
+    if (!g_testGate)
+        return false;
+    const bool ok = SUCCEEDED(g_testGate->Signal(1));
+    g_testGate->Release();
+    g_testGate = nullptr;
+    return ok;
 }
 #endif
 
