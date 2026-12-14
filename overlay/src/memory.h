@@ -37,6 +37,9 @@ void OnThreadAttach();
 #ifdef CG_TEST
 // Caps the attach queue; 0 sends every new thread to the full pass.
 void TestAttachSlots(uint32_t n);
+// Overrides the Wine check the root handler made at install.
+void TestForceWine(bool on);
+long TestRootHandler(void* exceptionPointers);
 #endif
 // Called once per present: read-region answers are reused within one present only.
 void NewFrame();

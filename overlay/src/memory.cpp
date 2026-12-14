@@ -31,11 +31,15 @@ constexpr uint32_t kSlotCount = 4;
 
 struct SlotState {
     std::atomic<uint64_t> address{0}; // 0 = disarmed
+    // Last address written to the debug registers; kept after disarm, as threads that missed the clear still hit it.
+    std::atomic<uint64_t> drAddress{0};
     std::atomic<uint64_t> hits{0};
     std::atomic<uint64_t> rcx{0}, rdx{0}, r8{0}, r9{0}, rsp{0};
 };
 SlotState g_slots[kSlotCount];
 std::atomic<bool> g_vehInstalled{false};
+// Set before the handler is installed.
+std::atomic<bool> g_underWine{false};
 std::atomic<void*> g_vehHandle{nullptr};
 
 std::mutex g_threadMutex;
@@ -117,16 +121,17 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
     if (info->ExceptionRecord->ExceptionCode != 0x80000004 /* STATUS_SINGLE_STEP */)
         return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT& c = *info->ContextRecord;
-    const uint64_t dr6 = c.Dr6 & 0xF; // B0..B3, the instruction-breakpoint class only; TF (BS) passes through
+    uint64_t dr6 = c.Dr6 & 0xF; // B0..B3, the instruction-breakpoint class only; TF (BS) passes through
+    // Proton-Wine reports hits on threads armed from another thread with Dr6 = 0; a real single-step carries BS.
+    if (!dr6 && !(c.Dr6 & 0x4000) && g_underWine.load(std::memory_order_relaxed)) {
+        for (uint32_t slot = 0; slot < kSlotCount; slot++)
+            if (g_slots[slot].drAddress.load(std::memory_order_relaxed) == c.Rip)
+                dr6 |= 1ull << slot;
+    }
     if (!dr6)
         return EXCEPTION_CONTINUE_SEARCH;
     // Only these breakpoints raise instruction-class single-steps here, so every one is consumed,
     // including hits racing a disarm. An escaped step is an unhandled exception in the game.
-    bool anyArmed = false;
-    for (uint32_t slot = 0; slot < kSlotCount; slot++)
-        anyArmed = anyArmed || g_slots[slot].address.load(std::memory_order_relaxed) > 1;
-    if (!dr6 && !anyArmed)
-        return EXCEPTION_CONTINUE_SEARCH;
     for (uint32_t slot = 0; slot < kSlotCount; slot++) {
         if (!(dr6 & (1ull << slot)))
             continue;
@@ -141,8 +146,7 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
             s.hits.fetch_add(1, std::memory_order_release);
         }
     }
-    if (dr6)
-        c.Dr6 = 0; // bits are clear-on-write
+    c.Dr6 = 0; // bits are clear-on-write
     c.EFlags |= 0x10000; // resume flag: run the watched instruction without re-faulting
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -151,6 +155,7 @@ bool EnsureVeh()
 {
     if (g_vehInstalled.load(std::memory_order_acquire))
         return true;
+    g_underWine.store(RunningUnderWine(), std::memory_order_relaxed);
     void* h = AddVectoredExceptionHandler(1, &RootHandler);
     if (!h)
         return false;
@@ -887,6 +892,7 @@ uint8_t Arm(int32_t slot, uint64_t address)
         std::lock_guard<std::mutex> l(g_threadMutex);
         // Only threads actually set count as armed; Maintain covers the rest.
         std::vector<uint32_t> done;
+        s.drAddress.store(address, std::memory_order_relaxed);
         ApplyToThreads(slot, address, &done);
         s.address.store(address, std::memory_order_release);
         g_armedThreads.insert(done.begin(), done.end());
@@ -947,6 +953,8 @@ void OnThreadAttach()
 
 #ifdef CG_TEST
 void TestAttachSlots(uint32_t n) { g_attachLimit.store(n < kAttachSlots ? n : kAttachSlots, std::memory_order_relaxed); }
+void TestForceWine(bool on) { g_underWine.store(on, std::memory_order_relaxed); }
+long TestRootHandler(void* exceptionPointers) { return RootHandler((PEXCEPTION_POINTERS)exceptionPointers); }
 #endif
 
 void Maintain()
