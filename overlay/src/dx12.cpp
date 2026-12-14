@@ -117,6 +117,8 @@ std::atomic<void*> g_lateQueue{nullptr};
 std::atomic<bool> g_lateSeen{false};
 std::atomic<uint64_t> g_lateAt{0};
 std::atomic<int> g_lateDropped{0};
+// The dummy queue, released once the hooks are in; its freed memory may still hold the queue vtable.
+std::atomic<void*> g_dummyQueue{nullptr};
 
 CreateFactory1Fn g_createFactory1 = nullptr;
 CreateDeviceFn g_createDevice = nullptr;
@@ -1220,7 +1222,8 @@ void TakePending(bool copy)
     }
 }
 
-// GetDesc through the queue's own vtable, as NoteQueue calls it. -1 when the entry is unreadable or the call faulted here.
+// GetDesc through the queue's own vtable, as NoteQueue calls it. Only for a queue the swapchain holds: RunGuarded catches
+// faults in this module only. -1 when the entry is unreadable.
 int QueueType(ReadCache& c, uint64_t obj, uint64_t vptr)
 {
     uint64_t fn = 0;
@@ -1251,12 +1254,15 @@ struct Scan {
     // Known queues of another type; a swapchain presents only on a direct queue.
     void* other[4] = {};
     int others = 0;
+    int descCalls = 0;
 
-    // A word that points at an object whose first entry is a known queue vtable.
+    // A word that points at an object whose first entry is a known queue vtable. Only a hit in the swapchain object itself
+    // is called: one a pointer deeper may be freed memory.
     void Look(uint64_t word, int off, int inner)
     {
         uint64_t vptr = 0;
-        if (!ReadWord(cache, word, &vptr) || !KnownQueueVt(vptr))
+        if ((void*)word == g_dummyQueue.load(std::memory_order_relaxed) || !ReadWord(cache, word, &vptr) ||
+            !KnownQueueVt(vptr))
             return;
         for (int i = 0; i < distinct && i < 4; i++)
             if (hits[i].obj == (void*)word)
@@ -1264,11 +1270,14 @@ struct Scan {
         for (int i = 0; i < others && i < 4; i++)
             if (other[i] == (void*)word)
                 return;
-        if (QueueType(cache, word, vptr) != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            if (others < 4)
-                other[others] = (void*)word;
-            others++;
-            return;
+        if (inner < 0) {
+            descCalls++;
+            if (QueueType(cache, word, vptr) != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                if (others < 4)
+                    other[others] = (void*)word;
+                others++;
+                return;
+            }
         }
         if (distinct < 4)
             hits[distinct] = {(void*)word, off, inner};
@@ -1282,9 +1291,10 @@ void ScanSwapchain(IDXGISwapChain* sc, Scan& s)
     const int n = ReadBlock(s.cache, (uint64_t)sc, outer);
     for (int i = 0; i < n; i++)
         s.Look(outer[i], i * 8, -1);
-    if (s.distinct)
+    if (s.distinct || s.others)
         return;
-    // Not in the object itself: an implementation may keep it in a state object it points to.
+    // Not in the object itself: an implementation may keep it in a state object it points to. Taken only when it is the
+    // one candidate; one that never runs is dropped by LateWatch.
     uint64_t inner[kScanWords];
     for (int i = 0; i < n; i++) {
         if (outer[i] == (uint64_t)sc)
@@ -1318,6 +1328,16 @@ ID3D12CommandQueue* TestPlant(Scan& s)
     if (!s.distinct)
         return nullptr;
     auto* found = static_cast<ID3D12CommandQueue*>(s.hits[0].obj);
+    if (GetEnvironmentVariableW(L"CHAOSGATE_DX12_TEST_LATE_DEEPER", nullptr, 0)) {
+        Scan outer, deeper, dummy;
+        outer.Look((uint64_t)found, 0, -1);
+        deeper.Look((uint64_t)found, 0, 0);
+        void* const dq = g_dummyQueue.load(std::memory_order_relaxed);
+        dummy.Look((uint64_t)dq, 0, 0);
+        Log("dx12: test: found queue outside %d/%d GetDesc, deeper %d/%d GetDesc; dummy queue %p deeper %d/%d GetDesc",
+            outer.distinct, outer.descCalls, deeper.distinct, deeper.descCalls, dq, dummy.distinct, dummy.descCalls);
+        return nullptr;
+    }
     ID3D12CommandQueue* q = nullptr;
     if (GetEnvironmentVariableW(L"CHAOSGATE_DX12_TEST_LATE_DOUBLE", nullptr, 0)) {
         q = TestQueue(found, D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -1349,7 +1369,7 @@ void LateHook(const Scan& s, const char* at)
         // Watched from before the copy, so its first ExecuteCommandLists is seen.
         g_lateSeen.store(false, std::memory_order_relaxed);
         g_lateAt.store(g_presents.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        g_lateQueue.store(h.obj, std::memory_order_relaxed);
+        g_lateQueue.store(h.obj, std::memory_order_release);
         if (!CopyQueueVtable(static_cast<IUnknown*>(h.obj)))
             g_lateQueue.store(nullptr, std::memory_order_relaxed);
         return;
@@ -1368,13 +1388,14 @@ void LateHook(const Scan& s, const char* at)
             snprintf(part, sizeof(part), "%s+0x%X -> +0x%X", i ? ", " : "", s.hits[i].off, s.hits[i].inner);
         strncat(where, part, sizeof(where) - strlen(where) - 1);
     }
-    Log("dx12: late capture at %s: %d different direct queues in the swapchain (%s); nothing hooked", at, s.distinct, where);
+    Log("dx12: late capture at %s: %d different %s in the swapchain (%s); nothing hooked", at, s.distinct,
+        s.hits[0].inner < 0 ? "direct queues" : "queues", where);
 }
 
 // A late-captured queue that never runs a command list is not the one the game renders with.
 void LateWatch()
 {
-    void* q = g_lateQueue.load(std::memory_order_relaxed);
+    void* q = g_lateQueue.load(std::memory_order_acquire);
     if (!q)
         return;
     bool seen = g_lateSeen.load(std::memory_order_relaxed) || g_gameQueue.load(std::memory_order_relaxed) == q;
@@ -1589,6 +1610,8 @@ bool InstallHooks()
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+        if (SUCCEEDED(hr))
+            g_dummyQueue.store(queue, std::memory_order_relaxed);
     }
     if (SUCCEEDED(hr)) {
         DXGI_SWAP_CHAIN_DESC1 sd = {};
