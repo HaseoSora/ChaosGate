@@ -90,6 +90,8 @@ struct Config {
     // Texture pack loads wait this long first; the pack cache holds this many bytes (0 = default).
     uint32_t streamDelayMs = 0;
     size_t streamCacheBytes = 0;
+    // The first streamReadFaults pack reads fail with streamReadFaultError.
+    uint32_t streamReadFaults = 0, streamReadFaultError = 0;
     std::vector<PromoteKey> promote;
 };
 

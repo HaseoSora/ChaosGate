@@ -91,6 +91,12 @@ void ReadConfig()
     us[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_STREAMCACHE", us, 12);
     g_cfg.streamCacheBytes = size_t(wcstoul(us, nullptr, 10)) << 10;
+    // count:error, as 2:121.
+    us[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_STREAMFAULT", us, 12);
+    wchar_t* rest = nullptr;
+    g_cfg.streamReadFaults = (uint32_t)wcstoul(us, &rest, 10);
+    g_cfg.streamReadFaultError = rest && *rest == L':' ? (uint32_t)wcstoul(rest + 1, nullptr, 10) : 0;
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOGPU", v, 4);
     g_cfg.noGpuFirst = v[0] == L'1';
