@@ -94,12 +94,12 @@ internal static unsafe partial class Installer
     {
         CapturingKey = false;
         _minimized = false;
+        ZoomMenuClosed();
     }
 
     private static void DrawWindow()
     {
-        Ui.SetNextWindowSize(new Vector2(880, 580), Cond.FirstUseEver);
-        Ui.SetNextWindowSizeConstraints(new Vector2(640, 380), new Vector2(4000, 4000));
+        PushZoom(ZoomBeforeBegin());
         var open = true;
         // ImGui's rectangular background, border and resting resize grip give way to the drawn plate.
         // Only safe because this window has no scrollbar: ImGui draws one inside Begin, under the plate.
@@ -119,6 +119,12 @@ internal static unsafe partial class Installer
 #endif
             var winPos = Ui.WindowPos;
             var winSize = Ui.WindowSize;
+            // Style sizes pushed before Begin must stay balanced inside the window; only fonts and drawn sizes follow a late change.
+            Ui.Zoom = ZoomAfterBegin(winPos, winSize);
+            // Text drawn without a pushed font uses the default one, which only zooms when pushed at the zoomed size.
+            var baseFont = Ui.Zoom != 1f;
+            if (baseFont)
+                Ui.PushFont(Font.Body, Ui.CalcTextSize("").Y / Style.Scale);
             Plate(winPos, winSize);
             Header(winPos, winSize, ref open);
 #if CHAOSGATE_TEST
@@ -157,8 +163,11 @@ internal static unsafe partial class Installer
 
             if (S.Decorations)
                 Ornaments(winPos, winSize);
+            if (baseFont)
+                Ui.PopFont();
         }
         Ui.End();
+        PopZoom();
         if (!open)
             Native.Api->SetMenuOpen(0);
     }
@@ -166,6 +175,7 @@ internal static unsafe partial class Installer
     // Minimized, the caption strip is a window of its own, so the main window keeps its size, position and saved settings.
     private static void DrawBar()
     {
+        PushZoom(_zoomOn ? _zoom : 1f);
         var k = Ui.Scale;
         var strip = StripHeight * k;
         var width = MathF.Ceiling(StripCut(k) + 6 * k + (_captionWidth > 0 ? _captionWidth : 200 * k) + 18 * k + 2 * CaptionButton * k);
@@ -193,6 +203,7 @@ internal static unsafe partial class Installer
             Shape.Outline(pos, pos + size, StripCut(k), Shape.Cut.TopLeft, Theme.WithAlpha(T.Border, 0.85f), 1f, Shape.WindowInset);
         }
         Ui.End();
+        PopZoom();
         if (!open)
             Native.Api->SetMenuOpen(0);
     }
@@ -414,7 +425,7 @@ internal static unsafe partial class Installer
         Ui.PushFont(Font.Mono, 13f);
         var hint = ToggleHint();
         // One text line plus item spacing and the window's bottom padding.
-        var reserve = Ui.CalcTextSize(hint).Y + 20f;
+        var reserve = Ui.CalcTextSize(hint).Y + 20f * Z;
         var avail = Ui.ContentRegionAvail;
         if (avail.Y > reserve)
             Ui.Dummy(new Vector2(0, avail.Y - reserve));
@@ -500,7 +511,7 @@ internal static unsafe partial class Installer
         var sortLabels = c.Authors > 1 ? SortLabels : SortLabelsNoAuthor;
 
         var reserve = (130 + (showTags ? 150 : 0) + 20) * Ui.Scale;
-        Ui.SetNextItemWidth(Math.Max(160, Ui.ContentRegionAvail.X - reserve));
+        Ui.SetNextItemWidth(Math.Max(160 * Z, Ui.ContentRegionAvail.X - reserve));
         Ui.InputTextWithHint("##search", "Search", ref _search, 64, EscapeClearsAll);
         Ui.SameLine();
         Ui.SetNextItemWidth(130 * Ui.Scale);
@@ -528,7 +539,7 @@ internal static unsafe partial class Installer
             }
             if (_updateAllClicked && c.SkippedTesting > 0)
             {
-                Ui.SameLine(0, 10);
+                Ui.SameLine(0, 10 * Z);
                 Ui.AlignTextToFramePadding();
                 Ui.TextDisabled(c.SkippedTesting == 1 ? "1 testing update skipped" : $"{c.SkippedTesting} testing updates skipped");
             }
@@ -653,7 +664,7 @@ internal static unsafe partial class Installer
         Ui.PushFont(Font.Body, CardTextSize);
         CardIcon(e);
         Heading(m.Name);
-        Ui.SameLine(0, 10);
+        Ui.SameLine(0, 10 * Z);
         Widgets.Badge(status, statusColor);
         OriginBadge(e);
         TestingBadge(e);
@@ -670,7 +681,7 @@ internal static unsafe partial class Installer
             for (var i = 0; i < m.Tags.Length; i++)
             {
                 if (i > 0)
-                    Ui.SameLine(0, 4);
+                    Ui.SameLine(0, 4 * Z);
                 Widgets.Chip(m.Tags[i]);
             }
         }
@@ -800,7 +811,7 @@ internal static unsafe partial class Installer
         Expander(Ui.ItemRectMin, Ui.ItemRectMax, expanded);
         if (expanded)
         {
-            Ui.Indent(8);
+            Ui.Indent(8 * Z);
             var newer = e.UpdateAvailable ? e.Offer : e.UpdateBlocked ? e.Newest : null;
             if (newer is { Changelog.Length: > 0 })
             {
@@ -824,7 +835,7 @@ internal static unsafe partial class Installer
             if (e.Installed != null && Ui.SmallButton("Open folder"))
                 OpenFolder(e.Installed.Directory);
             ReportButton(e);
-            Ui.Unindent(8);
+            Ui.Unindent(8 * Z);
         }
 
         Ui.PopFont();
@@ -835,7 +846,7 @@ internal static unsafe partial class Installer
     private static void Expander(Vector2 min, Vector2 max, bool open)
     {
         var r = 3f * Ui.Scale;
-        var c = new Vector2(min.X + 8f + r * 1.2f, (min.Y + max.Y) * 0.5f);
+        var c = new Vector2(min.X + 8f * Z + r * 1.2f, (min.Y + max.Y) * 0.5f);
         var color = Theme.Mix(T.Text, T.TextDim, 0.5f);
         if (open)
             ChaosGate.Draw.Triangle(c + new Vector2(-r, -r * 0.6f), c + new Vector2(r, -r * 0.6f), c + new Vector2(0, r * 0.9f), color);
@@ -872,7 +883,7 @@ internal static unsafe partial class Installer
         Ui.EndDisabled();
         if (_confirmSave != null)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.AlignTextToFramePadding();
             Ui.TextColored(T.Warn, "Name already exists.");
         }
@@ -957,7 +968,7 @@ internal static unsafe partial class Installer
             _renaming = null;
         if (taken)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.AlignTextToFramePadding();
             Ui.TextColored(T.Warn, "Name taken.");
         }
@@ -969,7 +980,8 @@ internal static unsafe partial class Installer
         var avail = Ui.ContentRegionAvail.X;
         var k = Ui.Scale;
         var w = 196f * k;
-        var perRow = Math.Max(1, (int)((avail + 8) / (w + 8)));
+        var gap = 8f * Z;
+        var perRow = Math.Max(1, (int)((avail + gap) / (w + gap)));
         var customBg = FrameworkSettings.Colour(S.CustomBg) ?? T.Bg;
         var customAccent = FrameworkSettings.Colour(S.CustomAccent) ?? T.Accent;
         var cards = Presets.All.Append(Presets.Custom(customBg, customAccent)).ToArray();
@@ -977,7 +989,7 @@ internal static unsafe partial class Installer
         {
             var p = cards[i];
             if (i % perRow != 0)
-                Ui.SameLine(0, 8);
+                Ui.SameLine(0, gap);
             var selected = p.Name.Equals(S.Theme, StringComparison.OrdinalIgnoreCase);
             if (Ui.Selectable($"##theme{p.Name}", selected, SelectableFlags.None, new Vector2(w, 52 * k)) && !selected)
             {
@@ -1049,6 +1061,8 @@ internal static unsafe partial class Installer
         if (Ui.Checkbox("Ornaments", ref deco)) { S.Decorations = deco; changed = true; }
         var fadeOn = S.FadeWhileAdjusting;
         if (Ui.Checkbox("Fade while adjusting", ref fadeOn)) { S.FadeWhileAdjusting = fadeOn; changed = true; }
+        var scaleWindow = S.ScaleWindow;
+        if (Ui.Checkbox("Scale with window", ref scaleWindow)) { S.ScaleWithWindow = scaleWindow; changed = true; }
         var compact = S.CompactCards;
         if (Ui.Checkbox("Hide plugin descriptions", ref compact)) { S.CompactCards = compact; changed = true; }
         Ui.Spacing();
@@ -1095,7 +1109,7 @@ internal static unsafe partial class Installer
         {
             var (tab, label) = Tabs[i];
             if (i > 0)
-                Ui.SameLine(0, 4);
+                Ui.SameLine(0, 4 * Z);
             Ui.PushFont(Font.Display, TabTextSize);
             var w = Ui.CalcTextSize(label).X + 28 * k;
             var selected = _tab == tab;
@@ -1360,23 +1374,25 @@ internal static class Widgets
     public static void Badge(string text, Vector4 color)
     {
         Ui.PushFont(Font.Mono, 12f);
-        var size = Ui.CalcTextSize(text) + new Vector2(12, 4);
-        var p = Ui.CursorScreenPos + new Vector2(0, 3);
+        var z = Ui.Zoom;
+        var size = Ui.CalcTextSize(text) + new Vector2(12, 4) * z;
+        var p = Ui.CursorScreenPos + new Vector2(0, 3) * z;
         Draw.RectFilled(p, p + size, Theme.WithAlpha(color, 0.16f));
         Draw.Rect(p, p + size, Theme.WithAlpha(color, 0.85f));
-        Draw.Text(p + new Vector2(6, 2), color, text, Font.Mono);
-        Ui.Dummy(size + new Vector2(0, 3));
+        Draw.Text(p + new Vector2(6, 2) * z, color, text, Font.Mono);
+        Ui.Dummy(size + new Vector2(0, 3) * z);
         Ui.PopFont();
     }
 
     public static void Chip(string text)
     {
         Ui.PushFont(Font.Mono, 12f);
-        var size = Ui.CalcTextSize(text) + new Vector2(10, 4);
+        var z = Ui.Zoom;
+        var size = Ui.CalcTextSize(text) + new Vector2(10, 4) * z;
         var p = Ui.CursorScreenPos;
         var t = Theme.Current;
         Draw.RectFilled(p, p + size, Theme.WithAlpha(t.Accent2, 0.10f));
-        Draw.Text(p + new Vector2(5, 2), Theme.Mix(t.Accent2, t.Text, 0.7f), text, Font.Mono);
+        Draw.Text(p + new Vector2(5, 2) * z, Theme.Mix(t.Accent2, t.Text, 0.7f), text, Font.Mono);
         Ui.Dummy(size);
         Ui.PopFont();
     }

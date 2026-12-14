@@ -468,7 +468,7 @@ public static unsafe class Ui
     public static void EndTooltip() => A->EndTooltip();
 
     /// <summary>Size 0 keeps the current size.</summary>
-    public static void PushFont(Font font, float size = 0f) => A->PushFont((int)font, size);
+    public static void PushFont(Font font, float size = 0f) => A->PushFont((int)font, size * Zoom);
     public static void PopFont() => A->PopFont();
 
     public static bool ColorEdit(string label, ref Vector4 color, bool alpha = false)
@@ -480,8 +480,11 @@ public static unsafe class Ui
         return r;
     }
 
-    // Same factor the "Text and UI size" setting applies to fonts.
-    internal static float Scale => Style.Scale;
+    // Same factor the "Text and UI size" setting applies to fonts, times the manager's zoom while it draws.
+    internal static float Scale => Style.Scale * Zoom;
+
+    // Set only around the manager's own window; plugin code never runs inside it.
+    internal static float Zoom = 1f;
 
     public static bool ToggleButton(string label, ref bool value)
     {

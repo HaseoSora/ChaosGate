@@ -176,6 +176,7 @@ internal static unsafe class Host
             Log("installer: " + ex);
         }
         ChaosGate.Draw.Fade = 1f;
+        Ui.Zoom = 1f;
         if (Native.Api->UiRecover() != 0)
             Log("installer: unbalanced ImGui stack recovered");
         t = Perf.Now;
