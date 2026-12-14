@@ -16,6 +16,7 @@
 #include "overlay.h"
 #include "perf.h"
 #include "renderer.h"
+#include "safemem.h"
 #include "texswap_dx12.h"
 #include "textures_dx12.h"
 #ifdef CG_EXT
@@ -42,10 +43,17 @@ constexpr int kVtResizeBuffers1 = 39; // IDXGISwapChain3::ResizeBuffers1
 constexpr int kVtExecute = 10;        // ID3D12CommandQueue::ExecuteCommandLists
 constexpr int kVtCreateSc = 10;       // IDXGIFactory::CreateSwapChain
 constexpr int kVtCreateScHwnd = 15;   // IDXGIFactory2::CreateSwapChainForHwnd
-// Vtable copy for a queue whose vtable cannot be written: the implementation's own virtuals follow the COM entries, and
-// RTTI reads the two entries before them.
-constexpr int kVtPrefix = 2;
+// Vtable copy for a queue whose vtable cannot be written: the implementation's own virtuals follow the COM entries. The
+// entries before it are copied too: offset-to-top and type info, and with virtual bases their vbase and vcall offsets.
+constexpr int kVtPrefixMax = 16;
+constexpr int kVtPrefixMin = 2;
 constexpr int kQueueVtCopy = 256;
+// Late capture reads this much of the swapchain object, and of each object it points to when the first read finds none.
+constexpr int kScanBytes = 0x200;
+constexpr int kScanWords = kScanBytes / 8;
+constexpr int kKnownVts = 4;
+constexpr int kMaxScans = 4;
+constexpr int kPending = 4;
 
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
@@ -73,6 +81,7 @@ constexpr const char* kLayerName = "VK_LAYER_CHAOSGATE_overlay";
 struct VSlot {
     const char* name = "";
     void** slot = nullptr;
+    void* hook = nullptr;
     void* volatile orig = nullptr;
     bool active = false;
     bool protectFailed = false;
@@ -85,6 +94,19 @@ VSlot g_present, g_present1, g_resize, g_resize1, g_execute, g_createSc, g_creat
 // a swapchain with is pointed at a copy of its vtable instead.
 std::atomic<bool> g_queueCopies{false};
 std::atomic<int> g_queueCopied{0};
+// Original queue vtables: the dummy queue's and those of queues copied since.
+std::atomic<void**> g_queueVts[kKnownVts] = {};
+// The factory hooks go in before the dummy device. Queues the game makes swapchains with until the ExecuteCommandLists
+// original is known are kept here with a reference.
+SRWLOCK g_pendingLock = SRWLOCK_INIT;
+IUnknown* g_pending[kPending] = {};
+int g_pendingCount = 0;
+bool g_factoryReady = false;
+thread_local bool t_dummy = false;
+SRWLOCK g_scanLock = SRWLOCK_INIT;
+std::atomic<void*> g_lastScanned{nullptr};
+void* g_scanned[kMaxScans] = {};
+int g_scans = 0;
 
 CreateFactory1Fn g_createFactory1 = nullptr;
 CreateDeviceFn g_createDevice = nullptr;
@@ -165,6 +187,7 @@ bool Patch(VSlot& s, const char* name, void** slot, void* hook)
 {
     s.name = name;
     s.slot = slot;
+    s.hook = hook;
     void* cur = *slot;
     if (cur == hook) {
         Log("dx12: hook %s already ours, skipped", name);
@@ -194,6 +217,19 @@ bool Patch(VSlot& s, const char* name, void** slot, void* hook)
     }
     s.active = true;
     return true;
+}
+
+// Puts the original back while the entry is still ours; a hook placed on top of ours keeps calling through it.
+void Unpatch(VSlot& s)
+{
+    if (!s.active)
+        return;
+    DWORD old = 0, tmp = 0;
+    if (!VirtualProtect(s.slot, sizeof(void*), PAGE_READWRITE, &old))
+        return;
+    if (InterlockedCompareExchangePointer(s.slot, s.orig, s.hook) == s.hook)
+        s.active = false;
+    VirtualProtect(s.slot, sizeof(void*), old, &tmp);
 }
 
 const char* DetourHint(const void* fn)
@@ -811,8 +847,12 @@ void Render(IDXGISwapChain* sc)
         CheckRemoved("overlay frame");
 }
 
+void LateCapture(IDXGISwapChain* sc, const char* at);
+void ResizeQueues(UINT count, IUnknown* const* queues);
+
 void OnPresent(IDXGISwapChain* sc, const char* via)
 {
+    LateCapture(sc, via);
     stats.presents++;
     perf::MinuteTick();
     memory::NewFrame();
@@ -895,7 +935,11 @@ HRESULT STDMETHODCALLTYPE HkResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w
         Guard("ResizeBuffers", [sc] { BeforeResize(sc); });
     const HRESULT hr = orig(sc, count, w, h, fmt, flags);
     if (!g_disabled.load())
-        Guard("ResizeBuffers result", [=] { AfterResize(sc, "ResizeBuffers", hr, count, w, h, fmt, flags); });
+        Guard("ResizeBuffers result", [=] {
+            AfterResize(sc, "ResizeBuffers", hr, count, w, h, fmt, flags);
+            if (SUCCEEDED(hr))
+                LateCapture(sc, "ResizeBuffers");
+        });
     return hr;
 }
 
@@ -907,7 +951,13 @@ HRESULT STDMETHODCALLTYPE HkResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT
         Guard("ResizeBuffers1", [sc] { BeforeResize(sc); });
     const HRESULT hr = orig(sc, count, w, h, fmt, flags, masks, queues);
     if (!g_disabled.load())
-        Guard("ResizeBuffers1 result", [=] { AfterResize(sc, "ResizeBuffers1", hr, count, w, h, fmt, flags); });
+        Guard("ResizeBuffers1 result", [=] {
+            AfterResize(sc, "ResizeBuffers1", hr, count, w, h, fmt, flags);
+            if (SUCCEEDED(hr)) {
+                ResizeQueues(count, queues);
+                LateCapture(sc, "ResizeBuffers1");
+            }
+        });
     return hr;
 }
 
@@ -975,6 +1025,27 @@ void STDMETHODCALLTYPE HkExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandLis
         });
 }
 
+bool KnownQueueVt(uint64_t v)
+{
+    for (auto& k : g_queueVts)
+        if (v && (uint64_t)k.load(std::memory_order_acquire) == v)
+            return true;
+    return false;
+}
+
+void AddQueueVt(void** vt)
+{
+    for (auto& k : g_queueVts) {
+        void** cur = k.load(std::memory_order_acquire);
+        if (cur == vt)
+            return;
+        if (!cur && k.compare_exchange_strong(cur, vt))
+            return;
+        if (cur == vt)
+            return;
+    }
+}
+
 // The queue object stays writable where its vtable is not. Plain loads only: QueryInterface can deadlock on D3DMetal.
 // The copy is never freed: the game calls through it for the queue's lifetime.
 void CopyQueueVtable(IUnknown* obj)
@@ -983,7 +1054,7 @@ void CopyQueueVtable(IUnknown* obj)
         return;
     void*** at = reinterpret_cast<void***>(obj);
     void** vt = *at;
-    if (IsBadReadPtr(vt - kVtPrefix, sizeof(void*) * (kVtPrefix + kVtExecute + 1))) {
+    if (IsBadReadPtr(vt - kVtPrefixMin, sizeof(void*) * (kVtPrefixMin + kVtExecute + 1))) {
         Log("dx12: swapchain made with %p, whose vtable %p cannot be read; left alone", (void*)obj, (void*)vt);
         return;
     }
@@ -994,21 +1065,213 @@ void CopyQueueVtable(IUnknown* obj)
             (void*)obj, vt[kVtExecute], g_execute.orig);
         return;
     }
+    const int prefix = IsBadReadPtr(vt - kVtPrefixMax, sizeof(void*) * kVtPrefixMax) ? kVtPrefixMin : kVtPrefixMax;
     int n = kVtExecute + 1;
     while (n < kQueueVtCopy && !IsBadReadPtr(vt + n, sizeof(void*)))
         n++;
-    void** block = new (std::nothrow) void*[kVtPrefix + n];
+    void** block = new (std::nothrow) void*[prefix + n];
     if (!block)
         return;
-    memcpy(block, vt - kVtPrefix, sizeof(void*) * (kVtPrefix + n));
-    void** copy = block + kVtPrefix;
+    memcpy(block, vt - prefix, sizeof(void*) * (prefix + n));
+    void** copy = block + prefix;
     copy[kVtExecute] = (void*)&HkExecute;
     if (InterlockedCompareExchangePointer(reinterpret_cast<void* volatile*>(at), copy, vt) != vt) {
         delete[] block;
         return;
     }
+    AddQueueVt(vt);
     g_queueCopied.fetch_add(1, std::memory_order_relaxed);
-    Log("dx12: queue %p hooked through a copy of its vtable (%d entries)", (void*)obj, n);
+    Log("dx12: queue %p hooked through a copy of its vtable (%d entries, %d before it)", (void*)obj, n, prefix);
+}
+
+// A swapchain's queue, seen by the factory hooks. Until the hooks are complete it is kept for later.
+void OnFactoryQueue(IUnknown* dev)
+{
+    if (!dev || t_dummy || g_disabled.load(std::memory_order_relaxed))
+        return;
+    AcquireSRWLockExclusive(&g_pendingLock);
+    const bool ready = g_factoryReady;
+    bool kept = false;
+    if (!ready && g_pendingCount < kPending) {
+        dev->AddRef();
+        g_pending[g_pendingCount++] = dev;
+        kept = true;
+    }
+    ReleaseSRWLockExclusive(&g_pendingLock);
+    if (ready)
+        CopyQueueVtable(dev);
+    else
+        Log(kept ? "dx12: a swapchain was made while the hooks went in; its queue is kept until they are in"
+                 : "dx12: a swapchain was made while the hooks went in; too many, its queue is left to late capture");
+}
+
+void TakePending(bool copy)
+{
+    IUnknown* list[kPending] = {};
+    AcquireSRWLockExclusive(&g_pendingLock);
+    g_factoryReady = true;
+    const int n = g_pendingCount;
+    for (int i = 0; i < n; i++)
+        list[i] = g_pending[i];
+    g_pendingCount = 0;
+    ReleaseSRWLockExclusive(&g_pendingLock);
+    for (int i = 0; i < n; i++) {
+        if (copy)
+            CopyQueueVtable(list[i]);
+        list[i]->Release();
+    }
+}
+
+// Committed pages marked guard or no-access are never touched: reading a stack guard page would use it up. Anything else
+// is read under SEH, since memory mapped outside Wine's view is not reported as committed.
+struct ReadCache {
+    struct Region {
+        uint64_t start = 0, end = 0;
+        bool ok = false;
+    } r[16];
+    int next = 0;
+};
+
+bool ReadWord(ReadCache& c, uint64_t a, uint64_t* out)
+{
+    if (a < 0x10000 || a > 0x7FFFFFFEFFFFull || (a & 7))
+        return false;
+    bool ok = false, cached = false;
+    for (const auto& r : c.r)
+        if (a >= r.start && a < r.end) {
+            ok = r.ok;
+            cached = true;
+            break;
+        }
+    if (!cached) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery((LPCVOID)a, &mbi, sizeof(mbi)))
+            return false;
+        ok = !(mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)));
+        c.r[c.next++ % 16] = {(uint64_t)mbi.BaseAddress, (uint64_t)mbi.BaseAddress + mbi.RegionSize, ok};
+    }
+    return ok && safemem::Copy(out, (const void*)a, sizeof(*out));
+}
+
+int ReadBlock(ReadCache& c, uint64_t base, uint64_t* w)
+{
+    int n = 0;
+    while (n < kScanWords && ReadWord(c, base + (uint64_t)n * 8, &w[n]))
+        n++;
+    return n;
+}
+
+struct ScanHit {
+    void* obj;
+    int off;
+    int inner; // -1 when the pointer is in the swapchain object itself
+};
+
+struct Scan {
+    ReadCache cache;
+    ScanHit hits[4];
+    int distinct = 0;
+
+    // A word that points at an object whose first entry is a known queue vtable.
+    void Look(uint64_t word, int off, int inner)
+    {
+        uint64_t vptr = 0;
+        if (!ReadWord(cache, word, &vptr) || !KnownQueueVt(vptr))
+            return;
+        for (int i = 0; i < distinct && i < 4; i++)
+            if (hits[i].obj == (void*)word)
+                return;
+        if (distinct < 4)
+            hits[distinct] = {(void*)word, off, inner};
+        distinct++;
+    }
+};
+
+#ifdef CG_TEST
+// Harness control for the refusal: a second queue-like object, offered where the first one was found.
+void* g_testFake[2] = {};
+#endif
+
+void ScanSwapchain(IDXGISwapChain* sc, Scan& s)
+{
+    uint64_t outer[kScanWords];
+    const int n = ReadBlock(s.cache, (uint64_t)sc, outer);
+    for (int i = 0; i < n; i++)
+        s.Look(outer[i], i * 8, -1);
+    if (s.distinct)
+        return;
+    // Not in the object itself: an implementation may keep it in a state object it points to.
+    uint64_t inner[kScanWords];
+    for (int i = 0; i < n; i++) {
+        if (outer[i] == (uint64_t)sc)
+            continue;
+        const int m = ReadBlock(s.cache, outer[i], inner);
+        for (int j = 0; j < m; j++)
+            s.Look(inner[j], i * 8, j * 8);
+    }
+}
+
+// The game's swapchain existed before the factory hooks: its queue is looked for in the swapchain object, by vtable.
+void LateCapture(IDXGISwapChain* sc, const char* at)
+{
+    if (!g_queueCopies.load(std::memory_order_acquire) || g_queueCopied.load(std::memory_order_relaxed) ||
+        g_lastScanned.load(std::memory_order_relaxed) == sc || !g_execute.orig)
+        return;
+    AcquireSRWLockExclusive(&g_scanLock);
+    bool seen = g_scans >= kMaxScans;
+    for (int i = 0; i < g_scans && !seen; i++)
+        seen = g_scanned[i] == sc;
+    if (!seen)
+        g_scanned[g_scans++] = sc;
+    g_lastScanned.store(sc, std::memory_order_relaxed);
+    ReleaseSRWLockExclusive(&g_scanLock);
+    if (seen || g_queueCopied.load(std::memory_order_relaxed))
+        return;
+    Scan s;
+    ScanSwapchain(sc, s);
+#ifdef CG_TEST
+    if (s.distinct && GetEnvironmentVariableW(L"CHAOSGATE_DX12_TEST_LATE_DOUBLE", nullptr, 0)) {
+        g_testFake[0] = (void*)g_queueVts[0].load();
+        s.Look((uint64_t)&g_testFake[0], kScanBytes - 8, s.hits[0].inner < 0 ? -1 : kScanBytes - 8);
+    }
+#endif
+    if (s.distinct == 1) {
+        const ScanHit& h = s.hits[0];
+        if (h.inner < 0)
+            Log("dx12: late capture at %s: queue %p found at swapchain+0x%X", at, h.obj, h.off);
+        else
+            Log("dx12: late capture at %s: queue %p found at swapchain+0x%X -> +0x%X", at, h.obj, h.off, h.inner);
+        CopyQueueVtable(static_cast<IUnknown*>(h.obj));
+        return;
+    }
+    if (!s.distinct) {
+        Log("dx12: late capture at %s: no queue in the swapchain's first 0x%X bytes or one pointer deeper; nothing hooked", at,
+            kScanBytes);
+        return;
+    }
+    char where[96] = "";
+    for (int i = 0; i < s.distinct && i < 4; i++) {
+        char part[24];
+        if (s.hits[i].inner < 0)
+            snprintf(part, sizeof(part), "%s+0x%X", i ? ", " : "", s.hits[i].off);
+        else
+            snprintf(part, sizeof(part), "%s+0x%X -> +0x%X", i ? ", " : "", s.hits[i].off, s.hits[i].inner);
+        strncat(where, part, sizeof(where) - strlen(where) - 1);
+    }
+    Log("dx12: late capture at %s: %d different queues in the swapchain (%s); nothing hooked", at, s.distinct, where);
+}
+
+void ResizeQueues(UINT count, IUnknown* const* queues)
+{
+    if (!queues || !g_queueCopies.load(std::memory_order_acquire) || !g_execute.orig)
+        return;
+    ReadCache c;
+    const UINT n = count ? (count < DXGI_MAX_SWAP_CHAIN_BUFFERS ? count : DXGI_MAX_SWAP_CHAIN_BUFFERS) : 1;
+    for (UINT i = 0; i < n; i++) {
+        uint64_t q = 0, vptr = 0;
+        if (ReadWord(c, (uint64_t)&queues[i], &q) && ReadWord(c, q, &vptr) && KnownQueueVt(vptr))
+            CopyQueueVtable(reinterpret_cast<IUnknown*>(q));
+    }
 }
 
 // The copy is made after the original call: the implementation may check the queue's vtable while it builds the swapchain.
@@ -1016,7 +1279,7 @@ HRESULT STDMETHODCALLTYPE HkCreateSc(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_C
 {
     const HRESULT hr = ((CreateScFn)g_createSc.orig)(f, dev, d, out);
     if (SUCCEEDED(hr))
-        Guard("CreateSwapChain", [dev] { CopyQueueVtable(dev); });
+        Guard("CreateSwapChain", [dev] { OnFactoryQueue(dev); });
     return hr;
 }
 
@@ -1025,7 +1288,7 @@ HRESULT STDMETHODCALLTYPE HkCreateScHwnd(IDXGIFactory2* f, IUnknown* dev, HWND h
 {
     const HRESULT hr = ((CreateScHwndFn)g_createScHwnd.orig)(f, dev, hw, d, fs, o, out);
     if (SUCCEEDED(hr))
-        Guard("CreateSwapChainForHwnd", [dev] { CopyQueueVtable(dev); });
+        Guard("CreateSwapChainForHwnd", [dev] { OnFactoryQueue(dev); });
     return hr;
 }
 
@@ -1117,8 +1380,20 @@ bool InstallHooks()
     void** qVt = nullptr;
     void** fVt = nullptr;
     bool warp = false;
+    bool c = false, ch = false;
     HRESULT hr = g_createFactory1(IID_PPV_ARGS(&factory));
     if (SUCCEEDED(hr)) {
+        // In before the dummy device, which is slow to make on D3DMetal: a swapchain the game makes meanwhile is seen.
+        fVt = *reinterpret_cast<void***>(factory);
+        c = Patch(g_createSc, "CreateSwapChain", &fVt[kVtCreateSc], (void*)&HkCreateSc);
+        ch = Patch(g_createScHwnd, "CreateSwapChainForHwnd", &fVt[kVtCreateScHwnd], (void*)&HkCreateScHwnd);
+#ifdef CG_TEST
+        wchar_t ms[16] = L"";
+        const DWORD len = GetEnvironmentVariableW(L"CHAOSGATE_DX12_TEST_DUMMYDELAY", ms, 16);
+        if (len > 0 && len < 16)
+            Sleep((DWORD)_wtoi(ms));
+#endif
+        t_dummy = true;
         hr = g_createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
         if (FAILED(hr)) {
             IDXGIAdapter* w = nullptr;
@@ -1146,10 +1421,10 @@ bool InstallHooks()
         sd.Scaling = DXGI_SCALING_STRETCH;
         hr = factory->CreateSwapChainForHwnd(queue, hw, &sd, nullptr, nullptr, &sc1);
     }
+    t_dummy = false;
     if (SUCCEEDED(hr)) {
         scVt = *reinterpret_cast<void***>(sc1);
         qVt = *reinterpret_cast<void***>(queue);
-        fVt = *reinterpret_cast<void***>(factory);
         if (SUCCEEDED(sc1->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3)
             sc3Vt = *reinterpret_cast<void***>(sc3);
     } else {
@@ -1168,8 +1443,12 @@ bool InstallHooks()
     SafeRelease(factory);
     DestroyWindow(hw);
     UnregisterClassW(wc.lpszClassName, g_self);
-    if (!scVt || !qVt)
+    if (!scVt || !qVt) {
+        Unpatch(g_createSc);
+        Unpatch(g_createScHwnd);
+        TakePending(false);
         return false;
+    }
     if (warp)
         Log("dx12: dummy device used WARP (no hardware D3D12 device on the default adapter)");
     if (sc3Vt && sc3Vt != scVt) {
@@ -1185,12 +1464,17 @@ bool InstallHooks()
     bool e = Patch(g_execute, "ExecuteCommandLists", &qVt[kVtExecute], (void*)&HkExecute);
     if (!e && g_execute.protectFailed) {
         g_execute.orig = qVt[kVtExecute];
+        AddQueueVt(qVt);
         g_queueCopies.store(true, std::memory_order_release);
-        const bool c = Patch(g_createSc, "CreateSwapChain", &fVt[kVtCreateSc], (void*)&HkCreateSc);
-        const bool ch = Patch(g_createScHwnd, "CreateSwapChainForHwnd", &fVt[kVtCreateScHwnd], (void*)&HkCreateScHwnd);
         e = c && ch;
         Log("dx12: ExecuteCommandLists is hooked per queue through a vtable copy, made when the game creates its swapchain "
-            "(CreateSwapChain %s, CreateSwapChainForHwnd %s)", c ? "ok" : "FAILED", ch ? "ok" : "FAILED");
+            "(CreateSwapChain %s, CreateSwapChainForHwnd %s); a swapchain made before is searched at its first Present",
+            c ? "ok" : "FAILED", ch ? "ok" : "FAILED");
+        TakePending(true);
+    } else {
+        Unpatch(g_createSc);
+        Unpatch(g_createScHwnd);
+        TakePending(false);
     }
     const bool r = Patch(g_resize, "ResizeBuffers", &scVt[kVtResizeBuffers], (void*)&HkResizeBuffers);
     const bool r1 = sc3Vt && Patch(g_resize1, "ResizeBuffers1", &scVt[kVtResizeBuffers1], (void*)&HkResizeBuffers1);
@@ -1249,8 +1533,8 @@ DWORD WINAPI InitThread(void*)
     if (g_disabled.load())
         return 0;
     if (g_queueCopies.load() && g_queueCopied.load() == 0)
-        Log("dx12: after 30 s: no queue hooked through a vtable copy; the game made its swapchain before the overlay loaded, "
-            "or through CreateSwapChainForCoreWindow/ForComposition");
+        Log("dx12: after 30 s: no queue hooked through a vtable copy; late capture found none (see above), or the game made "
+            "its swapchain through CreateSwapChainForCoreWindow/ForComposition");
     if (g_presents.load() == 0) {
         if (g_executes.load() > 0)
             Log("dx12: after 30 s: D3D12 work seen but no Present reached the hook (swapchain made by another layer?)");

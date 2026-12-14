@@ -22,6 +22,7 @@ internal static class Program
     private static readonly TimeSpan FindTimeout = TimeSpan.FromMinutes(4);
     // The window shows before the renderer is up; a short pause keeps the hook setup off its device creation.
     private static readonly TimeSpan SettleDelay = TimeSpan.FromMilliseconds(500);
+    private const int FindPollMs = 100, EarlyPollMs = 10;
     private const uint LoadTimeoutMs = 15000;
     private const int ReadyTimeoutMs = 10000;
 
@@ -74,6 +75,10 @@ internal static class Program
             return Fail("The DX12 overlay needs 64-bit Windows.", "loader is not a 64-bit process");
 
         var root = Path.GetFullPath(data).TrimEnd('\\') + "\\";
+        // On macOS (D3DMetal) the overlay's swapchain hooks must be in before the game makes its swapchain.
+        var early = EarlyInjection(out var earlyWhy);
+        if (early)
+            Console.WriteLine("LOG dx12 overlay: early injection (" + earlyWhy + ")");
         var by = DateTime.UtcNow + FindTimeout;
         Process game = null;
         while (game == null)
@@ -84,11 +89,12 @@ internal static class Program
                 return Fail("The game closed before the overlay loaded.", "client exited before its window appeared");
             game = Pick(root, names, pid, since);
             if (game == null)
-                Thread.Sleep(100);
+                Thread.Sleep(early ? EarlyPollMs : FindPollMs);
         }
         using (game)
         {
-            Thread.Sleep(SettleDelay);
+            if (!early)
+                Thread.Sleep(SettleDelay);
             if (Exited(game.Id))
                 return Fail("The game closed before the overlay loaded.", "client exited before injection");
             // The renderer can be changed in the official launcher after ChaosGate's Play.
@@ -98,6 +104,34 @@ internal static class Program
                             $"renderer is '{backend}' at game start, not dx12; not loaded", Inactive);
             return Inject(game.Id, dll);
         }
+    }
+
+    // CHAOSGATE_DX12_EARLY=on|off|auto; auto means only on a macOS host.
+    private static bool EarlyInjection(out string why)
+    {
+        var mode = (Environment.GetEnvironmentVariable("CHAOSGATE_DX12_EARLY") ?? "").Trim().ToLowerInvariant();
+        why = "CHAOSGATE_DX12_EARLY=" + mode;
+        if (mode == "on")
+            return true;
+        if (mode == "off")
+            return false;
+        why = "macOS host";
+        return HostSystem() == "Darwin";
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void WineHostVersion(out IntPtr sysname, out IntPtr release);
+
+    // Wine's host kernel name, null on Windows.
+    private static string HostSystem()
+    {
+        var ntdll = GetModuleHandleW("ntdll.dll");
+        var fn = ntdll == IntPtr.Zero ? IntPtr.Zero : GetProcAddress(ntdll, "wine_get_host_version");
+        if (fn == IntPtr.Zero)
+            return null;
+        var get = (WineHostVersion)Marshal.GetDelegateForFunctionPointer(fn, typeof(WineHostVersion));
+        get(out var sysname, out _);
+        return sysname == IntPtr.Zero ? null : Marshal.PtrToStringAnsi(sysname);
     }
 
     // null when the file cannot be read; the loader then injects as it does without --settings.
