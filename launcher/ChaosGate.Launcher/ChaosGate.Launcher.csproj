@@ -70,7 +70,7 @@
   <!-- Khronos Vulkan loader for Wine prefixes on Linux (WineMode.cs). -->
   <Target Name="CopyWineLoader" AfterTargets="Build;Publish">
     <ItemGroup>
-      <WineLoaderFiles Include="..\..\third_party\vulkan-loader\vulkan-1.dll;..\..\third_party\vulkan-loader\LICENSE.txt;..\..\third_party\vulkan-loader\README.txt" />
+      <WineLoaderFiles Include="..\..\third_party\vulkan-loader\vulkan-1.dll;..\..\third_party\vulkan-loader\LICENSE.txt;..\..\third_party\vulkan-loader\README.txt;..\..\third_party\vulkan-loader\VulkanRT-License.txt" />
     </ItemGroup>
     <Copy SourceFiles="@(WineLoaderFiles)" DestinationFolder="$(OutDir)wine" SkipUnchangedFiles="true" />
     <Copy Condition="'$(PublishDir)' != ''" SourceFiles="@(WineLoaderFiles)" DestinationFolder="$(PublishDir)wine" SkipUnchangedFiles="true" />
