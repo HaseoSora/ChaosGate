@@ -122,6 +122,7 @@ struct Entry {
     uint32_t id = 0;
     Key key{};
     uint32_t artW = 0, artH = 0, scale = 1;
+    uint32_t streamPack = 0;
     std::vector<uint8_t> rgba;
     std::string name;
     bool enabled = true;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <list>
 #include <unordered_set>
 
 namespace cg::texswap::core {
@@ -13,22 +14,28 @@ constexpr uint64_t kMaxFileBytes = uint64_t(32) << 30;
 
 struct Row {
     StreamTexture atlas;
-    uint32_t id = 0;
+    Entry entry;
 };
 
 struct Pack {
-    uint32_t handle = 0, maxScale = 1;
+    uint32_t handle = 0;
     HANDLE file = INVALID_HANDLE_VALUE;
     std::unordered_multimap<uint64_t, Row> rows;
     std::unordered_set<uint64_t> sizes;
     ~Pack() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
 };
 
-std::vector<std::unique_ptr<Pack>> g_packs;
+std::vector<std::shared_ptr<Pack>> g_packs;
 std::atomic<uint32_t> g_packCount{0};
 uint32_t g_nextHandle = 1, g_nextRow = 1;
-Entry g_scratch;
-std::vector<uint8_t> g_source;
+constexpr size_t kCacheBytes = size_t(64) << 20;
+struct CachedArt {
+    uint32_t id, pack;
+    std::shared_ptr<const std::vector<uint8_t>> pixels;
+};
+std::mutex g_cacheLock;
+std::list<CachedArt> g_cache; // Most recently used first.
+size_t g_cachedBytes = 0;
 
 uint64_t SizeKey(uint32_t width, uint32_t height) {
     return (uint64_t(width) << 32) | height;
@@ -89,7 +96,7 @@ uint32_t OpenStreamPack(const wchar_t* path, const StreamTexture* rows, uint32_t
         return 0;
 
     try {
-        auto pack = std::make_unique<Pack>();
+        auto pack = std::make_shared<Pack>();
         pack->file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (pack->file == INVALID_HANDLE_VALUE)
             return 0;
@@ -114,10 +121,18 @@ uint32_t OpenStreamPack(const wchar_t* path, const StreamTexture* rows, uint32_t
         std::unique_lock<std::mutex> lock(g_regLock, std::defer_lock);
         if (!LockRegistry(lock) || g_packs.size() >= kMaxPacks || !g_nextHandle || g_nextRow > kStreamIdBit - count)
             return 0;
-        for (auto& item : pack->rows)
-            item.second.id = g_nextRow++;
         pack->handle = g_nextHandle++;
-        pack->maxScale = maxScale;
+        for (auto& item : pack->rows) {
+            const auto& row = item.second.atlas;
+            auto& entry = item.second.entry;
+            entry.id = kStreamIdBit | g_nextRow++;
+            entry.streamPack = pack->handle;
+            entry.key = {row.width, row.height, kFmtRgba8, Exact, row.hash};
+            entry.scale = std::min(maxScale, kMaxSide / std::max(row.width, row.height));
+            entry.artW = row.width * entry.scale;
+            entry.artH = row.height * entry.scale;
+            entry.name = "on-demand texture pack";
+        }
         const auto handle = pack->handle;
         g_packs.push_back(std::move(pack));
         g_packCount = uint32_t(g_packs.size());
@@ -136,11 +151,18 @@ void CloseStreamPack(uint32_t handle) {
     if (it == g_packs.end())
         return;
     g_packs.erase(it);
-    g_scratch = Entry{};
-    if (g_packs.empty())
-        std::vector<uint8_t>().swap(g_source);
     g_packCount = uint32_t(g_packs.size());
     ++g_regGen;
+    lock.unlock();
+    std::lock_guard cache(g_cacheLock);
+    for (auto cached = g_cache.begin(); cached != g_cache.end();) {
+        if (cached->pack != handle) {
+            ++cached;
+            continue;
+        }
+        g_cachedBytes -= cached->pixels->size();
+        cached = g_cache.erase(cached);
+    }
 }
 
 bool HasStreamPacks() { return g_packCount.load(std::memory_order_relaxed) != 0; }
@@ -160,36 +182,76 @@ Entry* FindStreamArt(uint32_t width, uint32_t height, uint32_t format, uint64_t 
             const auto& row = it->second.atlas;
             if (row.width != width || row.height != height)
                 continue;
-            const auto scale = std::min(pack->maxScale, kMaxSide / std::max(width, height));
-            if (scale < kMinScale)
-                return nullptr;
-            const auto id = kStreamIdBit | it->second.id;
-            if (g_scratch.id == id)
-                return &g_scratch;
-            try {
-                g_scratch.id = 0;
-                g_source.resize(size_t(row.artWidth) * row.artHeight * 4);
-                LARGE_INTEGER offset{};
-                offset.QuadPart = static_cast<LONGLONG>(row.offset);
-                DWORD read = 0;
-                if (!SetFilePointerEx(pack->file, offset, nullptr, FILE_BEGIN) ||
-                    !ReadFile(pack->file, g_source.data(), DWORD(g_source.size()), &read, nullptr) ||
-                    read != g_source.size())
-                    return nullptr;
-                Resize(row, g_source.data(), width * scale, height * scale, g_scratch.rgba);
-                g_scratch.key = {width, height, format, Exact, hash};
-                g_scratch.artW = width * scale;
-                g_scratch.artH = height * scale;
-                g_scratch.scale = scale;
-                g_scratch.name = "on-demand texture pack";
-                g_scratch.id = id;
-                return &g_scratch;
-            } catch (...) {
-                return nullptr;
-            }
+            auto& entry = it->second.entry;
+            return entry.scale >= kMinScale ? &entry : nullptr;
         }
     }
     return nullptr;
+}
+
+StagedArt ReadStagedArt(const Entry& entry) {
+    if (!(entry.id & kStreamIdBit))
+        return {entry.rgba.data()};
+
+    StagedArt result;
+    auto owner = std::find_if(g_packs.begin(), g_packs.end(), [&](const auto& pack) {
+        return pack->handle == entry.streamPack;
+    });
+    if (owner == g_packs.end())
+        return result;
+    const auto pack = *owner;
+    result.pack = pack;
+    const auto range = pack->rows.equal_range(entry.key.hash);
+    const auto row = std::find_if(range.first, range.second, [&](const auto& item) {
+        return item.second.entry.id == entry.id;
+    });
+    if (row == range.second)
+        return result;
+
+    const uint64_t gen = g_regGen.load();
+    struct DropRegistry {
+        DropRegistry() { g_regLock.unlock(); }
+        ~DropRegistry() { g_regLock.lock(); }
+    };
+    {
+        DropRegistry unlocked;
+        try {
+            std::lock_guard cache(g_cacheLock);
+            const auto cached = std::find_if(g_cache.begin(), g_cache.end(), [&](const auto& item) {
+                return item.id == entry.id;
+            });
+            if (cached != g_cache.end()) {
+                result.buffer = cached->pixels;
+                g_cache.splice(g_cache.begin(), g_cache, cached);
+            } else {
+                const auto& atlas = row->second.atlas;
+                std::vector<uint8_t> source(size_t(atlas.artWidth) * atlas.artHeight * 4);
+                LARGE_INTEGER offset{};
+                offset.QuadPart = static_cast<LONGLONG>(atlas.offset);
+                DWORD read = 0;
+                if (SetFilePointerEx(pack->file, offset, nullptr, FILE_BEGIN) &&
+                    ReadFile(pack->file, source.data(), DWORD(source.size()), &read, nullptr) && read == source.size()) {
+                    auto pixels = std::make_shared<std::vector<uint8_t>>();
+                    Resize(atlas, source.data(), entry.artW, entry.artH, *pixels);
+                    if (g_regGen.load() == gen) {
+                        while (g_cachedBytes + pixels->size() > kCacheBytes && !g_cache.empty()) {
+                            g_cachedBytes -= g_cache.back().pixels->size();
+                            g_cache.pop_back();
+                        }
+                        g_cache.push_front({entry.id, entry.streamPack, pixels});
+                        g_cachedBytes += pixels->size();
+                    }
+                    result.buffer = std::move(pixels);
+                }
+            }
+        } catch (...) {
+            // Leave the original texture in place if the staging data cannot be read.
+        }
+    }
+    result.registryChanged = g_regGen.load() != gen;
+    if (result.buffer && !result.registryChanged)
+        result.pixels = result.buffer->data();
+    return result;
 }
 
 } // namespace cg::texswap::core

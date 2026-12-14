@@ -811,8 +811,11 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         UINT pitch = 0;
         if (streamed && kk < kMinScale)
             return;
+        const auto pixels = !cwhy && hit ? ReadStagedArt(*hit) : StagedArt{};
         if (!cwhy)
-            cwhy = hit ? MakeStaging(o->w, o->h, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
+            cwhy = hit ? (pixels.pixels ? MakeStaging(o->w, o->h, pixels.pixels, hit->artW, hit->artH,
+                                                       IsBgra8(s.f), &staging, &pitch)
+                                        : "replacement pixels unavailable")
                        : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
         if (cwhy) {
             why = cwhy;
@@ -939,7 +942,10 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         hit = nullptr;
     ID3D12Resource* staging = nullptr;
     UINT pitch = 0;
-    const char* why = hit ? MakeStaging(o->w, o->h, hit->rgba.data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
+    const auto pixels = hit ? ReadStagedArt(*hit) : StagedArt{};
+    const char* why = hit ? (pixels.pixels ? MakeStaging(o->w, o->h, pixels.pixels, hit->artW, hit->artH,
+                                                        IsBgra8(s.f), &staging, &pitch)
+                                         : "replacement pixels unavailable")
                           : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
     if (why)
         return Unreadable(o, tag, why, w, h);
@@ -2045,6 +2051,8 @@ void SyncLive()
             return;
         }
     }
+    unsigned streamWrites = 0;
+    bool retry = false;
     for (auto& o : owns) {
         if (!o->res || o->orig.empty())
             continue;
@@ -2060,7 +2068,21 @@ void SyncLive()
         ID3D12Resource* staging = nullptr;
         UINT pitch = 0;
         const uint32_t gw = o->w / o->k, gh = o->h / o->k;
-        const char* why = want ? MakeStaging(o->w, o->h, want->rgba.data(), want->artW, want->artH, IsBgra8(o->vkf), &staging, &pitch)
+        if (target & kStreamIdBit) {
+            if (streamWrites >= kStreamWritesPerSubmit) {
+                retry = true;
+                continue;
+            }
+            ++streamWrites;
+        }
+        const auto pixels = want ? ReadStagedArt(*want) : StagedArt{};
+        if (pixels.registryChanged) {
+            retry = true;
+            continue;
+        }
+        const char* why = want ? (pixels.pixels ? MakeStaging(o->w, o->h, pixels.pixels, want->artW, want->artH,
+                                                            IsBgra8(o->vkf), &staging, &pitch)
+                                               : "replacement pixels unavailable")
                                : MakeStaging(o->w, o->h, o->orig.data(), gw, gh, false, &staging, &pitch);
         if (why) {
             HdNote("live change not applied; texture keeps its current look:", why, gw, gh);
@@ -2086,7 +2108,8 @@ void SyncLive()
                 Log("texswap: live change of %p (%ux%u): shows the game's pixels at %ux", o->game, gw, gh, o->k);
         }
     }
-    g_seenGen = gen;
+    if (!retry)
+        g_seenGen = gen;
 }
 
 bool EnsureFence(ID3D12Device* dev)
