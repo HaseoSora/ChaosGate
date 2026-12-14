@@ -4,7 +4,7 @@
 namespace cg::memory {
 
 // Memory services for plugins (api level 3): guarded reads and signature scans;
-// root capture uses hardware breakpoints (DR0..DR3).
+// root capture uses hardware breakpoints (DR0..DR3), or one-byte entry traps where the host does not deliver them.
 
 // Runtime base of the main exe (0 when unavailable), and a preferred-base address translated to runtime.
 uint64_t ImageBase();
@@ -25,8 +25,20 @@ uint8_t Probe(uint64_t addr, uint32_t len);
 // exchange happened when it equals expected), 0 when refused or the access faulted.
 uint8_t CompareExchange(uint64_t addr, uint32_t value, uint32_t expected, uint32_t* observed);
 
-// Arms an execute breakpoint at an address inside any loaded PE image. Each hit
-// records the Win-x64 integer argument registers plus RSP and counts one hit.
+// Root capture mode, decided once per process on its own thread.
+constexpr uint8_t kModeBreakpoints = 0, kModeTrap = 1, kModeUnavailable = 2, kModePending = 3;
+// Starts the decision; host start calls it, and so does the first RootMode or Arm.
+void StartRootMode();
+uint8_t RootMode();
+
+// Arm reasons. 2, 3, 5 and 6 are permanent for that address in this session; the rest are temporary.
+constexpr uint32_t kArmed = 0, kSlotBusy = 1, kOutsideImage = 2, kNotPatchable = 3, kArmPending = 4, kArmUnavailable = 5,
+                   kNoThreadArmed = 6, kCodePatched = 7;
+
+// Arms a root at an address: an execute breakpoint inside any loaded PE image, or in trap mode an entry trap on a
+// function start (push r64 with a .pdata entry) in the client exe. Each hit records the Win-x64 integer argument
+// registers plus the entry RSP and counts one hit. Never blocks on the mode decision.
+uint8_t ArmEx(int32_t slot, uint64_t address, uint32_t* reason);
 uint8_t Arm(int32_t slot, uint64_t address);
 void Disarm(int32_t slot);
 // Arms any thread created after the last call. After the first Arm a worker arms threads queued by OnThreadAttach,
@@ -37,9 +49,23 @@ void OnThreadAttach();
 #ifdef CG_TEST
 // Caps the attach queue; 0 sends every new thread to the full pass.
 void TestAttachSlots(uint32_t n);
-// Overrides the Wine check the root handler made at install.
+// Arms with a given kind regardless of the mode.
+uint8_t TestArmAs(int32_t slot, uint64_t address, bool trap, uint32_t* reason);
+// The vectored handler, for fabricated exception records.
+long TestHandler(void* exceptionPointers);
+// The next n module snapshots fail with ERROR_BAD_LENGTH.
+void TestFailModuleSnapshots(uint32_t n);
+// Whether the handler takes Dr6-clear single steps (Wine, or CHAOSGATE_TEST_WINE=1).
+bool TestWineHost();
 void TestForceWine(bool on);
-long TestRootHandler(void* exceptionPointers);
+// The handler's current vectored registration.
+void* TestVehHandle();
+// Scans anchor on the first fixed byte instead of the rarest.
+void TestAnchorFirst(bool on);
+// SetThreadContext calls made for roots so far.
+uint64_t TestSetContexts();
+// Waits until the mode is decided; false on timeout.
+bool TestWaitMode(uint32_t ms);
 #endif
 // Called once per present: read-region answers are reused within one present only.
 void NewFrame();

@@ -12,6 +12,7 @@
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_impl_win32.h"
+#include "codewrite.h"
 #include "graphics.h"
 #include "log.h"
 #include "login.h"
@@ -111,11 +112,8 @@ int SwapImport(const char* dll, const char* name, void* hook)
             auto byName = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
             if (strcmp((const char*)byName->Name, name) != 0)
                 continue;
-            DWORD old = 0;
-            if (!VirtualProtect(&slots->u1.Function, sizeof(void*), PAGE_READWRITE, &old))
+            if (!codewrite::WritePointer((void**)&slots->u1.Function, hook))
                 continue;
-            InterlockedExchangePointer((void**)&slots->u1.Function, hook);
-            VirtualProtect(&slots->u1.Function, sizeof(void*), old, &old);
             ++swapped;
         }
     }

@@ -9,7 +9,46 @@ public readonly struct RootArgs
     internal RootArgs(ReadOnlySpan<ulong> a) { Arg1 = a[0]; Arg2 = a[1]; Arg3 = a[2]; Arg4 = a[3]; Stack = a[4]; }
 }
 
-/// <summary>One armed hardware breakpoint. Disposed watches disarm their slot; the manager also
+/// <summary>How roots are captured in this session (API level 16).</summary>
+public enum RootCaptureMode
+{
+    /// <summary>Hardware breakpoints.</summary>
+    Breakpoints = 0,
+    /// <summary>One-byte entry traps, on systems whose debug registers do not work.</summary>
+    Trap = 1,
+    /// <summary>Roots cannot be captured on this system.</summary>
+    Unavailable = 2,
+    /// <summary>Still being decided, for a moment after start.</summary>
+    Pending = 3,
+}
+
+/// <summary>Why <see cref="GameMemory.ArmRoot(int, nint, out RootArmFailure)"/> returned null (API level 16).</summary>
+public enum RootArmFailure
+{
+    None = 0,
+    SlotBusy = 1,
+    OutsideImage = 2,
+    /// <summary>The address is not a function start the entry trap can use.</summary>
+    NotPatchable = 3,
+    /// <summary>The capture mode is still being decided; try again shortly.</summary>
+    Pending = 4,
+    Unavailable = 5,
+    NoThreadArmed = 6,
+    /// <summary>A code patch covers the address right now.</summary>
+    CodePatched = 7,
+    /// <summary>The plugin was unloaded or memory services are unavailable.</summary>
+    NotAvailable = 8,
+}
+
+public static class RootArmFailureExtensions
+{
+    /// <summary>True when retrying the same address in this session cannot succeed.</summary>
+    public static bool IsPermanent(this RootArmFailure f) =>
+        f is RootArmFailure.OutsideImage or RootArmFailure.NotPatchable or RootArmFailure.Unavailable or RootArmFailure.NoThreadArmed
+            or RootArmFailure.NotAvailable;
+}
+
+/// <summary>One armed root, by hardware breakpoint or entry trap. Disposed watches disarm their slot; the manager also
 /// releases any watch left behind when a plugin unloads.</summary>
 public sealed unsafe class RootWatch : IDisposable
 {
@@ -51,7 +90,7 @@ public sealed unsafe class RootWatch : IDisposable
 }
 
 /// <summary>Access to the client's memory: guarded reads, signature resolve, small code patches and
-/// hardware-breakpoint root capture.</summary>
+/// root capture by hardware breakpoint or entry trap.</summary>
 public sealed unsafe partial class GameMemory
 {
     private readonly List<RootWatch> _watches = new();
@@ -134,14 +173,32 @@ public sealed unsafe partial class GameMemory
         return true;
     }
 
-    /// <summary>Arms an execute breakpoint at an address inside the client exe. Slots 0-3.
+    /// <summary>How roots are captured in this session (API level 16).</summary>
+    public RootCaptureMode RootCapture => Available ? (RootCaptureMode)Native.Api->RootMode() : RootCaptureMode.Unavailable;
+
+    /// <summary>Arms a root at a function in the client exe, by hardware breakpoint or entry trap. Slots 0-3.
     /// Returns null when the slot is busy or the address is outside the exe.</summary>
-    public RootWatch? ArmRoot(int slot, nint address)
+    public RootWatch? ArmRoot(int slot, nint address) => ArmRoot(slot, address, out _);
+
+    /// <summary>As <see cref="ArmRoot(int, nint)"/>, with the reason when it returns null (API level 16).
+    /// Retry later only when <see cref="RootArmFailureExtensions.IsPermanent"/> is false.</summary>
+    public RootWatch? ArmRoot(int slot, nint address, out RootArmFailure why)
     {
-        if (!Available || address == 0)
+        why = RootArmFailure.NotAvailable;
+        if (!Available || _released)
             return null;
-        if (Native.Api->RootArm(slot, (ulong)address) == 0)
+        if (address == 0)
+        {
+            why = RootArmFailure.OutsideImage;
             return null;
+        }
+        uint reason;
+        if (Native.Api->RootArmEx(slot, (ulong)address, &reason) == 0)
+        {
+            why = (RootArmFailure)reason;
+            return null;
+        }
+        why = RootArmFailure.None;
         var w = new RootWatch(this, slot, address);
         lock (_watches)
         {
