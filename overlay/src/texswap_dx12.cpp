@@ -2,14 +2,18 @@
 // built on; the layer writes those copies with its own command lists, executed ahead of the game's on the same queue.
 #include "texswap_dx12.h"
 
+#include <d3dcompiler.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -21,6 +25,10 @@
 #include "safemem.h"
 #include "texswap_core.h"
 #include "texswap_pack.h"
+
+extern "C" HRESULT WINAPI cg_D3DCompile(const void* data, SIZE_T size, const char* name, const D3D_SHADER_MACRO* defines,
+                                        ID3DInclude* include, const char* entry, const char* target, UINT flags1, UINT flags2,
+                                        ID3DBlob** code, ID3DBlob** errors);
 
 namespace cg::texswap::d3d {
 namespace {
@@ -232,6 +240,8 @@ struct Write {
     UINT pitch = 0;
     uint32_t shown = 0;
     RingSpan span;
+    // Over 1: the span holds the game's pixels at 1x, scaled up this many times on the GPU.
+    uint32_t up = 1;
 };
 
 enum : uint8_t { kListArt = 1, kListSubmit = 2 };
@@ -314,6 +324,8 @@ struct Ring {
     uint64_t nextId = 1;
     ULONGLONG emptySince = 0;
     std::deque<std::pair<RingSpan, bool>> live;
+    // The live ring is made on the helper thread once asked for.
+    bool asked = false;
 };
 auto& g_rings = *new std::array<Ring, kMaxRings>;
 // Staging for live writes, made at the first one and kept with the device.
@@ -627,6 +639,7 @@ bool WriteHit1x(Entry& e, const Staged& s, long long us)
 ID3D12Device* Device() { return g_dev.load(std::memory_order_acquire); }
 
 void PrewarmText(uint32_t k);
+bool UpscaleReady();
 
 void DropDevice(DWORD waitMs);
 
@@ -663,6 +676,9 @@ bool GameDevice(ID3D12Device* dev)
         Log("texswap: texture swap on again on the game's new DX12 device");
     if (const uint32_t k = g_prewarmK.exchange(0))
         PrewarmText(k);
+    // The helper thread starts and makes the upscale pipeline before the first promotion needs it.
+    if (g_cfg.enabled && (g_regCount.load() > 0 || !g_cfg.promote.empty() || HasStreamPacks()))
+        UpscaleReady();
     return true;
 }
 
@@ -726,6 +742,9 @@ const char* CreateCopy(const D3D12_RESOURCE_DESC& game, Own& o)
 }
 
 void ReleaseSpan(const RingSpan& s);
+const char* StageWrite(const Own& o, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb, bool gpuUp, Write* w);
+bool UpscaleReady();
+ID3D12Resource* UnstageLocked(Write& w);
 
 // Called with g_lock held. Returns the staging buffer when the write could not be queued, for release after unlocking.
 ID3D12Resource* QueueLocked(Write&& w)
@@ -774,12 +793,9 @@ void ListWaitLocked(const std::shared_ptr<Own>& o, uint8_t list)
     (list == kListArt ? g_waitArtCount : g_waitSubmitCount) = (uint32_t)v.size();
 }
 
-void ReleaseAll(std::vector<ID3D12Resource*>& v)
-{
-    for (ID3D12Resource* r : v)
-        r->Release();
-    v.clear();
-}
+void ReleaseLater(std::vector<ID3D12Resource*>& v);
+
+void ReleaseAll(std::vector<ID3D12Resource*>& v) { ReleaseLater(v); }
 
 // Called with g_lock held.
 void ListLocked(const std::shared_ptr<Own>& o, Tag* tag)
@@ -884,11 +900,10 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
             o->k = kk = 1;
             cwhy = CreateCopy(dd, *o);
         }
-        ID3D12Resource* staging = nullptr;
-        UINT pitch = 0;
+        Write wr;
         if (!cwhy)
-            cwhy = hit ? MakeStaging(o->w, o->h, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
-                       : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
+            cwhy = hit ? StageWrite(*o, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), false, &wr)
+                       : StageWrite(*o, t_copy.data(), w, h, false, kk > 1 && UpscaleReady(), &wr);
         if (cwhy) {
             why = cwhy;
             o.reset();
@@ -909,10 +924,12 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
                 Excl lk(&g_lock);
                 if (g_devGen.load() != t_gen) {
                     lost = true;
-                    drop = staging;
+                    drop = UnstageLocked(wr);
                 } else {
                     ListLocked(o, tag);
-                    drop = QueueLocked(Write{o, staging, pitch, hit ? hit->id : 0});
+                    wr.own = o;
+                    wr.shown = hit ? hit->id : 0;
+                    drop = QueueLocked(std::move(wr));
                 }
             }
             if (drop)
@@ -980,8 +997,7 @@ bool HoldStream(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd
             why = "out of memory";
         }
     }
-    ID3D12Resource* staging = nullptr;
-    UINT pitch = 0;
+    Write wr;
     if (o) {
         o->stream = true;
         o->counted = bytes;
@@ -1002,7 +1018,7 @@ bool HoldStream(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd
         if (!why)
             why = CreateCopy(dd, *o);
         if (!why)
-            why = MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
+            why = StageWrite(*o, t_copy.data(), w, h, false, UpscaleReady(), &wr);
     }
     if (why) {
         HdNote("texture pack art not used; texture stays as uploaded:", why, w, h);
@@ -1012,11 +1028,12 @@ bool HoldStream(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd
     {
         Excl lk(&g_lock);
         if (g_devGen.load() != t_gen) {
-            drop = staging;
+            drop = UnstageLocked(wr);
             o.reset();
         } else {
             ListLocked(o, tag);
-            drop = QueueLocked(Write{o, staging, pitch, 0});
+            wr.own = o;
+            drop = QueueLocked(std::move(wr));
             ListWaitLocked(o, kListArt);
         }
     }
@@ -1091,10 +1108,9 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         later = nullptr;
     if (hit && (later || IsStream(*hit)))
         hit = nullptr;
-    ID3D12Resource* staging = nullptr;
-    UINT pitch = 0;
-    const char* why = hit ? MakeStaging(o->w, o->h, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), &staging, &pitch)
-                          : MakeStaging(o->w, o->h, t_copy.data(), w, h, false, &staging, &pitch);
+    Write wr;
+    const char* why = hit ? StageWrite(*o, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), false, &wr)
+                          : StageWrite(*o, t_copy.data(), w, h, false, o->k > 1 && UpscaleReady(), &wr);
     if (why)
         return Unreadable(o, tag, why, w, h);
     ID3D12Resource* drop = nullptr;
@@ -1105,7 +1121,9 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         o->reuploads++;
         if (o->orig.size() == size_t(w) * h * 4)
             memcpy(o->orig.data(), t_copy.data(), o->orig.size());
-        drop = QueueLocked(Write{o, staging, pitch, hit ? hit->id : 0});
+        wr.own = o;
+        wr.shown = hit ? hit->id : 0;
+        drop = QueueLocked(std::move(wr));
         if (later)
             ListWaitLocked(o, kListArt);
     }
@@ -1250,6 +1268,356 @@ Page::~Page()
 
 Ring* RingAt(uint32_t idx) { return idx < kMaxRings ? &g_rings[idx] : idx == kLiveRing ? &g_liveRing : nullptr; }
 
+// ---------------------------------------------------------------- helper thread
+
+// An UPLOAD buffer of `size`, mapped. Returns null on success, else the reason.
+const char* MakeUpload(ID3D12Device* dev, uint64_t size, ID3D12Resource** out, uint8_t** map)
+{
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = size;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buf = nullptr;
+    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                            IID_PPV_ARGS(&buf))) ||
+        !buf)
+        return "staging ring creation failed";
+    void* m = nullptr;
+    const D3D12_RANGE none = {0, 0};
+    if (FAILED(buf->Map(0, &none, &m)) || !m) {
+        buf->Release();
+        return "staging ring map failed";
+    }
+    *out = buf;
+    *map = static_cast<uint8_t*>(m);
+    return nullptr;
+}
+
+// Scales the game's pixels up into a copy: rows of the copy are written to `scratch` band by band and copied from there.
+struct Upscale {
+    ID3D12RootSignature* rs = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    ID3D12Resource* scratch = nullptr;
+    bool asked = false, failed = false;
+};
+// g_resLock.
+Upscale& g_up = *new Upscale;
+constexpr uint64_t kScratchBytes = uint64_t(4) << 20;
+
+// Root parameters: 0 the constants, 1 the 1x rows, 2 the scratch rows.
+const char kUpscaleHlsl[] = R"hlsl(
+cbuffer Args : register(b0) { uint srcPitch; uint dstPitch; uint width; uint k; uint row0; uint rows; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature("RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0)")]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= rows)
+        return;
+    dst.Store(id.y * dstPitch + id.x * 4, src.Load(((row0 + id.y) / k) * srcPitch + (id.x / k) * 4));
+}
+)hlsl";
+
+struct HelperJob {
+    // Referenced by the job.
+    ID3D12Device* dev = nullptr;
+    uint32_t gen = 0;
+    bool ring = false, upscale = false;
+};
+
+// Releases staging and makes the live ring and the upscale pipeline away from the game's threads; each costs 0.1-2 ms
+// in the driver. Its mutex is taken last.
+struct Helper {
+    std::mutex m;
+    std::condition_variable cv;
+    std::vector<IUnknown*> release;
+    std::vector<HelperJob> jobs;
+    bool started = false, failed = false;
+};
+Helper& g_helper = *new Helper;
+
+void MakeLiveRing(ID3D12Device* dev, uint32_t gen)
+{
+    ID3D12Resource* buf = nullptr;
+    uint8_t* map = nullptr;
+    const char* why = MakeUpload(dev, kLiveRingBytes, &buf, &map);
+    {
+        Excl r(&g_resLock);
+        Ring& ring = g_liveRing;
+        if (Device() == dev && g_devGen.load() == gen && ring.asked && !ring.map) {
+            if (why) {
+                ring.failed = true;
+            } else {
+                ring.buf = buf;
+                ring.map = map;
+                ring.size = kLiveRingBytes;
+                ring.head = 0;
+                ring.failed = false;
+                ring.emptySince = GetTickCount64();
+                buf = nullptr;
+            }
+        }
+    }
+    if (buf)
+        buf->Release();
+    if (why)
+        Log("texswap: live write staging ring not made (%s); live writes use buffers of their own", why);
+}
+
+void MakeUpscale(ID3D12Device* dev, uint32_t gen)
+{
+    const char* why = nullptr;
+    ID3DBlob* code = nullptr;
+    ID3DBlob* errors = nullptr;
+    ID3D12RootSignature* rs = nullptr;
+    ID3D12PipelineState* pso = nullptr;
+    ID3D12Resource* scratch = nullptr;
+    if (FAILED(cg_D3DCompile(kUpscaleHlsl, sizeof kUpscaleHlsl - 1, "upscale", nullptr, nullptr, "main", "cs_5_0", 0, 0, &code,
+                             &errors)) ||
+        !code)
+        why = "shader compile failed";
+    if (!why && (FAILED(dev->CreateRootSignature(0, code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&rs))) || !rs))
+        why = "root signature creation failed";
+    if (!why) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = rs;
+        pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+        if (FAILED(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso))) || !pso)
+            why = "pipeline creation failed";
+    }
+    if (!why) {
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d = {};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = kScratchBytes;
+        d.Height = 1;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.SampleDesc.Count = 1;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                IID_PPV_ARGS(&scratch))) ||
+            !scratch)
+            why = "scratch buffer creation failed";
+    }
+    if (code)
+        code->Release();
+    if (errors)
+        errors->Release();
+    {
+        Excl r(&g_resLock);
+        if (Device() == dev && g_devGen.load() == gen && g_up.asked && !g_up.pso) {
+            if (why) {
+                g_up.failed = true;
+            } else {
+                g_up.rs = rs;
+                g_up.pso = pso;
+                g_up.scratch = scratch;
+                rs = nullptr;
+                pso = nullptr;
+                scratch = nullptr;
+            }
+        }
+    }
+    for (IUnknown* u : {static_cast<IUnknown*>(rs), static_cast<IUnknown*>(pso), static_cast<IUnknown*>(scratch)})
+        if (u)
+            u->Release();
+    if (why)
+        Log("texswap: HD copies of game pixels are made on the CPU (%s)", why);
+    else
+        Log("texswap: HD copies of game pixels are made on the GPU");
+}
+
+void HelperMain()
+{
+    for (;;) {
+        std::vector<IUnknown*> release;
+        std::vector<HelperJob> jobs;
+        {
+            std::unique_lock<std::mutex> lk(g_helper.m);
+            g_helper.cv.wait(lk, [] { return !g_helper.release.empty() || !g_helper.jobs.empty(); });
+            release.swap(g_helper.release);
+            jobs.swap(g_helper.jobs);
+        }
+        for (IUnknown* u : release)
+            u->Release();
+        for (const HelperJob& j : jobs) {
+            Run("texture helper", [&] {
+                if (j.ring)
+                    MakeLiveRing(j.dev, j.gen);
+                if (j.upscale)
+                    MakeUpscale(j.dev, j.gen);
+            });
+            j.dev->Release();
+        }
+    }
+}
+
+// Called with g_helper.m held.
+bool HelperRunning()
+{
+    if (!g_helper.started && !g_helper.failed) {
+        try {
+            std::thread(HelperMain).detach();
+            g_helper.started = true;
+        } catch (...) {
+            g_helper.failed = true;
+        }
+    }
+    return g_helper.started;
+}
+
+// Releases the buffers on the helper thread, or here when it cannot take them.
+void ReleaseLater(std::vector<ID3D12Resource*>& v)
+{
+    if (v.empty())
+        return;
+    bool moved = false;
+    {
+        std::lock_guard<std::mutex> lk(g_helper.m);
+        if (HelperRunning()) {
+            try {
+                g_helper.release.insert(g_helper.release.end(), v.begin(), v.end());
+                moved = true;
+            } catch (...) {
+            }
+        }
+    }
+    if (moved)
+        g_helper.cv.notify_one();
+    else
+        for (ID3D12Resource* r : v)
+            r->Release();
+    v.clear();
+}
+
+// Called with g_resLock held. False when the helper thread cannot take the job.
+bool AskHelperLocked(bool ring, bool upscale)
+{
+    ID3D12Device* dev = Device();
+    if (!dev)
+        return false;
+    dev->AddRef();
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lk(g_helper.m);
+        if (HelperRunning()) {
+            try {
+                g_helper.jobs.push_back(HelperJob{dev, g_devGen.load(), ring, upscale});
+                queued = true;
+            } catch (...) {
+            }
+        }
+    }
+    if (queued)
+        g_helper.cv.notify_one();
+    else
+        dev->Release();
+    return queued;
+}
+
+const char* RingCreate(Ring& r, uint64_t size);
+bool RingAllocIn(Ring& r, uint64_t len, RingSpan* out);
+
+// Called with g_resLock held. Null when the live ring is mapped or being made, else why it is not.
+const char* LiveRingLocked()
+{
+    Ring& r = g_liveRing;
+    if (r.map)
+        return nullptr;
+    if (r.failed)
+        return "staging ring unavailable";
+    if (!r.asked) {
+        r.asked = true;
+        if (!AskHelperLocked(true, false))
+            return RingCreate(r, kLiveRingBytes);
+    }
+    return nullptr;
+}
+
+// True when copies of game pixels can be scaled up on the GPU; the first call asks for the pipeline.
+bool UpscaleReady()
+{
+    if (GpuCopyOff()) {
+        if (FirstSighting(Fnv(kFnvOffset, "dx12-cpu-copy", 13)))
+            Log("texswap: HD copies of game pixels are made on the CPU (GPU copy off for the test)");
+        return false;
+    }
+    Excl r(&g_resLock);
+    if (g_up.pso)
+        return true;
+    if (!g_up.asked && !g_up.failed) {
+        g_up.asked = true;
+        const bool ring = !g_liveRing.asked && !g_liveRing.map && !g_liveRing.failed;
+        if (AskHelperLocked(ring, true)) {
+            if (ring)
+                g_liveRing.asked = true;
+        } else {
+            g_up.failed = true;
+            Log("texswap: HD copies of game pixels are made on the CPU (no helper thread)");
+        }
+    }
+    return false;
+}
+
+// Called without g_lock. Staging for a write into o: the live ring when it has room, else a buffer of its own. gpuUp:
+// src is the game's pixels at 1x, scaled up on the GPU when they go to the ring.
+const char* StageWrite(const Own& o, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb, bool gpuUp, Write* w)
+{
+    const uint32_t up = gpuUp ? o.k : 1;
+    const uint32_t rw = o.w / up, rh = o.h / up;
+    const UINT pitch = up > 1 ? rw * 4 : Align256(o.w * 4);
+    const uint64_t bytes = uint64_t(pitch) * rh;
+    {
+        ResUse use;
+        RingSpan span;
+        uint8_t* map = nullptr;
+        {
+            Excl r(&g_resLock);
+            if (!LiveRingLocked() && g_liveRing.map &&
+                RingAllocIn(g_liveRing, AlignUp(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT), &span)) {
+                span.ring = kLiveRing;
+                g_liveRing.live.back().first.ring = kLiveRing;
+                map = g_liveRing.map + span.off;
+                g_resUsers++;
+                use.on = true;
+            }
+        }
+        if (map) {
+            if (!FillRows(map, pitch, rw, rh, src, sw, sh, swapRb)) {
+                ReleaseSpan(span);
+                return "art could not be scaled to the image";
+            }
+            w->staging = span.buf;
+            w->span = span;
+            w->pitch = pitch;
+            w->up = up;
+            return nullptr;
+        }
+    }
+    w->up = 1;
+    return MakeStaging(o.w, o.h, src, sw, sh, swapRb, &w->staging, &w->pitch);
+}
+
+// Called with g_lock held, for a write that never went out.
+ID3D12Resource* UnstageLocked(Write& w)
+{
+    if (w.span.len) {
+        ReleaseSpan(w.span);
+        return nullptr;
+    }
+    return w.staging;
+}
+
 // Called with g_resLock held.
 const char* RingCreate(Ring& r, uint64_t size)
 {
@@ -1261,30 +1629,11 @@ const char* RingCreate(Ring& r, uint64_t size)
     if (!dev)
         return "no device";
     r.failed = true;
-    D3D12_HEAP_PROPERTIES hp = {};
-    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-    D3D12_RESOURCE_DESC d = {};
-    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    d.Width = size;
-    d.Height = 1;
-    d.DepthOrArraySize = 1;
-    d.MipLevels = 1;
-    d.SampleDesc.Count = 1;
-    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                            IID_PPV_ARGS(&r.buf))) ||
-        !r.buf) {
+    if (const char* why = MakeUpload(dev, size, &r.buf, &r.map)) {
         r.buf = nullptr;
-        return "staging ring creation failed";
+        r.map = nullptr;
+        return why;
     }
-    void* map = nullptr;
-    const D3D12_RANGE none = {0, 0};
-    if (FAILED(r.buf->Map(0, &none, &map)) || !map) {
-        r.buf->Release();
-        r.buf = nullptr;
-        return "staging ring map failed";
-    }
-    r.map = static_cast<uint8_t*>(map);
     r.size = size;
     r.failed = false;
     r.emptySince = GetTickCount64();
@@ -2170,15 +2519,21 @@ ID3D12Resource* ViewTarget(ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW
 
 void Retire(uint64_t done)
 {
+    std::vector<ID3D12Resource*> release;
     for (size_t i = 0; i < g_inflight.size();) {
         if (g_inflight[i].first <= done) {
-            g_inflight[i].second->Release();
+            try {
+                release.push_back(g_inflight[i].second);
+            } catch (...) {
+                g_inflight[i].second->Release();
+            }
             g_inflight[i] = g_inflight.back();
             g_inflight.pop_back();
         } else {
             ++i;
         }
     }
+    ReleaseLater(release);
     if (!g_liveSpans.empty()) {
         Excl r(&g_resLock);
         for (size_t i = 0; i < g_liveSpans.size();) {
@@ -2216,10 +2571,16 @@ void Retire(uint64_t done)
     for (auto& o : freed) {
         if (o.use_count() != 1 || !o->res)
             continue;
+        try {
+            release.push_back(o->res);
+            o->res = nullptr;
+        } catch (...) {
+        }
         const uint64_t n = ++g_hdFreed;
         if (n <= 16 || (n & (n - 1)) == 0)
             Log("texswap: copy of %p (%ux%u) freed with its texture (%llu so far)", o->game, o->w, o->h, (unsigned long long)n);
     }
+    ReleaseLater(release);
 }
 
 template <class T>
@@ -2393,7 +2754,7 @@ void SyncLive()
             const char* why = nullptr;
             if (fits) {
                 Excl r(&g_resLock);
-                why = RingCreate(g_liveRing, kLiveRingBytes);
+                why = LiveRingLocked();
                 if (!why && RingAllocIn(g_liveRing, AlignUp(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT), &f.span)) {
                     f.span.ring = kLiveRing;
                     g_liveRing.live.back().first.ring = kLiveRing;
@@ -2874,6 +3235,37 @@ void ExecuteWork(ID3D12CommandQueue* q, ExecuteFn orig)
         TextWork(q, orig, dev, done);
 }
 
+// The copy (in COPY_DEST) gets the 1x rows of w scaled up w.up times: the shader writes a band of rows to the scratch
+// buffer, which is copied into the copy before the next band.
+void RecordUpscale(ID3D12GraphicsCommandList* list, CopyTexFn copy, const Upscale& up, const Write& w, const Own& o,
+                   const D3D12_TEXTURE_COPY_LOCATION& to)
+{
+    const UINT hdPitch = Align256(o.w * 4);
+    const uint32_t band = std::max<uint32_t>(1, uint32_t(kScratchBytes / hdPitch));
+#ifdef CG_TEST
+    if (FirstSighting(Fnv(kFnvOffset, "dx12-gpu-upscale", 16)))
+        Log("texswap: test: a copy scaled up on the GPU (%ux%u, x%u)", o.w, o.h, w.up);
+#endif
+    list->SetComputeRootSignature(up.rs);
+    list->SetPipelineState(up.pso);
+    list->SetComputeRootShaderResourceView(1, w.staging->GetGPUVirtualAddress() + w.span.off);
+    list->SetComputeRootUnorderedAccessView(2, up.scratch->GetGPUVirtualAddress());
+    D3D12_TEXTURE_COPY_LOCATION from = {};
+    from.pResource = up.scratch;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    for (uint32_t row0 = 0; row0 < o.h; row0 += band) {
+        const uint32_t rows = std::min(band, o.h - row0);
+        Barrier(list, up.scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const uint32_t args[6] = {w.pitch, hdPitch, o.w, w.up, row0, rows};
+        list->SetComputeRoot32BitConstants(0, 6, args, 0);
+        list->Dispatch((o.w + 63) / 64, rows, 1);
+        Barrier(list, up.scratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        from.PlacedFootprint.Footprint = {o.copyFmt, o.w, rows, 1, hdPitch};
+        copy(list, &to, 0, row0, 0, &from, nullptr);
+        Barrier(list, up.scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    }
+}
+
 // Called with g_execLock held.
 void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t done)
 {
@@ -2924,11 +3316,19 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         return;
     }
     const CopyTexFn copy = (CopyTexFn)g_copy.orig;
+    Upscale up;
+    {
+        Excl r(&g_resLock);
+        up = g_up;
+    }
     uint32_t recorded = 0;
     for (auto& w : work) {
         if (!w.staging)
             continue;
         Own& o = *w.own;
+        // Only queued once the pipeline exists, which goes only with the device.
+        if (w.up > 1 && !up.pso)
+            continue;
         D3D12_RESOURCE_STATES before = kShaderRead;
 #ifdef CG_TEST
         // CHAOSGATE_TEXSWAP_TEST_HAZARD: a wrong before-state, the positive control for the debug-layer pass.
@@ -2943,9 +3343,13 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         D3D12_TEXTURE_COPY_LOCATION from = {};
         from.pResource = w.staging;
         from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        from.PlacedFootprint.Offset = w.span.len ? w.span.off : 0;
-        from.PlacedFootprint.Footprint = {o.copyFmt, o.w, o.h, 1, w.pitch};
-        copy(c->list, &to, 0, 0, 0, &from, nullptr);
+        if (w.up > 1) {
+            RecordUpscale(c->list, copy, up, w, o, to);
+        } else {
+            from.PlacedFootprint.Offset = w.span.len ? w.span.off : 0;
+            from.PlacedFootprint.Footprint = {o.copyFmt, o.w, o.h, 1, w.pitch};
+            copy(c->list, &to, 0, 0, 0, &from, nullptr);
+        }
         Barrier(c->list, o.res, D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead);
         if (o.recorded)
             g_liveWrites++;
@@ -3136,6 +3540,10 @@ void DropDeviceLocked(DWORD waitMs)
         for (Ring& ring : g_rings)
             retire(ring);
         retire(g_liveRing);
+        for (IUnknown* u : {static_cast<IUnknown*>(g_up.rs), static_cast<IUnknown*>(g_up.pso), static_cast<IUnknown*>(g_up.scratch)})
+            if (u)
+                RetireLocked(u);
+        g_up = Upscale{};
         for (auto& b : g_blocks)
             RetireLocked(b->heap);
         g_blocks.clear();

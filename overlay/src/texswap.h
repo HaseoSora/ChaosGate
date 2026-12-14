@@ -99,8 +99,10 @@ void TextInternals(uint64_t out[12]);
 #endif
 
 // Layer side.
+// blitFormats: bit i set when format i of RGBA8, RGBA8 sRGB, BGRA8, BGRA8 sRGB can be a blit source and destination.
 void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData setLoaderData,
-                    const VkPhysicalDeviceProperties& props, const VkPhysicalDeviceMemoryProperties& mem);
+                    const VkPhysicalDeviceProperties& props, const VkPhysicalDeviceMemoryProperties& mem,
+                    const VkQueueFamilyProperties* families, uint32_t familyCount, uint32_t blitFormats);
 void OnGetQueue(void* key, VkQueue queue, uint32_t family);
 void OnDestroyDevice(void* key);
 // Our hook for a device function, or null to leave it to the next layer.
