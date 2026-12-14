@@ -17,8 +17,8 @@ public static class Dx12Loader
     public static string LoaderPath => Path.Combine(LauncherSettings.AppDir, "dx12", "ChaosGate.Dx12Loader.exe");
     public static bool Available => File.Exists(LoaderPath);
 
-    // Above the loader's own limits (4 min to find the client, 15 s load, 10 s ready).
-    private static readonly TimeSpan Limit = TimeSpan.FromMinutes(6);
+    // Above the loader's own limits (4 min to find the client, 15 s load, up to 2 min for the overlay's ready signal).
+    private static readonly TimeSpan Limit = TimeSpan.FromMinutes(7);
 
     public static async Task<InjectResult> RunAsync(string dataDir, string[] names, int? pid, DateTime startedUtc, string dllPath,
                                                     string? loaderPath = null, string? settingsPath = null)
@@ -85,7 +85,7 @@ public static class Dx12Loader
             await p.WaitForExitAsync();
             await stderr;
             if (limit.IsCancellationRequested)
-                return new(Failed, "The DX12 overlay loader stopped responding.", "dx12 overlay: loader stopped after 6 min");
+                return new(Failed, "The DX12 overlay loader stopped responding.", "dx12 overlay: loader stopped after 7 min");
             if (status.Length == 0)
                 status = "The DX12 overlay could not be loaded. See the launcher log.";
             if (log.Length == 0)

@@ -25,6 +25,8 @@ internal static class Program
     private const int FindPollMs = 100, EarlyPollMs = 10;
     private const uint LoadTimeoutMs = 15000;
     private const int ReadyTimeoutMs = 10000;
+    // Once the overlay's init thread runs: its dummy device can take long under Proton or D3DMetal.
+    private static readonly TimeSpan StartedReadyTimeout = TimeSpan.FromMinutes(2);
 
     private static int Main(string[] args)
     {
@@ -274,11 +276,15 @@ internal static class Program
         return false;
     }
 
-    // The overlay starts its DX12 entry when it finds the request event and sets the ready event once its hooks are in.
+    // The overlay starts its DX12 entry when it finds the request event. Its init thread sets the started event first, then
+    // ready once its hooks are in, failed when they could not go in, or inert when the Vulkan layer has this process.
     private static int Inject(int pid, string dll)
     {
         using (var request = new EventWaitHandle(true, EventResetMode.ManualReset, @"Local\ChaosGateDx12Request." + pid))
+        using (var started = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\ChaosGateDx12Started." + pid))
         using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\ChaosGateDx12Ready." + pid))
+        using (var failed = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\ChaosGateDx12Failed." + pid))
+        using (var inert = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\ChaosGateDx12Inert." + pid))
         {
             if (!ModuleLoaded(pid, dll))
             {
@@ -286,9 +292,29 @@ internal static class Program
                 if (code != Ok)
                     return code;
             }
-            if (!ready.WaitOne(ReadyTimeoutMs))
-                return Fail("The DX12 overlay loaded but did not start. See the overlay log.", "loaded, no ready signal within 10 s", Inactive);
-            Console.WriteLine("LOG dx12 overlay: loaded into the client and active");
+            var waited = Stopwatch.StartNew();
+            var signals = new WaitHandle[] { ready, failed, inert };
+            var which = WaitHandle.WaitAny(signals, ReadyTimeoutMs);
+            if (which == WaitHandle.WaitTimeout && started.WaitOne(0))
+            {
+                Console.WriteLine("LOG dx12 overlay: still starting after 10 s; waiting for it");
+                while (which == WaitHandle.WaitTimeout && waited.Elapsed < StartedReadyTimeout)
+                {
+                    if (Exited(pid))
+                        return Fail("The game closed before the overlay started.", "client exited while the overlay was starting");
+                    which = WaitHandle.WaitAny(signals, 1000);
+                }
+            }
+            if (which == 1)
+                return Fail("The DX12 overlay could not start. See the overlay log.", "the overlay could not install its hooks", Inactive);
+            if (which == 2)
+                return Fail("The DX12 overlay stayed off because the Vulkan overlay has this game. See the overlay log.", "the overlay stayed inert (Vulkan layer requested or active)", Inactive);
+            if (which == WaitHandle.WaitTimeout)
+                return started.WaitOne(0)
+                    ? Fail("The DX12 overlay is still starting. See the overlay log.", $"started, no ready signal within {StartedReadyTimeout.TotalMinutes:0} min", Inactive)
+                    : Fail("The DX12 overlay loaded but did not start. See the overlay log.", "loaded, no ready signal within 10 s", Inactive);
+            var seconds = waited.Elapsed.TotalSeconds;
+            Console.WriteLine("LOG dx12 overlay: loaded into the client and active" + (seconds >= ReadyTimeoutMs / 1000.0 ? $" after {seconds:0} s" : ""));
             Console.WriteLine("STATUS DX12 overlay loaded.");
             return Ok;
         }
