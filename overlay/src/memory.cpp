@@ -198,8 +198,7 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
             s.hits.fetch_add(1, std::memory_order_release);
         }
     }
-    if (dr6)
-        c.Dr6 = 0; // bits are clear-on-write
+    c.Dr6 = 0; // bits are clear-on-write
     c.EFlags |= 0x10000; // resume flag: run the watched instruction without re-faulting
     return EXCEPTION_CONTINUE_EXECUTION;
 }
