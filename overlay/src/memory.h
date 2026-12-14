@@ -53,6 +53,12 @@ void TestAttachSlots(uint32_t n);
 uint8_t TestArmAs(int32_t slot, uint64_t address, bool trap, uint32_t* reason);
 // The vectored handler, for fabricated exception records.
 long TestHandler(void* exceptionPointers);
+// The next n module snapshots fail with ERROR_BAD_LENGTH.
+void TestFailModuleSnapshots(uint32_t n);
+// Whether the handler takes Dr6-clear single steps (Wine, or CHAOSGATE_TEST_WINE=1).
+bool TestWineHost();
+// The handler's current vectored registration.
+void* TestVehHandle();
 // Scans anchor on the first fixed byte instead of the rarest.
 void TestAnchorFirst(bool on);
 // SetThreadContext calls made for roots so far.
