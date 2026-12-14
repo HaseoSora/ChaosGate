@@ -263,7 +263,12 @@ ReadResult ReadArt(Pack& pack, uint64_t offset, std::vector<uint8_t>& out, DWORD
         bool done = false;
         {
             std::lock_guard<std::mutex> lk(pack.fileLock);
-            if (pack.file == INVALID_HANDLE_VALUE || pack.closed.load())
+            // A close that lost the lock to this thread left the handle open.
+            if (pack.closed.load() && pack.file != INVALID_HANDLE_VALUE) {
+                CloseHandle(pack.file);
+                pack.file = INVALID_HANDLE_VALUE;
+            }
+            if (pack.file == INVALID_HANDLE_VALUE)
                 return ReadResult::Closed;
             bool fault = false;
 #ifdef CG_TEST
@@ -344,7 +349,7 @@ bool Load(Request& r, std::vector<uint8_t>& src, std::vector<uint8_t>& mid)
                 Resize(r.atlas, src.data(), r.artW, r.artH, mid);
                 px->resize(size_t(r.outW) * r.outH * 4);
                 if (!FillRows(px->data(), size_t(r.outW) * 4, r.outW, r.outH, mid.data(), r.artW, r.artH, false)) {
-                    error = ERROR_INVALID_DATA;
+                    error = FillSizesOk(r.outW, r.outH, r.artW, r.artH) ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_DATA;
                     px.reset();
                 }
             }

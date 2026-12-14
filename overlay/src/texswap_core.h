@@ -252,6 +252,8 @@ extern thread_local std::vector<uint8_t> t_base;
 // Writes src (sw x sh RGBA8) into dst (dw x dh at pitch). A whole factor uses nearest when enlarging and an alpha-weighted
 // box average when shrinking; other ratios an alpha-weighted area average. dst may be write-combined.
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb);
+// Sizes FillRows accepts; with them its only failure is an allocation.
+bool FillSizesOk(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh);
 // True when FillRows takes the area average (no whole factor), which costs tens of ms at 2048x2048.
 bool AreaScaled(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh);
 // Output of area-averaged live writes per submit; one write always goes, the rest wait for the next submit.

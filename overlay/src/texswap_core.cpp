@@ -68,7 +68,8 @@ void ReadConfig()
     g_cfg.dumpMin = GetPrivateProfileIntW(L"texswap", L"dump_min", 0, ini.c_str());
     wchar_t upload[16] = L"";
     GetPrivateProfileStringW(L"texswap", L"upload_memory", L"auto", upload, 16, ini.c_str());
-    ParseUploadMemory(upload, &g_cfg.uploadMemory);
+    if (!ParseUploadMemory(upload, &g_cfg.uploadMemory))
+        Log("texswap: upload_memory=%ls is not auto, cached or off; auto is used", upload);
     upload[0] = 0;
     const DWORD un = GetEnvironmentVariableW(L"CHAOSGATE_UPLOAD_MEMORY", upload, 16);
     if (un > 0 && un < 16 && ParseUploadMemory(upload, &g_cfg.uploadMemory))
@@ -592,9 +593,14 @@ bool AreaScaled(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
     return !enlarge && !shrink;
 }
 
+bool FillSizesOk(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
+{
+    return dw && dh && sw && sh && dw <= kMaxSide && sw <= kMaxSide && dh <= kMaxSide && sh <= kMaxSide;
+}
+
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb)
 {
-    if (!dw || !dh || !sw || !sh || dw > kMaxSide || sw > kMaxSide || dh > kMaxSide || sh > kMaxSide)
+    if (!FillSizesOk(dw, dh, sw, sh))
         return false;
     uint8_t row[4 * kMaxSide];
     const size_t rowBytes = size_t(dw) * 4;
