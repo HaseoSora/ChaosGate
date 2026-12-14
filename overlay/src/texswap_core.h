@@ -98,6 +98,8 @@ struct Config {
     size_t streamCacheBytes = 0;
     // The first streamReadFaults pack reads fail with streamReadFaultError.
     uint32_t streamReadFaults = 0, streamReadFaultError = 0;
+    // Pause of a pack's loads after a low-memory drop (0 = default).
+    uint32_t lowMemoryWaitMs = 0;
     std::vector<PromoteKey> promote;
 };
 
@@ -250,6 +252,10 @@ extern thread_local std::vector<uint8_t> t_base;
 // Writes src (sw x sh RGBA8) into dst (dw x dh at pitch). A whole factor uses nearest when enlarging and an alpha-weighted
 // box average when shrinking; other ratios an alpha-weighted area average. dst may be write-combined.
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb);
+// True when FillRows takes the area average (no whole factor), which costs tens of ms at 2048x2048.
+bool AreaScaled(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh);
+// Output of area-averaged live writes per submit; one write always goes, the rest wait for the next submit.
+constexpr size_t kAreaBytesPerSubmit = size_t(4) << 20;
 // Scale of a new HD image: the promote scale while the art's scale divides it (sharper art can follow later without
 // resampling), else the art's own scale; 1 when neither asks for HD.
 uint32_t HdScale(uint32_t promoteScale, const Entry* art);

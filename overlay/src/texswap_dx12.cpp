@@ -952,7 +952,7 @@ bool HoldStream(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd
     if (!o)
         return true;
     g_promoted++;
-    WantStream(*pack);
+    WantStream(*pack, o->w, o->h);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
         Log("texswap: promoted %ux%u fmt=%d exact=%016llx to %ux%u with '%s', art follows once loaded (id %u, dx12, hash us=%lld)", w,
             h, (int)s.f, (unsigned long long)exact, o->w, o->h, o->name.c_str(), pack->id, us);
@@ -1034,7 +1034,7 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
     if (drop)
         drop->Release();
     if (pack && o->k >= kMinScale)
-        WantStream(*pack);
+        WantStream(*pack, o->w, o->h);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
         Log("texswap: copy of %p refreshed after a re-upload (exact=%016llx, %s)", o->game, (unsigned long long)exact,
             hit ? hit->name.c_str() : "upscaled game pixels");
@@ -2137,7 +2137,7 @@ void SyncLive()
             return;
         }
     }
-    size_t streamBytes = 0;
+    size_t streamBytes = 0, areaBytes = 0;
     bool retry = false;
     for (auto& o : owns) {
         if (!o->res || o->orig.empty())
@@ -2162,12 +2162,20 @@ void SyncLive()
                 continue;
             }
             // Not loaded yet: the worker's next finished load brings SyncLive back.
-            if (!(art = StreamPixels(*want)))
+            if (!(art = StreamPixels(*want, o->w, o->h)))
                 continue;
             streamBytes += bytes;
+        } else if (want && AreaScaled(o->w, o->h, want->artW, want->artH)) {
+            const size_t bytes = size_t(o->w) * o->h * 4;
+            if (areaBytes && areaBytes + bytes > kAreaBytesPerSubmit) {
+                retry = true;
+                continue;
+            }
+            areaBytes += bytes;
         }
-        const char* why = want ? MakeStaging(o->w, o->h, art ? art->data() : want->rgba.data(), want->artW, want->artH,
-                                             IsBgra8(o->vkf), &staging, &pitch)
+        const char* why = want ? art ? MakeStaging(o->w, o->h, art->data(), o->w, o->h, IsBgra8(o->vkf), &staging, &pitch)
+                                     : MakeStaging(o->w, o->h, want->rgba.data(), want->artW, want->artH, IsBgra8(o->vkf), &staging,
+                                                   &pitch)
                                : MakeStaging(o->w, o->h, o->orig.data(), gw, gh, false, &staging, &pitch);
         if (why) {
             HdNote("live change not applied; texture keeps its current look:", why, gw, gh);

@@ -117,6 +117,9 @@ void ReadConfig()
     wchar_t* rest = nullptr;
     g_cfg.streamReadFaults = (uint32_t)wcstoul(us, &rest, 10);
     g_cfg.streamReadFaultError = rest && *rest == L':' ? (uint32_t)wcstoul(rest + 1, nullptr, 10) : 0;
+    us[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_LOWMEMWAIT", us, 12);
+    g_cfg.lowMemoryWaitMs = (uint32_t)wcstoul(us, nullptr, 10);
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOGPU", v, 4);
     g_cfg.noGpuFirst = v[0] == L'1';
@@ -580,6 +583,15 @@ bool AreaFill(uint8_t* row, uint32_t dw, uint32_t dh, const uint8_t* src, uint32
 // Writes src (sw x sh RGBA8) into dst (dw x dh at pitch). A whole factor uses nearest when enlarging and an
 // alpha-weighted box average when shrinking; other ratios an alpha-weighted area average. Rows are built in cached
 // memory first; dst may be write-combined.
+bool AreaScaled(uint32_t dw, uint32_t dh, uint32_t sw, uint32_t sh)
+{
+    if (!dw || !dh || !sw || !sh)
+        return false;
+    const bool enlarge = dw >= sw && dh >= sh && !(dw % sw) && !(dh % sh) && dw / sw == dh / sh;
+    const bool shrink = sw > dw && sh >= dh && !(sw % dw) && !(sh % dh) && sw / dw == sh / dh;
+    return !enlarge && !shrink;
+}
+
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb)
 {
     if (!dw || !dh || !sw || !sh || dw > kMaxSide || sw > kMaxSide || dh > kMaxSide || sh > kMaxSide)
@@ -592,11 +604,9 @@ bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_
                 std::swap(row[x], row[x + 2]);
         memcpy(dst + y * pitch, row, rowBytes);
     };
-    const bool enlarge = dw >= sw && dh >= sh && !(dw % sw) && !(dh % sh) && dw / sw == dh / sh;
-    const bool shrink = sw > dw && sh >= dh && !(sw % dw) && !(sh % dh) && sw / dw == sh / dh;
-    if (!enlarge && !shrink)
+    if (AreaScaled(dw, dh, sw, sh))
         return AreaFill(row, dw, dh, src, sw, sh, emit);
-    if (enlarge) {
+    if (dw >= sw) {
         const uint32_t m = dw / sw;
         for (uint32_t y = 0; y < dh; ++y) {
             const uint8_t* s = src + size_t(y / m) * sw * 4;

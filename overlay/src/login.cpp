@@ -3,6 +3,7 @@
 #include <wincrypt.h>
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,6 +17,10 @@ constexpr char kEntropy[] = "ChaosGate login v1";
 constexpr DWORD kCharGapMs = 25;
 std::atomic<bool> g_busy{false};
 std::atomic<bool> g_used{false};
+// The saved name is checked once per login.dat write time.
+std::mutex g_checkLock;
+ULONGLONG g_checkedStamp = 0;
+bool g_createName = false;
 
 std::wstring FilePath() { return HomeDir() + L"\\login.dat"; }
 
@@ -148,11 +153,18 @@ bool Type(HWND hwnd, const std::wstring& text)
     return SendPair(enter);
 }
 
+// Same set as .NET char.IsWhiteSpace, so this matches the launcher's TrimEnd().
+bool IsSpace(wchar_t c)
+{
+    return (c >= 0x09 && c <= 0x0D) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+
 // The server creates (or recreates) account "name" when "name_C" is typed; case unknown, so both.
 bool CreateName(const std::wstring& user)
 {
     size_t n = user.size();
-    while (n > 0 && (user[n - 1] == L' ' || user[n - 1] == L'\t'))
+    while (n > 0 && IsSpace(user[n - 1]))
         n--;
     return n >= 2 && user[n - 2] == L'_' && (user[n - 1] == L'C' || user[n - 1] == L'c');
 }
@@ -191,7 +203,24 @@ void Run(HWND hwnd, unsigned delayMs, UINT hotkey)
 
 } // namespace
 
-bool Available() { return !g_used && GetFileAttributesW(FilePath().c_str()) != INVALID_FILE_ATTRIBUTES; }
+bool Available()
+{
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (g_used || !GetFileAttributesExW(FilePath().c_str(), GetFileExInfoStandard, &a))
+        return false;
+    const ULONGLONG stamp = ((ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime;
+    std::lock_guard<std::mutex> lock(g_checkLock);
+    if (stamp != g_checkedStamp) {
+        g_checkedStamp = stamp;
+        std::wstring user, pass;
+        g_createName = Load(user, pass) && CreateName(user);
+        Wipe(user);
+        Wipe(pass);
+        if (g_createName)
+            Log("login: not typed, the saved name ends in _C, which makes the server create the account again");
+    }
+    return !g_createName;
+}
 
 bool Start(HWND hwnd, unsigned delayMs, UINT hotkey)
 {
