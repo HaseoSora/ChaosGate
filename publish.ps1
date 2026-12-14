@@ -188,9 +188,11 @@ function Build-PackageStaging([string[]]$needles) {
     $launcher = [IO.File]::ReadAllBytes((Join-Path $staging 'ChaosGate.dll'))
     if (Test-Contains $launcher 'CHAOSGATE_TEST_') { throw 'The launcher is a test build; package not written.' }
     if (-not (Test-PublicMark $launcher)) { throw 'The launcher is not a public build; package not written.' }
+    # The SDK pads a three-part version with .0; a four-part test version stays as it is.
+    $expect = if ($version.Split('.').Count -eq 3) { "$version.0" } else { $version }
     foreach ($dll in @('framework\ChaosGate.Framework.dll', 'ChaosGate.dll')) {
         $fv = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $staging $dll)).FileVersion
-        if ($fv -ne "$version.0") { throw "$dll is version $fv, not $version; package not written." }
+        if ($fv -ne $expect) { throw "$dll is version $fv, not $version; package not written." }
     }
     if (Test-Path (Join-Path $staging 'framework\ChaosGate.Framework.xml')) { throw 'The framework XML documentation is in the package; package not written.' }
     if (Test-Path (Join-Path $staging 'data')) { throw 'The package has a data folder; package not written.' }
