@@ -30,7 +30,7 @@ public enum RootArmFailure
     OutsideImage = 2,
     /// <summary>The address is not a function start the entry trap can use.</summary>
     NotPatchable = 3,
-    /// <summary>The capture mode is still being decided; try again shortly.</summary>
+    /// <summary>The capture mode is still being decided, or the module list could not be read; try again shortly.</summary>
     Pending = 4,
     Unavailable = 5,
     NoThreadArmed = 6,
