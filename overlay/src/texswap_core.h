@@ -240,9 +240,12 @@ void LogUpload(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask
 
 extern thread_local std::vector<uint8_t> t_copy;
 extern thread_local std::vector<uint8_t> t_base;
-// Writes src (sw x sh RGBA8) into dst (dw x dh at pitch), scaled by a whole factor either way: nearest when enlarging,
-// an alpha-weighted box average when shrinking. Rows are built in cached memory first; dst may be write-combined.
+// Writes src (sw x sh RGBA8) into dst (dw x dh at pitch). A whole factor uses nearest when enlarging and an alpha-weighted
+// box average when shrinking; other ratios an alpha-weighted area average. dst may be write-combined.
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb);
+// Scale of a new HD image: the promote scale while the art's scale divides it (sharper art can follow later without
+// resampling), else the art's own scale; 1 when neither asks for HD.
+uint32_t HdScale(uint32_t promoteScale, const Entry* art);
 
 void HdNote(const char* what, const char* why, uint32_t w, uint32_t h);
 void TextNote(const char* why);

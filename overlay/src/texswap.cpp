@@ -450,7 +450,7 @@ const char* MakeStaging(Dev* d, uint32_t w, uint32_t h, const uint8_t* src, uint
         return undo("staging memory map failed");
     if (!FillRows(static_cast<uint8_t*>(map), row, w, h, src, sw, sh, swapRb)) {
         d->UnmapMemory(d->device, s.mem);
-        return undo("art is not a whole multiple of the texture size");
+        return undo("art could not be scaled to the image");
     }
     if (!coherent) {
         VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
@@ -2179,7 +2179,7 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     const uint32_t pk = m.promoteScale;
     if (bpp != 4)
         return;
-    const uint32_t k = pk >= kMinScale ? pk : (hit && hit->scale > 1 ? hit->scale : 1);
+    const uint32_t k = HdScale(pk, hit);
     bool noHd = false;
     if (hit && IsStream(*hit)) {
         // Promoted with the game's pixels; the art follows through Pump once the pack worker has it.

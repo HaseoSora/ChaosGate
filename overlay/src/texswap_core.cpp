@@ -481,11 +481,84 @@ void LogUpload(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask
 thread_local std::vector<uint8_t> t_copy;
 thread_local std::vector<uint8_t> t_base;
 
-// Writes src (sw x sh RGBA8) into dst (dw x dh at pitch), scaled by a whole factor either way: nearest when enlarging,
-// an alpha-weighted box average when shrinking. Rows are built in cached memory first; dst may be write-combined.
+namespace {
+
+// Per output texel of one axis: the source texels it covers and how much of each, in units where all of its weights add
+// up to the source length s.
+struct AreaAxis {
+    std::vector<uint32_t> start, first, weight;
+};
+thread_local AreaAxis t_ax, t_ay;
+thread_local std::vector<uint64_t> t_area;
+
+void BuildAxis(uint32_t d, uint32_t s, AreaAxis& a)
+{
+    a.start.resize(size_t(d) + 1);
+    a.first.resize(d);
+    a.weight.clear();
+    for (uint32_t i = 0; i < d; ++i) {
+        const uint64_t lo = uint64_t(i) * s, hi = uint64_t(i + 1) * s;
+        a.start[i] = uint32_t(a.weight.size());
+        a.first[i] = uint32_t(lo / d);
+        for (uint64_t j = lo / d; j * d < hi; ++j)
+            a.weight.push_back(uint32_t(std::min<uint64_t>((j + 1) * d, hi) - std::max<uint64_t>(j * d, lo)));
+    }
+    a.start[d] = uint32_t(a.weight.size());
+}
+
+// Any ratio: each output texel is the area-weighted average of the source texels under it, colour weighted by alpha.
+template <class Emit>
+bool AreaFill(uint8_t* row, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, const Emit& emit)
+{
+    try {
+        BuildAxis(dw, sw, t_ax);
+        BuildAxis(dh, sh, t_ay);
+        t_area.resize(size_t(dw) * 7);
+    } catch (...) {
+        return false;
+    }
+    const uint64_t total = uint64_t(sw) * sh;
+    for (uint32_t y = 0; y < dh; ++y) {
+        std::fill(t_area.begin(), t_area.end(), 0ull);
+        for (uint32_t ty = t_ay.start[y]; ty < t_ay.start[y + 1]; ++ty) {
+            const uint64_t wy = t_ay.weight[ty];
+            const uint8_t* s = src + size_t(t_ay.first[y] + (ty - t_ay.start[y])) * sw * 4;
+            for (uint32_t x = 0; x < dw; ++x) {
+                uint64_t* acc = &t_area[size_t(x) * 7];
+                const uint8_t* p = s + size_t(t_ax.first[x]) * 4;
+                for (uint32_t tx = t_ax.start[x]; tx < t_ax.start[x + 1]; ++tx, p += 4) {
+                    const uint64_t w = wy * t_ax.weight[tx], wa = w * p[3];
+                    acc[0] += p[0] * wa;
+                    acc[1] += p[1] * wa;
+                    acc[2] += p[2] * wa;
+                    acc[3] += wa;
+                    acc[4] += p[0] * w;
+                    acc[5] += p[1] * w;
+                    acc[6] += p[2] * w;
+                }
+            }
+        }
+        for (uint32_t x = 0; x < dw; ++x) {
+            const uint64_t* acc = &t_area[size_t(x) * 7];
+            uint8_t* o = row + size_t(x) * 4;
+            const uint64_t a = acc[3];
+            for (int c = 0; c < 3; ++c)
+                o[c] = (uint8_t)(a ? (acc[c] + a / 2) / a : (acc[4 + c] + total / 2) / total);
+            o[3] = (uint8_t)((a + total / 2) / total);
+        }
+        emit(y);
+    }
+    return true;
+}
+
+} // namespace
+
+// Writes src (sw x sh RGBA8) into dst (dw x dh at pitch). A whole factor uses nearest when enlarging and an
+// alpha-weighted box average when shrinking; other ratios an alpha-weighted area average. Rows are built in cached
+// memory first; dst may be write-combined.
 bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_t* src, uint32_t sw, uint32_t sh, bool swapRb)
 {
-    if (!dw || !dh || !sw || !sh || dw > kMaxSide || sw > kMaxSide)
+    if (!dw || !dh || !sw || !sh || dw > kMaxSide || sw > kMaxSide || dh > kMaxSide || sh > kMaxSide)
         return false;
     uint8_t row[4 * kMaxSide];
     const size_t rowBytes = size_t(dw) * 4;
@@ -495,9 +568,11 @@ bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_
                 std::swap(row[x], row[x + 2]);
         memcpy(dst + y * pitch, row, rowBytes);
     };
-    if (dw >= sw) {
-        if (dw % sw || dh % sh || dw / sw != dh / sh)
-            return false;
+    const bool enlarge = dw >= sw && dh >= sh && !(dw % sw) && !(dh % sh) && dw / sw == dh / sh;
+    const bool shrink = sw > dw && sh >= dh && !(sw % dw) && !(sh % dh) && sw / dw == sh / dh;
+    if (!enlarge && !shrink)
+        return AreaFill(row, dw, dh, src, sw, sh, emit);
+    if (enlarge) {
         const uint32_t m = dw / sw;
         for (uint32_t y = 0; y < dh; ++y) {
             const uint8_t* s = src + size_t(y / m) * sw * 4;
@@ -511,8 +586,6 @@ bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_
         }
         return true;
     }
-    if (sw % dw || sh % dh || sw / dw != sh / dh)
-        return false;
     const uint32_t m = sw / dw, n = m * m;
     try {
         t_sum.resize(size_t(dw) * 4);
@@ -563,6 +636,14 @@ bool FillRows(uint8_t* dst, size_t pitch, uint32_t dw, uint32_t dh, const uint8_
     }
     return true;
 }
+uint32_t HdScale(uint32_t promoteScale, const Entry* art)
+{
+    const uint32_t s = art && art->scale > 1 ? art->scale : 0;
+    if (promoteScale >= kMinScale && (!s || promoteScale % s == 0))
+        return promoteScale;
+    return s ? s : 1;
+}
+
 void HdNote(const char* what, const char* why, uint32_t w, uint32_t h)
 {
     uint64_t k = Fnv(kFnvOffset, what, strlen(what));

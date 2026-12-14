@@ -662,7 +662,7 @@ const char* MakeStaging(uint32_t w, uint32_t h, const uint8_t* src, uint32_t sw,
     buf->Unmap(0, nullptr);
     if (!ok) {
         buf->Release();
-        return "art is not a whole multiple of the texture size";
+        return "art could not be scaled to the image";
     }
     *out = buf;
     return nullptr;
@@ -2005,7 +2005,7 @@ void Inspect(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z, con
     }
     if (bpp != 4)
         return;
-    const uint32_t k = m.promoteScale >= kMinScale ? m.promoteScale : (m.hit && m.hit->scale > 1 ? m.hit->scale : 1);
+    const uint32_t k = HdScale(m.promoteScale, m.hit);
     if (m.hit && IsStream(*m.hit)) {
         if (!HoldStream(gameRes, tag.t, dd, fp.Footprint.Format, k, m.hit, exact, mask, staged, us, viewed, dropped))
             countMiss();
