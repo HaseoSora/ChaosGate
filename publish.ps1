@@ -163,8 +163,9 @@ function Test-PublicMark([byte[]]$bytes) {
 
 # Public build of the whole package in a temp folder, checked for private strings and test builds.
 function Build-PackageStaging([string[]]$needles) {
-    $csproj = [xml](Get-Content (Join-Path $root 'launcher\ChaosGate.Launcher\ChaosGate.Launcher.csproj') -Raw)
-    $version = ($csproj.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
+    $props = [xml](Get-Content (Join-Path $root 'Directory.Build.props') -Raw)
+    $version = ($props.Project.PropertyGroup | Where-Object { $_.ChaosGateVersion } | Select-Object -First 1).ChaosGateVersion
+    if (-not $version) { throw 'No ChaosGateVersion in Directory.Build.props; package not written.' }
     Assert-NotLocalOnly $Shared
     $staging = Join-Path $env:TEMP 'chaosgate-package'
     if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
@@ -187,6 +188,10 @@ function Build-PackageStaging([string[]]$needles) {
     $launcher = [IO.File]::ReadAllBytes((Join-Path $staging 'ChaosGate.dll'))
     if (Test-Contains $launcher 'CHAOSGATE_TEST_') { throw 'The launcher is a test build; package not written.' }
     if (-not (Test-PublicMark $launcher)) { throw 'The launcher is not a public build; package not written.' }
+    foreach ($dll in @('framework\ChaosGate.Framework.dll', 'ChaosGate.dll')) {
+        $fv = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $staging $dll)).FileVersion
+        if ($fv -ne "$version.0") { throw "$dll is version $fv, not $version; package not written." }
+    }
     if (Test-Path (Join-Path $staging 'framework\ChaosGate.Framework.xml')) { throw 'The framework XML documentation is in the package; package not written.' }
     if (Test-Path (Join-Path $staging 'data')) { throw 'The package has a data folder; package not written.' }
     Assert-NoLocalArt $staging
