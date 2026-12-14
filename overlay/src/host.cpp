@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "log.h"
+#include "memory.h"
 #include "vkcommon.h"
 
 namespace cg::host {
@@ -188,6 +189,7 @@ void Start()
     if (g_started.exchange(true))
         return;
     snprintf(g_status, sizeof(g_status), "starting");
+    memory::StartRootMode();
     std::thread(Run).detach();
 }
 

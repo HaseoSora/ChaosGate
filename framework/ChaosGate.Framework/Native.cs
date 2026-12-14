@@ -167,6 +167,11 @@ internal unsafe struct NativeApi
 
     public delegate* unmanaged<byte*, StreamedTexture*, uint, uint, uint> TexStreamOpen;
     public delegate* unmanaged<uint, void> TexStreamClose;
+
+    public delegate* unmanaged<byte> RootMode;
+    public delegate* unmanaged<int, ulong, uint*, byte> RootArmEx;
+    // Takes the overlay's code-write lock.
+    public delegate* unmanaged<ulong, uint, byte*, byte*, byte, byte> CodeSwap;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -225,9 +230,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 20;
+    public const uint ApiVersion = 21;
 #else
-    public const uint ApiVersion = 19;
+    public const uint ApiVersion = 20;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstring>
 
+#include "codewrite.h"
 #include "graphics.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -379,6 +380,8 @@ uint8_t RootArm(int32_t slot, uint64_t address) { return memory::Arm(slot, addre
 void RootDisarm(int32_t slot) { memory::Disarm(slot); }
 uint8_t RootLatest(int32_t slot, uint64_t* outArgs, uint64_t* outHits) { return memory::Latest(slot, outArgs, outHits); }
 void RootMaintain() { memory::Maintain(); }
+uint8_t RootMode() { return memory::RootMode(); }
+uint8_t RootArmEx(int32_t slot, uint64_t address, uint32_t* reason) { return memory::ArmEx(slot, address, reason); }
 uint8_t TextInputActive() { return overlay::TextInput() == 1 ? 1u : 0u; }
 
 // ImGui's fringe points outward only for clockwise screen order (positive shoelace area with y down).
@@ -518,6 +521,7 @@ const NativeApi kTable = {
     memory::CompareExchange,
     graphics::UiHidden, UiSuppress,
     TexStreamOpen, TexStreamClose,
+    RootMode, RootArmEx, codewrite::Swap,
 };
 
 } // namespace
@@ -565,4 +569,19 @@ extern "C" __declspec(dllexport) void cg_test_text_internals(uint64_t out[12]) {
 extern "C" __declspec(dllexport) uint8_t cg_test_dx12_remove_device() { return cg::texswap::d3d::TestRemoveDevice(); }
 extern "C" __declspec(dllexport) uint8_t cg_test_dx12_block_queue() { return cg::texswap::d3d::TestBlockQueue(); }
 extern "C" __declspec(dllexport) uint8_t cg_test_dx12_unblock_queue() { return cg::texswap::d3d::TestUnblockQueue(); }
+extern "C" __declspec(dllexport) uint8_t cg_test_root_mode() { return cg::memory::RootMode(); }
+extern "C" __declspec(dllexport) uint8_t cg_test_root_arm(int32_t slot, uint64_t address, uint32_t* reason)
+{
+    return cg::memory::ArmEx(slot, address, reason);
+}
+extern "C" __declspec(dllexport) uint8_t cg_test_root_latest(int32_t slot, uint64_t* args, uint64_t* hits)
+{
+    return cg::memory::Latest(slot, args, hits);
+}
+extern "C" __declspec(dllexport) void cg_test_root_disarm(int32_t slot) { cg::memory::Disarm(slot); }
+extern "C" __declspec(dllexport) uint8_t cg_test_code_swap(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t* to,
+                                                           uint8_t restore)
+{
+    return cg::codewrite::Swap(address, len, from, to, restore);
+}
 #endif

@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 20;
+constexpr uint32_t kApiVersion = 21;
 #else
-constexpr uint32_t kApiVersion = 19;
+constexpr uint32_t kApiVersion = 20;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -236,6 +236,16 @@ struct NativeApi {
     // them. maxScale 2..8. 0 = refused, the reason is in the log. Refused while texture swap is unavailable.
     uint32_t (*texStreamOpen)(const char* path, const TexStreamRow* rows, uint32_t count, uint32_t maxScale);
     void (*texStreamClose)(uint32_t handle);
+
+    // v20: root capture by hardware breakpoint or entry trap (memory.h). rootMode: 0 breakpoints, 1 entry traps,
+    // 2 unavailable, 3 not decided yet. rootArmEx returns 1 when armed; *reason: 0 armed, 1 slot busy, 2 outside the
+    // image, 3 not patchable, 4 mode not decided, 5 unavailable, 6 no thread armed, 7 inside a code patch.
+    // 2, 3, 5 and 6 are permanent for that address in this session.
+    uint8_t (*rootMode)();
+    uint8_t (*rootArmEx)(int32_t slot, uint64_t address, uint32_t* reason);
+    // Code writes shared with root traps (codewrite.h). 0 done, 1 bytes differ, 2 VirtualProtect failed,
+    // 3 refused (range, or overlap with a root trap or another patch).
+    uint8_t (*codeSwap)(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t* to, uint8_t restore);
 };
 
 // Filled in by the framework's Initialize.

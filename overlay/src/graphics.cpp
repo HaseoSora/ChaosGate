@@ -22,6 +22,8 @@ constexpr uint32_t kAppProbe = 0x2400;
 constexpr uint32_t kDispatcherScan = 0x4000;
 constexpr ULONGLONG kCaptureTimeoutMs = 10000;
 constexpr ULONGLONG kCaptureRetryMs = 5000;
+// Root mode still being decided, which takes a few ms after host start on most systems.
+constexpr ULONGLONG kModeRetryMs = 500;
 constexpr int kCaptureFailures = 3;
 
 // Window-event handler: void(App* rcx, ..., r9 = event). Calls the console executor.
@@ -200,16 +202,26 @@ uint32_t LocateHide()
     return a;
 }
 
-bool ArmCapture()
+// Last arm refusal; kSlotBusy when every slot was busy.
+uint32_t ArmCapture()
 {
+    uint32_t reason = memory::kSlotBusy;
     for (int slot = 3; slot >= 0; slot--) {
-        if (memory::Arm(slot, g_dispatcher)) {
+        if (memory::ArmEx(slot, g_dispatcher, &reason)) {
             g_slot = slot;
             g_armedAt = GetTickCount64();
-            return true;
+            return memory::kArmed;
         }
+        if (reason != memory::kSlotBusy)
+            break;
     }
-    return false;
+    return reason;
+}
+
+bool PermanentRefusal(uint32_t reason)
+{
+    return reason == memory::kOutsideImage || reason == memory::kNotPatchable || reason == memory::kArmUnavailable ||
+           reason == memory::kNoThreadArmed;
 }
 
 void GiveUp(const char* why)
@@ -275,10 +287,15 @@ void CaptureTick()
             }
             g_hideOffset = LocateHide();
         }
-        if (ArmCapture())
+        const uint32_t reason = ArmCapture();
+        if (reason == memory::kArmed) {
             g_appState = kLocating;
-        else
-            g_retryAt = now + kCaptureRetryMs;
+        } else if (PermanentRefusal(reason)) {
+            g_appState = kUnavailable;
+            GiveUp("memory watches are not available on this system");
+        } else {
+            g_retryAt = now + (reason == memory::kArmPending ? kModeRetryMs : kCaptureRetryMs);
+        }
         return;
     }
     uint64_t args[5] = {};
