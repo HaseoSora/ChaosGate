@@ -78,4 +78,16 @@ uint32_t CompareExchange32(uint32_t* p, uint32_t value, uint32_t expected)
     return expected;
 }
 
+uint8_t CompareExchange8(uint8_t* p, uint8_t value, uint8_t expected)
+{
+    __atomic_compare_exchange_n(p, &expected, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+
+uint64_t CompareExchange64(uint64_t* p, uint64_t value, uint64_t expected)
+{
+    __atomic_compare_exchange_n(p, &expected, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+
 } // namespace cg::raw
