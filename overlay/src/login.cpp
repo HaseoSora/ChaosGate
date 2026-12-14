@@ -148,11 +148,22 @@ bool Type(HWND hwnd, const std::wstring& text)
     return SendPair(enter);
 }
 
+// The server creates (or recreates) account "name" when "name_C" is typed; case unknown, so both.
+bool CreateName(const std::wstring& user)
+{
+    size_t n = user.size();
+    while (n > 0 && (user[n - 1] == L' ' || user[n - 1] == L'\t'))
+        n--;
+    return n >= 2 && user[n - 2] == L'_' && (user[n - 1] == L'C' || user[n - 1] == L'c');
+}
+
 void Run(HWND hwnd, unsigned delayMs, UINT hotkey)
 {
     std::wstring user, pass;
     if (!Load(user, pass)) {
         Log("login: no saved login, or it could not be decrypted for this Windows user");
+    } else if (CreateName(user)) {
+        Log("login: not typed, the saved name ends in _C, which makes the server create the account again");
     } else {
         int waited = 0;
         while (!KeysReleased(hotkey) && waited < 3000) {

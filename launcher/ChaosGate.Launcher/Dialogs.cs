@@ -56,6 +56,12 @@ public sealed class LoginForm : Form
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
+            if (LoginStore.IsCreateName(Username))
+            {
+                MessageBox.Show(this, "A name ending in _C makes the server create the account again, which replaces it. " +
+                    "Save the name without _C.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             DialogResult = DialogResult.OK;
         };
         var cancel = new GateButton { Text = "Cancel", Bounds = new Rectangle(300, 124, 84, 30) };
