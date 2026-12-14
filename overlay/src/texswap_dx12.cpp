@@ -607,11 +607,22 @@ struct Staged {
     uint32_t w, h, f;
 };
 
-// Called with g_regLock held. Writes the entry's art at the texture's size into the game's staging buffer.
-bool WriteHit1x(Entry& e, const Staged& s, long long us)
+// Called with g_regLock held. Writes the entry's art at the texture's size into the game's staging buffer. With follows,
+// art that needs a shrink or an area average is written only once the pack worker has it cached; until then false with
+// *later set. Without, it is scaled here.
+bool WriteHit1x(Entry& e, const Staged& s, long long us, bool follows, bool* later)
 {
+    *later = false;
     const uint8_t* px = e.rgba->data();
-    if (e.scale != 1) {
+    ArtSrc src;
+    if (follows && !CheapScale(s.w, s.h, e.artW, e.artH)) {
+        const ArtState st = LiveArt(e, s.w, s.h, &src);
+        if (st != ArtState::Ready) {
+            *later = st == ArtState::Waiting;
+            return false;
+        }
+        px = src.px->data();
+    } else if (e.scale != 1) {
         try {
             t_base.resize(size_t(s.w) * s.h * 4);
         } catch (...) {
@@ -901,17 +912,21 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
             cwhy = CreateCopy(dd, *o);
         }
         Write wr;
+        // Art that only a shrink or an area average fits to the copy comes through SyncLive once the pack worker has it.
+        const bool artLater = hit && !CheapScale(o->w, o->h, hit->artW, hit->artH);
         if (!cwhy)
-            cwhy = hit ? StageWrite(*o, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), false, &wr)
-                       : StageWrite(*o, t_copy.data(), w, h, false, kk > 1 && UpscaleReady(), &wr);
+            cwhy = hit && !artLater ? StageWrite(*o, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), false, &wr)
+                                    : StageWrite(*o, t_copy.data(), w, h, false, kk > 1 && UpscaleReady(), &wr);
         if (cwhy) {
             why = cwhy;
             o.reset();
         } else {
             if (hdWhy)
                 HdNote(hit ? "HD art not used; shown at the texture's size:" : "HD copy not made; texture stays as uploaded:", hdWhy, w, h);
-            if (kk == 1 && hit)
-                WriteHit1x(*hit, s, us);
+            if (kk == 1 && hit) {
+                bool later;
+                WriteHit1x(*hit, s, us, true, &later);
+            }
             // Without its game pixels the copy still takes art; only going back to them is not possible.
             if (!o->orig.empty()) {
                 g_liveBytes += o->orig.size();
@@ -928,14 +943,18 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
                 } else {
                     ListLocked(o, tag);
                     wr.own = o;
-                    wr.shown = hit ? hit->id : 0;
+                    wr.shown = hit && !artLater ? hit->id : 0;
                     drop = QueueLocked(std::move(wr));
+                    if (artLater)
+                        ListWaitLocked(o, kListArt);
                 }
             }
             if (drop)
                 drop->Release();
             if (lost)
                 return;
+            if (artLater)
+                WantArt(*hit, o->w, o->h);
             if (kk > 1) {
                 g_promoted++;
                 if (hit) {
@@ -952,7 +971,8 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
     }
     if (k > 1)
         HdNote(hit ? "HD art not used; shown at the texture's size:" : "HD copy not made; texture stays as uploaded:", why, w, h);
-    const uint32_t shown = hit && WriteHit1x(*hit, s, us) ? hit->id : 0;
+    bool later;
+    const uint32_t shown = hit && WriteHit1x(*hit, s, us, false, &later) ? hit->id : 0;
     HdNote("texture cannot change while the game runs:", why, w, h);
     if (!tag)
         return;
@@ -1063,7 +1083,8 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
         if (exact == o->exact) {
             RegLock rl;
             Entry* want = Desired(w, h, s.f, exact, mask);
-            const uint32_t shown = want && !IsStream(*want) && WriteHit1x(*want, s, us) ? want->id : 0;
+            bool later;
+            const uint32_t shown = want && !IsStream(*want) && WriteHit1x(*want, s, us, false, &later) ? want->id : 0;
             Excl lk(&g_lock);
             o->shown = o->target = shown;
         } else {
@@ -1087,8 +1108,10 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
     if (same) {
         if (o->k == 1) {
             RegLock rl;
-            if (Entry* want = Desired(w, h, s.f, exact, mask); want && !IsStream(*want))
-                WriteHit1x(*want, s, us);
+            if (Entry* want = Desired(w, h, s.f, exact, mask); want && !IsStream(*want)) {
+                bool later;
+                WriteHit1x(*want, s, us, true, &later);
+            }
         }
         return;
     }
