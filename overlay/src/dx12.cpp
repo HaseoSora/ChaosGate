@@ -1708,7 +1708,7 @@ DWORD WINAPI InitThread(void*)
         Log("dx12: the Vulkan layer is active in this process; the DX12 entry stays inert");
         return 0;
     }
-    Log("dx12: renderer path DX12 (test); the Vulkan layer is not used in this process");
+    Log("dx12: renderer path DX12; the Vulkan layer is not used in this process");
     overlay::SetDx12Mode();
     bool ok = false;
     if (ResolveImports())

@@ -702,7 +702,7 @@ void DrawUi(const FrameInfo& t)
             row("Window", "%.0fx%.0f", io.DisplaySize.x, io.DisplaySize.y);
             row("GPU", "%s", stats.gpuName);
             if (t.dx12)
-                row("Renderer", "DX12 (test), feature level %s", t.dx12->featureLevel);
+                row("Renderer", "DX12, feature level %s", t.dx12->featureLevel);
             else
                 row("Vulkan", "device %u.%u.%u, instance %u.%u", VK_API_VERSION_MAJOR(stats.deviceApi),
                     VK_API_VERSION_MINOR(stats.deviceApi), VK_API_VERSION_PATCH(stats.deviceApi),
