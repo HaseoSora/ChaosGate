@@ -430,6 +430,7 @@ void Run(const char* where, F f)
 
 void UnlistPageLocked(const std::shared_ptr<Page>& p);
 void BuryPageLocked(const std::shared_ptr<Page>& p);
+void UnlistWaitLocked(const Own* o);
 
 ULONG Tag::Release()
 {
@@ -462,6 +463,7 @@ ULONG Tag::Release()
                 if (it != g_owns.end())
                     g_owns.erase(it);
                 g_ownCount = (uint32_t)g_owns.size();
+                UnlistWaitLocked(own.get());
                 if (own->res) {
                     try {
                         g_grave.push_back(own);
@@ -743,6 +745,19 @@ ID3D12Resource* QueueLocked(Write&& w)
     return drop;
 }
 
+// Called with g_lock held. A dropped copy leaves the wait lists, which would otherwise keep it.
+void UnlistWaitLocked(const Own* o)
+{
+    auto drop = [o](std::vector<std::shared_ptr<Own>>& v, std::atomic<uint32_t>& count) {
+        v.erase(std::remove_if(v.begin(), v.end(), [o](const std::shared_ptr<Own>& x) { return x.get() == o; }), v.end());
+        count = (uint32_t)v.size();
+    };
+    if (o->listed & kListArt)
+        drop(g_waitArt, g_waitArtCount);
+    if (o->listed & kListSubmit)
+        drop(g_waitSubmit, g_waitSubmitCount);
+}
+
 // Called with g_lock held. The next SyncLive looks at o: at the next execute, or once the ready count moves.
 void ListWaitLocked(const std::shared_ptr<Own>& o, uint8_t list)
 {
@@ -786,6 +801,7 @@ void DropLocked(const std::shared_ptr<Own>& o, Tag* tag)
     if (it != g_owns.end())
         g_owns.erase(it);
     g_ownCount = (uint32_t)g_owns.size();
+    UnlistWaitLocked(o.get());
     if (tag && tag->own == o) {
         tag->own.reset();
         tag->dropped = true;
@@ -836,7 +852,7 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         try {
             o = std::make_shared<Own>();
             o->name = hit ? hit->name : "game pixels";
-            if (g_liveBytes.load() + size_t(w) * h * 4 <= kMaxLiveBytes)
+            if (g_liveBytes.load() + size_t(w) * h * 4 <= MaxLiveBytes())
                 o->orig.assign(t_copy.begin(), t_copy.begin() + size_t(w) * h * 4);
         } catch (...) {
             why = "out of memory";
@@ -881,12 +897,12 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
                 HdNote(hit ? "HD art not used; shown at the texture's size:" : "HD copy not made; texture stays as uploaded:", hdWhy, w, h);
             if (kk == 1 && hit)
                 WriteHit1x(*hit, s, us);
+            // Without its game pixels the copy still takes art; only going back to them is not possible.
             if (!o->orig.empty()) {
                 g_liveBytes += o->orig.size();
                 o->counted = o->orig.size();
             } else
-                HdNote("texture cannot change while the game runs:", "memory limit for remembered textures", w, h);
-            o->failed = o->orig.empty();
+                HdNote("texture cannot go back to its game pixels while the game runs:", "memory limit for remembered textures", w, h);
             ID3D12Resource* drop = nullptr;
             bool lost = false;
             {
@@ -2294,9 +2310,12 @@ void SyncLive()
         return want && IsStream(*want) && o.k < kMinScale ? nullptr : want;
     };
     for (auto& o : owns) {
-        if (!o->res || o->orig.empty() || o->filling)
+        if (!o->res || o->filling)
             continue;
         Entry* want = desired(*o);
+        // A copy without its game pixels can only take art.
+        if (!want && o->orig.empty())
+            continue;
         const uint32_t target = want ? want->id : 0;
         {
             Excl lk(&g_lock);
@@ -2367,10 +2386,12 @@ void SyncLive()
         const size_t rowBytes = size_t(o.w) * 4;
         const uint64_t bytes = uint64_t(f.pitch) * o.h;
         if (!f.span.len && !f.buf) {
-            if (ringBlocked)
+            // A write larger than the ring goes to its own buffer at once.
+            const bool fits = AlignUp(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) <= kLiveRingBytes;
+            if (fits && ringBlocked)
                 continue;
             const char* why = nullptr;
-            {
+            if (fits) {
                 Excl r(&g_resLock);
                 why = RingCreate(g_liveRing, kLiveRingBytes);
                 if (!why && RingAllocIn(g_liveRing, AlignUp(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT), &f.span)) {
@@ -2379,7 +2400,7 @@ void SyncLive()
                 }
             }
             if (!f.span.len) {
-                if (!why && ++f.ringWaits < kMaxRingWaits) {
+                if (fits && !why && ++f.ringWaits < kMaxRingWaits) {
                     ringBlocked = true;
                     continue;
                 }

@@ -100,9 +100,12 @@ struct Live {
     VkImage game = VK_NULL_HANDLE;
     uint32_t w = 0, h = 0;
     VkFormat format = VK_FORMAT_UNDEFINED;
-    // The game's upload, in the image's channel order. Changed only with g_regLock and d->lock held.
+    // The game's upload, in the image's channel order. Changed only with g_regLock and d->lock held; orig is rewritten in
+    // place only while no Fill holds it. Null when the budget was used up: art can still be written, not the game's pixels.
     uint64_t exact = 0, mask = 0;
-    std::vector<uint8_t> orig;
+    std::shared_ptr<std::vector<uint8_t>> orig;
+    // Bytes counted against the budget.
+    size_t origBytes = 0;
     std::shared_ptr<Promo> promo;
     // Fields below: d->lock.
     // Entry id shown, 0 = the game's own pixels, kShownUnknown until the upload is submitted.
@@ -122,12 +125,13 @@ struct Live {
 
 enum : uint8_t { kListArt = 1, kListSubmit = 2 };
 
-void ReleaseOrig(const Live& lv)
+void ReleaseOrig(Live& lv)
 {
     if (lv.stream)
-        StreamLiveRelease(lv.orig.size());
+        StreamLiveRelease(lv.origBytes);
     else
-        g_liveBytes -= lv.orig.size();
+        g_liveBytes -= lv.origBytes;
+    lv.origBytes = 0;
 }
 
 enum : uint8_t { kRecLayout = 1, kRecShown = 2, kRecHdUpload = 4 };
@@ -249,13 +253,13 @@ struct Op {
 // A live write staged row band by row band, up to kStreamBytesPerSubmit a submit; recorded once every row is in.
 struct Fill {
     std::shared_ptr<Live> live;
-    // Art at sw x sh, which CheapScale turns into tw x th; null: the live image's game pixels.
+    // Pixels at sw x sh, which CheapScale turns into tw x th: the entry's art, or the live image's game pixels.
     std::shared_ptr<const std::vector<uint8_t>> px;
     uint32_t sw = 0, sh = 0, tw = 0, th = 0;
     // Entry id shown once written, and the game content the write was made for.
     uint32_t id = 0;
     uint64_t exact = 0;
-    bool hd = false;
+    bool hd = false, art = false;
     // In Dev::liveRing, or in its own buffer when the ring stayed full.
     RingSpan span;
     Staging own;
@@ -580,27 +584,58 @@ void AddRec(Dev* d, VkCommandBuffer cmd, const std::shared_ptr<Live>& lv, VkImag
     d->recCount = (uint32_t)d->recs.size();
 }
 
+// Called with d->lock held. A live image that is replaced or dropped leaves the wait lists, which would otherwise keep it.
+void UnlistWaitLocked(Dev* d, const Live* lv)
+{
+    auto drop = [lv](std::vector<std::shared_ptr<Live>>& v, std::atomic<uint32_t>& count) {
+        v.erase(std::remove_if(v.begin(), v.end(), [lv](const std::shared_ptr<Live>& x) { return x.get() == lv; }), v.end());
+        count = (uint32_t)v.size();
+    };
+    if (lv->listed & kListArt)
+        drop(d->waitArt, d->waitArtCount);
+    if (lv->listed & kListSubmit)
+        drop(d->waitSubmit, d->waitSubmitCount);
+}
+
 // Called with g_regLock held. Remembers t_copy as the image's game pixels. reserved: the caller already took the pack
-// budget for them; it is given back here on failure.
+// budget for them; it is given back here on failure. Past the budget an HD image is still tracked for art, without them.
 std::shared_ptr<Live> MakeLive(Dev* d, VkImage image, uint32_t w, uint32_t h, VkFormat f, uint64_t exact, uint64_t mask,
                                const std::shared_ptr<Promo>& promo, bool failed = false, bool noHd = false, bool stream = false,
                                bool reserved = false)
 {
     const size_t bytes = size_t(w) * h * 4;
-    if (stream ? !(reserved || StreamLiveReserve(bytes)) : g_liveBytes.load() + bytes > kMaxLiveBytes) {
-        HdNote("texture cannot change while the game runs:",
-               stream ? "memory limit for texture pack textures" : "memory limit for remembered textures", w, h);
-        return nullptr;
+    bool keep = true;
+    if (stream ? !(reserved || StreamLiveReserve(bytes)) : g_liveBytes.load() + bytes > MaxLiveBytes()) {
+        if (stream || !promo) {
+            HdNote("texture cannot change while the game runs:",
+                   stream ? "memory limit for texture pack textures" : "memory limit for remembered textures", w, h);
+            return nullptr;
+        }
+        keep = false;
     }
     std::shared_ptr<Live> lv;
     try {
         lv = std::make_shared<Live>();
-        lv->orig.assign(t_copy.begin(), t_copy.begin() + bytes);
     } catch (...) {
         if (stream)
             StreamLiveRelease(bytes);
         return nullptr;
     }
+    if (keep)
+        try {
+            lv->orig = std::make_shared<std::vector<uint8_t>>(t_copy.begin(), t_copy.begin() + bytes);
+            lv->origBytes = bytes;
+        } catch (...) {
+            if (stream) {
+                StreamLiveRelease(bytes);
+                return nullptr;
+            }
+            if (!promo)
+                return nullptr;
+            keep = false;
+        }
+    if (!keep)
+        HdNote("HD texture cannot go back to its game pixels while the game runs:", "memory limit for remembered textures", w, h);
     lv->stream = stream;
     lv->game = image;
     lv->w = w;
@@ -619,6 +654,7 @@ std::shared_ptr<Live> MakeLive(Dev* d, VkImage image, uint32_t w, uint32_t h, Vk
             ReleaseOrig(*slot);
             if (slot->tracked)
                 d->trackCount--;
+            UnlistWaitLocked(d, slot.get());
         }
         slot = lv;
     } catch (...) {
@@ -627,7 +663,7 @@ std::shared_ptr<Live> MakeLive(Dev* d, VkImage image, uint32_t w, uint32_t h, Vk
         return nullptr;
     }
     if (!stream)
-        g_liveBytes += bytes;
+        g_liveBytes += lv->origBytes;
     if (lv->tracked)
         d->trackCount++;
     d->liveCount = (uint32_t)d->lives.size();
@@ -643,6 +679,7 @@ void DropLiveLocked(Dev* d, VkImage image)
     ReleaseOrig(*it->second);
     if (it->second->tracked)
         d->trackCount--;
+    UnlistWaitLocked(d, gone);
     d->lives.erase(it);
     d->liveCount = (uint32_t)d->lives.size();
     // Command buffers the app freed without beginning again would otherwise keep the pixels alive.
@@ -861,20 +898,40 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
                           : AddStaging(d, *p, t_copy.data(), w, h, false, &staging);
     if (why)
         return PromoUnreadable(d, *p, gameImg, why, w, h);
+    std::shared_ptr<Live> lv;
     {
         std::lock_guard<std::mutex> lk(d->lock);
         p->content = exact;
         p->reuploads++;
         auto li = d->lives.find(gameImg);
-        if (li != d->lives.end() && li->second->orig.size() == size_t(w) * h * 4) {
-            Live& lv = *li->second;
-            lv.exact = exact;
-            lv.mask = mask;
-            memcpy(lv.orig.data(), t_copy.data(), lv.orig.size());
-            AddRec(d, cmd, li->second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, hit ? hit->id : 0);
-            if (later)
-                ListWaitLocked(d, li->second, kListArt);
+        if (li != d->lives.end()) {
+            lv = li->second;
+            lv->exact = exact;
+            lv->mask = mask;
+            const size_t bytes = size_t(w) * h * 4;
+            if (lv->orig && lv->orig->size() == bytes) {
+                // A Fill may still be staging the old pixels from its own reference.
+                if (lv->orig.use_count() == 1) {
+                    memcpy(lv->orig->data(), t_copy.data(), bytes);
+                } else {
+                    try {
+                        lv->orig = std::make_shared<std::vector<uint8_t>>(t_copy.begin(), t_copy.begin() + bytes);
+                    } catch (...) {
+                        ReleaseOrig(*lv);
+                        lv->orig.reset();
+                    }
+                }
+            }
         }
+    }
+    // Its game pixels did not fit the budget at the promotion: tracked now, at least for art.
+    if (!lv)
+        lv = MakeLive(d, gameImg, w, h, f, exact, mask, p);
+    if (lv) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        AddRec(d, cmd, lv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, hit ? hit->id : 0);
+        if (later)
+            ListWaitLocked(d, lv, kListArt);
     }
     RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (later)
@@ -2548,75 +2605,101 @@ void Pump(Dev* d, VkQueue queue)
         ~Release() { v.clear(); }
     } release{lives};
 
-    std::lock_guard<std::mutex> rl(g_regLock);
-    auto desired = [](const Live& lv) {
-        Entry* want = Desired(lv.w, lv.h, lv.format, lv.exact, lv.mask);
-        return want && IsStream(*want) && !lv.promo ? nullptr : want;
-    };
-    for (auto& lv : lives) {
-        Entry* want = desired(*lv);
-        const uint32_t id = want ? want->id : 0;
-        VkImage target = VK_NULL_HANDLE;
-        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-        bool gaveUp = false, writable = false, hd = false;
-        uint32_t tw = 0, th = 0;
-        {
-            std::lock_guard<std::mutex> lk(d->lock);
-            auto li = d->lives.find(lv->game);
-            if (li == d->lives.end() || li->second != lv || lv->failed || lv->shown == id)
-                continue;
-            if (lv->promo && (!lv->promo->active || !lv->promo->hd)) {
-                lv->failed = true;
-                continue;
-            }
-            hd = lv->promo != nullptr;
-            tw = hd ? lv->promo->w : lv->w;
-            th = hd ? lv->promo->h : lv->h;
-            if (lv->filling)
-                continue;
-            writable = WritableLocked(*lv, queue, &target, &layout, &gaveUp);
-            if (!writable && !gaveUp)
-                ListWaitLocked(d, lv, kListSubmit);
-        }
-        if (gaveUp)
-            LiveNote(hd ? "the game did not use the HD image's queue" : "the texture's layout stayed unknown on this queue", lv->w, lv->h);
-        if (!writable)
-            continue;
-        Fill f;
-        f.live = lv;
-        f.id = id;
-        f.exact = lv->exact;
-        f.tw = tw;
-        f.th = th;
-        f.hd = hd;
-        if (want) {
-            ArtSrc src;
-            const ArtState st = LiveArt(*want, tw, th, &src);
-            if (st == ArtState::Waiting) {
+    // The registry is read under g_regLock; staging, recording and the submit run without it.
+    std::vector<uint32_t> wantIds;
+    {
+        std::unique_lock<std::mutex> rl(g_regLock);
+        auto desired = [](const Live& lv) {
+            Entry* want = Desired(lv.w, lv.h, lv.format, lv.exact, lv.mask);
+            return want && IsStream(*want) && !lv.promo ? nullptr : want;
+        };
+        for (auto& lv : lives) {
+            Entry* want = desired(*lv);
+            const uint32_t id = want ? want->id : 0;
+            VkImage target = VK_NULL_HANDLE;
+            VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            bool gaveUp = false, writable = false, hd = false, noOrig = false;
+            uint32_t tw = 0, th = 0;
+            std::shared_ptr<const std::vector<uint8_t>> orig;
+            {
                 std::lock_guard<std::mutex> lk(d->lock);
-                ListWaitLocked(d, lv, kListArt);
+                auto li = d->lives.find(lv->game);
+                if (li == d->lives.end() || li->second != lv || lv->failed || lv->shown == id)
+                    continue;
+                if (lv->promo && (!lv->promo->active || !lv->promo->hd)) {
+                    lv->failed = true;
+                    continue;
+                }
+                hd = lv->promo != nullptr;
+                tw = hd ? lv->promo->w : lv->w;
+                th = hd ? lv->promo->h : lv->h;
+                if (lv->filling)
+                    continue;
+                orig = lv->orig;
+                noOrig = !want && !orig;
+                if (!noOrig) {
+                    writable = WritableLocked(*lv, queue, &target, &layout, &gaveUp);
+                    if (!writable && !gaveUp)
+                        ListWaitLocked(d, lv, kListSubmit);
+                }
+            }
+            if (noOrig)
+                LiveNote("its game pixels were not kept (memory limit for remembered textures)", lv->w, lv->h);
+            if (gaveUp)
+                LiveNote(hd ? "the game did not use the HD image's queue" : "the texture's layout stayed unknown on this queue", lv->w, lv->h);
+            if (!writable)
+                continue;
+            Fill f;
+            f.live = lv;
+            f.id = id;
+            f.exact = lv->exact;
+            f.tw = tw;
+            f.th = th;
+            f.hd = hd;
+            if (want) {
+                ArtSrc src;
+                const ArtState st = LiveArt(*want, tw, th, &src);
+                if (st == ArtState::Waiting) {
+                    std::lock_guard<std::mutex> lk(d->lock);
+                    ListWaitLocked(d, lv, kListArt);
+                    continue;
+                }
+                if (st == ArtState::Failed) {
+                    LiveNote("art could not be scaled to the image", lv->w, lv->h);
+                    std::lock_guard<std::mutex> lk(d->lock);
+                    lv->failed = true;
+                    continue;
+                }
+                f.px = std::move(src.px);
+                f.sw = src.w;
+                f.sh = src.h;
+                f.art = true;
+            } else {
+                f.px = std::move(orig);
+                f.sw = lv->w;
+                f.sh = lv->h;
+            }
+            try {
+                d->fills.push_back(std::move(f));
+            } catch (...) {
+                d->retry = true;
                 continue;
             }
-            if (st == ArtState::Failed) {
-                LiveNote("art could not be scaled to the image", lv->w, lv->h);
-                std::lock_guard<std::mutex> lk(d->lock);
-                lv->failed = true;
-                continue;
-            }
-            f.px = std::move(src.px);
-            f.sw = src.w;
-            f.sh = src.h;
-        } else {
-            f.sw = lv->w;
-            f.sh = lv->h;
+            lv->filling = true;
         }
         try {
-            d->fills.push_back(std::move(f));
+            wantIds.reserve(d->fills.size());
+            for (Fill& f : d->fills) {
+                Entry* want = f.live ? desired(*f.live) : nullptr;
+                wantIds.push_back(want ? want->id : 0);
+            }
         } catch (...) {
-            d->retry = true;
-            continue;
+            wantIds.clear();
         }
-        lv->filling = true;
+    }
+    if (wantIds.size() != d->fills.size()) {
+        d->retry = true;
+        return;
     }
 
     // Stage up to kStreamBytesPerSubmit of rows, oldest fill first; a fill that cannot get ring space holds back the
@@ -2634,10 +2717,7 @@ void Pump(Dev* d, VkQueue queue)
             alive = li != d->lives.end() && li->second == f.live && !lv.failed;
             keep = alive && lv.exact == f.exact && (!lv.promo || (lv.promo->active && lv.promo->hd));
         }
-        if (keep) {
-            Entry* want = desired(lv);
-            keep = (want ? want->id : 0) == f.id;
-        }
+        keep = keep && wantIds[i] == f.id;
         if (!keep) {
             DropFill(d, f);
             if (alive) {
@@ -2649,10 +2729,12 @@ void Pump(Dev* d, VkQueue queue)
         }
         const size_t rowBytes = size_t(f.tw) * 4, bytes = rowBytes * f.th;
         if (!f.span.len && !f.own.buf) {
-            if (ringBlocked)
+            // A write larger than the ring goes to its own buffer at once.
+            const bool fits = AlignUp(bytes, kRingAlign) <= kLiveRingBytes;
+            if (fits && ringBlocked)
                 continue;
             const char* why = nullptr;
-            {
+            if (fits) {
                 std::lock_guard<std::mutex> lk(d->resLock);
                 why = RingCreate(d, d->liveRing, kLiveRingBytes);
                 if (!why && RingAllocIn(d->liveRing, AlignUp(bytes, kRingAlign), &f.span)) {
@@ -2661,7 +2743,7 @@ void Pump(Dev* d, VkQueue queue)
                 }
             }
             if (!f.span.len) {
-                if (!why && ++f.ringWaits < kMaxRingWaits) {
+                if (fits && !why && ++f.ringWaits < kMaxRingWaits) {
                     ringBlocked = true;
                     continue;
                 }
@@ -2678,8 +2760,8 @@ void Pump(Dev* d, VkQueue queue)
         if (f.rows < f.th && budget >= rowBytes) {
             const uint32_t n = uint32_t(std::min<size_t>(f.th - f.rows, budget / rowBytes));
             uint8_t* base = f.span.len ? d->liveRing.map + f.span.off : f.ownMap;
-            const uint8_t* src = f.px ? f.px->data() : lv.orig.data();
-            FillBand(base + size_t(f.rows) * rowBytes, rowBytes, f.tw, src, f.sw, f.px && IsBgra8(lv.format), f.rows, f.rows + n);
+            FillBand(base + size_t(f.rows) * rowBytes, rowBytes, f.tw, f.px->data(), f.sw, f.art && IsBgra8(lv.format), f.rows,
+                     f.rows + n);
             f.rows += n;
             budget -= size_t(n) * rowBytes;
         }
