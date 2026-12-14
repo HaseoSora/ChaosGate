@@ -636,6 +636,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         cg::hudlayer::vk::Mark(s->hud, cmd, index, 3);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");
+            cg::hudlayer::vk::Disarm(s->hud, index);
             renewFence();
             return VK_NULL_HANDLE;
         }
@@ -652,6 +653,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         VkResult r = d->QueueSubmit(queue, 1, &si, fence);
         if (r != VK_SUCCESS) {
             cg::Log("overlay: vkQueueSubmit failed result=%d", r);
+            cg::hudlayer::vk::Disarm(s->hud, index);
             renewFence();
             return VK_NULL_HANDLE;
         }

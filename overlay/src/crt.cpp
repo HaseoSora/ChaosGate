@@ -45,7 +45,7 @@ SRWLOCK g_lock = SRWLOCK_INIT;
 State g_state{};
 uint8_t g_phase = kIdle;
 Offsets g_off{};
-bool g_loggedValues = false, g_loggedFirst = false;
+bool g_loggedValues = false, g_loggedFirst = false, g_loggedFilter = false;
 char g_why[96] = "not read yet";
 
 #ifdef CG_TEST
@@ -166,7 +166,7 @@ void ReadFrame(uint64_t app)
         s.controls[i] = At<float>(buf, g_off.controls + kControlsSkip + 4 * i);
         finite = finite && std::isfinite(s.controls[i]);
     }
-    if (crtOn > 1 || preset > 2 || (filter != 0 && filter != 3) || aspect > 2 || !finite) {
+    if (crtOn > 1 || preset > 2 || filter > 3 || aspect > 2 || !finite) {
         if (!g_loggedValues) {
             g_loggedValues = true;
             Log("crt: unexpected values (crt %u, preset %u, filter %u, aspect %u%s); state off while they last", crtOn, preset,
@@ -179,6 +179,10 @@ void ReadFrame(uint64_t app)
     s.kind = preset == 1 ? kRoyale : preset == 2 ? kLottes : crtOn ? kBasic : kOff;
     s.aspect = aspect;
     s.imageFilter = filter;
+    if (filter != 0 && filter != 3 && !g_loggedFilter) {
+        g_loggedFilter = true;
+        Log("crt: image_filter %u", filter);
+    }
     const float res = s.controls[7];
     s.crtResolution = res >= 2.0f ? 2u : res >= 1.0f ? 1u : 0u;
     if (!g_loggedFirst) {
@@ -258,7 +262,7 @@ void Describe(char* out, unsigned size)
         return;
     }
     snprintf(out, size, "%s, thickness %.2f, gain %.2f, saturation %.2f, aspect %s%s", kKinds[s.kind < 4 ? s.kind : 0], s.thickness,
-             s.gain, s.saturation, s.aspect == 0 ? "4:3" : s.aspect == 1 ? "16:9" : "stretch", s.imageFilter ? ", FXAA" : "");
+             s.gain, s.saturation, s.aspect == 0 ? "4:3" : s.aspect == 1 ? "16:9" : "stretch", s.imageFilter == 3 ? ", FXAA" : "");
 }
 
 } // namespace cg::crt

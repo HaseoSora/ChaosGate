@@ -11,7 +11,7 @@ struct State {
     uint8_t available;
     uint8_t kind;
     uint8_t aspect;      // 0 4:3, 1 16:9, 2 stretch
-    uint8_t imageFilter; // 0 off, 3 FXAA
+    uint8_t imageFilter; // image_filter as stored: 0 off, 3 read as FXAA
     uint32_t crtResolution;
     float thickness, gain, saturation;
     float controls[kControls]; // settings.xml order of shader_controls

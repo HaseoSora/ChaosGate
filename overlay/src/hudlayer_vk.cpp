@@ -373,9 +373,12 @@ void DestroyAll(Swap& s)
 
 Swap* Ensure(Swap*& s, const Target& t)
 {
-    if (s && (s->deviceKey != t.deviceKey || s->format != t.format || s->extent.width != t.extent.width ||
-              s->extent.height != t.extent.height || s->mainPass != t.mainPass || s->images != t.images))
-        Destroy(s);
+    // Resources are freed with the swapchain (layer.cpp), never inside a frame being recorded.
+    if (s && !s->failed && (s->deviceKey != t.deviceKey || s->format != t.format || s->extent.width != t.extent.width ||
+                            s->extent.height != t.extent.height || s->mainPass != t.mainPass || s->images != t.images)) {
+        s->failed = true;
+        hudlayer::BackendFailed("the swapchain changed under it");
+    }
     if (!s) {
         s = new Swap();
         s->deviceKey = t.deviceKey;
@@ -451,7 +454,8 @@ bool Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index)
     const bool timing = s->queries && (plan.active || timePlain);
     if (timing) {
         s->f.CmdResetQueryPool(cmd, s->queries, index * kQueries, kQueries);
-        Stamp(*s, cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, index, 0);
+        // After earlier queue work, so the game's frame still in flight is not counted.
+        Stamp(*s, cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, index, 0);
         s->timed[index] = kTimedPlain;
         s->armed = index;
     }
@@ -514,6 +518,12 @@ void Mark(Swap* s, VkCommandBuffer cmd, uint32_t index, uint32_t at)
 {
     if (s && s->armed == index)
         Stamp(*s, cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, index, at);
+}
+
+void Disarm(Swap* s, uint32_t index)
+{
+    if (s && s->armed == index && index < s->timed.size())
+        s->timed[index] = kNotTimed;
 }
 
 void Destroy(Swap*& s)

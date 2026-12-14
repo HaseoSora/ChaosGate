@@ -11,25 +11,29 @@ public enum CrtAspect { Original = 0, Widescreen = 1, Stretch = 2 }
 /// <summary>The game's shader controls, as its Options menu sets them.</summary>
 public readonly struct CrtControls
 {
-    private readonly float[] _v;
-    internal CrtControls(float[] v) => _v = v;
-    private float At(int i) => _v != null && i < _v.Length ? _v[i] : 0f;
+    internal unsafe CrtControls(float* v)
+    {
+        RoyaleScanline = v[0]; RoyaleBeam = v[1]; RoyaleGlow = v[2]; RoyaleMask = v[3];
+        LottesScanline = v[4]; LottesMask = v[5]; LottesCurve = v[6]; CrtResolution = v[7];
+        RoyaleFilter = v[8]; RoyaleBorderWidth = v[9]; RoyaleBorderDarkness = v[10]; RoyaleBloom = v[11];
+        LottesSharpness = v[12]; LottesCorners = v[13];
+    }
 
-    public float RoyaleScanline => At(0);
-    public float RoyaleBeam => At(1);
-    public float RoyaleGlow => At(2);
-    public float RoyaleMask => At(3);
-    public float LottesScanline => At(4);
-    public float LottesMask => At(5);
-    public float LottesCurve => At(6);
+    public float RoyaleScanline { get; }
+    public float RoyaleBeam { get; }
+    public float RoyaleGlow { get; }
+    public float RoyaleMask { get; }
+    public float LottesScanline { get; }
+    public float LottesMask { get; }
+    public float LottesCurve { get; }
     /// <summary>0: 512x448, 1: 1024x896, 2: full resolution.</summary>
-    public float CrtResolution => At(7);
-    public float RoyaleFilter => At(8);
-    public float RoyaleBorderWidth => At(9);
-    public float RoyaleBorderDarkness => At(10);
-    public float RoyaleBloom => At(11);
-    public float LottesSharpness => At(12);
-    public float LottesCorners => At(13);
+    public float CrtResolution { get; }
+    public float RoyaleFilter { get; }
+    public float RoyaleBorderWidth { get; }
+    public float RoyaleBorderDarkness { get; }
+    public float RoyaleBloom { get; }
+    public float LottesSharpness { get; }
+    public float LottesCorners { get; }
 }
 
 /// <summary>The game's CRT filter settings, read from the game every frame (API level 17). Read only.</summary>
@@ -45,6 +49,9 @@ public readonly struct CrtFilter
     public CrtAspect Aspect { get; init; }
     /// <summary>0: 512x448, 1: 1024x896, 2: full resolution.</summary>
     public int Resolution { get; init; }
+    /// <summary>The game's image_filter setting as stored; 0 is off.</summary>
+    public int ImageFilter { get; init; }
+    /// <summary>True for image_filter 3, the FXAA entry.</summary>
     public bool Fxaa { get; init; }
     /// <summary>Where the game's picture sits in the window, in window coordinates.</summary>
     public Vector2 PicturePos { get; init; }
@@ -64,9 +71,6 @@ public sealed unsafe partial class GameInfo
             NativeCrtState s;
             if (Native.Api->CrtState(&s, (uint)sizeof(NativeCrtState)) == 0)
                 return default;
-            var controls = new float[14];
-            for (var i = 0; i < controls.Length; i++)
-                controls[i] = s.Controls[i];
             return new CrtFilter
             {
                 Available = true,
@@ -76,10 +80,11 @@ public sealed unsafe partial class GameInfo
                 Saturation = s.Saturation,
                 Aspect = (CrtAspect)s.Aspect,
                 Resolution = (int)s.CrtResolution,
+                ImageFilter = s.ImageFilter,
                 Fxaa = s.ImageFilter == 3,
                 PicturePos = s.PicturePos,
                 PictureSize = s.PictureSize,
-                Controls = new CrtControls(controls),
+                Controls = new CrtControls(s.Controls),
             };
         }
     }

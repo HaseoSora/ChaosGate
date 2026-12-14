@@ -24,6 +24,8 @@ bool Record(Swap*& s, const Target& t, VkCommandBuffer cmd, uint32_t index);
 void Composite(Swap* s, VkCommandBuffer cmd);
 // GPU timestamps: 2 after the composite (inside the main pass), 3 after the main pass.
 void Mark(Swap* s, VkCommandBuffer cmd, uint32_t index, uint32_t at);
+// The command buffer was not submitted: its timestamps will not be written.
+void Disarm(Swap* s, uint32_t index);
 // The swapchain's fences are signalled.
 void Destroy(Swap*& s);
 
