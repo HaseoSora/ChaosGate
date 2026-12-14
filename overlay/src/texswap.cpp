@@ -3294,26 +3294,29 @@ VKAPI_ATTR VkResult VKAPI_CALL H_UnmapMemory2(VkDevice device, const VkMemoryUnm
 }
 
 // wgpu's upload staging buffers are MAP_WRITE|COPY_SRC, which is TRANSFER_SRC alone in Vulkan. With usage flags 2 in the
-// chain ci->usage is ignored, so such buffers are left alone.
+// chain ci->usage is ignored, so such buffers are left alone, as are sparse, protected and external-memory buffers.
 bool IsStagingInfo(const VkBufferCreateInfo* ci)
 {
-    if (ci->usage != VK_BUFFER_USAGE_TRANSFER_SRC_BIT)
+    if (ci->usage != VK_BUFFER_USAGE_TRANSFER_SRC_BIT || ci->flags != 0)
         return false;
     for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
-        if (p->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO)
+        if (p->sType == VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO ||
+            p->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
             return false;
     return true;
 }
 
 // Drops the uncached host-visible types from a staging buffer's memory type bits. gpu-allocator then cannot take the
 // BAR type for its CpuToGpu allocation and falls back to the first HOST_VISIBLE|HOST_COHERENT type left, a cached one.
-void SteerUpload(Dev* d, uint32_t* bits)
+// counted: a real buffer, not a GetDeviceBufferMemoryRequirements probe.
+void SteerUpload(Dev* d, uint32_t* bits, bool counted)
 {
     const uint32_t nb = *bits & d->uploadKeep;
     if (nb == *bits || !(nb & d->uploadCached) || ((*bits & d->uploadDl) && !(nb & d->uploadDl)))
         return;
     *bits = nb;
-    d->uploadMoved.fetch_add(1, std::memory_order_relaxed);
+    if (counted)
+        d->uploadMoved.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool IsStagingBuffer(Dev* d, VkBuffer buffer)
@@ -3329,7 +3332,7 @@ VKAPI_ATTR void VKAPI_CALL H_GetBufferMemoryRequirements(VkDevice device, VkBuff
         return;
     d->GetBufferMemoryRequirements(device, buffer, req);
     if (d->uploadSteer && req && IsStagingBuffer(d, buffer))
-        SteerUpload(d, &req->memoryTypeBits);
+        SteerUpload(d, &req->memoryTypeBits, true);
 }
 
 template <bool Khr>
@@ -3341,7 +3344,7 @@ VKAPI_ATTR void VKAPI_CALL H_GetBufferMemoryRequirements2(VkDevice device, const
         return;
     (Khr ? d->GetBufferMemoryRequirements2KHR : d->GetBufferMemoryRequirements2)(device, info, req);
     if (d->uploadSteer && info && req && IsStagingBuffer(d, info->buffer))
-        SteerUpload(d, &req->memoryRequirements.memoryTypeBits);
+        SteerUpload(d, &req->memoryRequirements.memoryTypeBits, true);
 }
 
 template <bool Khr>
@@ -3353,7 +3356,7 @@ VKAPI_ATTR void VKAPI_CALL H_GetDeviceBufferMemoryRequirements(VkDevice device, 
         return;
     (Khr ? d->GetDeviceBufferMemoryRequirementsKHR : d->GetDeviceBufferMemoryRequirements)(device, info, req);
     if (d->uploadSteer && info && info->pCreateInfo && req && IsStagingInfo(info->pCreateInfo))
-        SteerUpload(d, &req->memoryRequirements.memoryTypeBits);
+        SteerUpload(d, &req->memoryRequirements.memoryTypeBits, false);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL H_CreateBuffer(VkDevice device, const VkBufferCreateInfo* ci, const VkAllocationCallbacks* a,
@@ -3948,6 +3951,7 @@ void PlanUploadMemory(Dev* d, VkPhysicalDeviceType deviceType)
     }
     const VkPhysicalDeviceMemoryProperties& mp = d->memProps;
     const uint32_t count = std::min<uint32_t>(mp.memoryTypeCount, 32);
+    const bool discrete = deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     uint32_t slow = 0, cached = 0, dl = 0, valid = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const VkMemoryPropertyFlags fl = mp.memoryTypes[i].propertyFlags;
@@ -3956,10 +3960,10 @@ void PlanUploadMemory(Dev* d, VkPhysicalDeviceType deviceType)
             dl |= bit;
         if (!(fl & ~kWgpu))
             valid |= bit;
-        if ((fl & kHv) && !(fl & kCached))
+        // On a discrete GPU host-visible device-local memory is BAR, cached flag or not.
+        if ((fl & kHv) && (!(fl & kCached) || (discrete && (fl & kDl))))
             slow |= bit;
-        if ((fl & (kHv | kHc | kCached)) == (kHv | kHc | kCached) && !(fl & ~(kDl | kHv | kHc | kCached)) &&
-            !(deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && (fl & kDl)))
+        if ((fl & (kHv | kHc | kCached)) == (kHv | kHc | kCached) && !(fl & ~(kDl | kHv | kHc | kCached)) && !(discrete && (fl & kDl)))
             cached |= bit;
     }
     if (g_cfg.noCachedMemory)
