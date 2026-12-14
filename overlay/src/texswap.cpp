@@ -1128,11 +1128,22 @@ bool WriteStaged(Dev* d, const Staged& s, const uint8_t* rgba)
     return true;
 }
 
-// Called with g_regLock held. Writes the entry's art at the texture's size into the staged upload.
-bool WriteHit1x(Dev* d, Entry& e, const Staged& s, long long us)
+// Called with g_regLock held. Writes the entry's art at the texture's size into the staged upload. With follows, art that
+// needs a shrink or an area average comes from the pack worker: false with *later set while it is made, and a live
+// write brings it. Without, it is scaled here.
+bool WriteHit1x(Dev* d, Entry& e, const Staged& s, long long us, bool follows, bool* later)
 {
+    *later = false;
     const uint8_t* px = e.rgba->data();
-    if (e.scale != 1) {
+    ArtSrc src;
+    if (follows && !CheapScale(s.w, s.h, e.artW, e.artH)) {
+        const ArtState st = LiveArt(e, s.w, s.h, &src);
+        if (st != ArtState::Ready) {
+            *later = st == ArtState::Waiting;
+            return false;
+        }
+        px = src.px->data();
+    } else if (e.scale != 1) {
         try {
             t_base.resize(size_t(s.w) * s.h * 4);
         } catch (...) {
@@ -2447,9 +2458,20 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
             // The game uploads the remembered pixels again: keep what the registry asks for.
             std::lock_guard<std::mutex> rl(g_regLock);
             Entry* want = Desired(w, h, f, exact, mask);
-            const uint32_t shown = want && !IsStream(*want) && WriteHit1x(d, *want, staged, us) ? want->id : 0;
-            std::lock_guard<std::mutex> lk(d->lock);
-            AddRec(d, cmd, live, layout, kRecLayout | kRecShown, shown);
+            bool follows, later = false;
+            {
+                std::lock_guard<std::mutex> lk(d->lock);
+                follows = !live->failed;
+            }
+            const uint32_t shown = want && !IsStream(*want) && WriteHit1x(d, *want, staged, us, follows, &later) ? want->id : 0;
+            {
+                std::lock_guard<std::mutex> lk(d->lock);
+                AddRec(d, cmd, live, layout, kRecLayout | kRecShown, shown);
+                if (later)
+                    ListWaitLocked(d, live, kListArt);
+            }
+            if (later)
+                WantArt(*want, w, h);
             return;
         }
         DropLive(d, dstImage);
@@ -2484,16 +2506,21 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     }
     if (k >= kMinScale && Promote(d, cmd, dstImage, k, hit, exact, mask, us, &noHd, layout, gpu))
         return;
-    const uint32_t shown = hit && WriteHit1x(d, *hit, staged, us) ? hit->id : 0;
     // Live writes into the game's image use its tracked layout, which only plain sampled textures keep simple.
     const bool plain = !(img.usage & ~kPlainUsage) && img.sharing == VK_SHARING_MODE_EXCLUSIVE && img.tiling == VK_IMAGE_TILING_OPTIMAL;
     if (!plain)
         HdNote("texture cannot change while the game runs:", "image is not a plain optimal-tiled exclusive texture", w, h);
-    if (g_cfg.enabled)
-        if (auto lv = MakeLive(d, dstImage, w, h, f, exact, mask, nullptr, !plain, noHd)) {
-            std::lock_guard<std::mutex> lk2(d->lock);
-            AddRec(d, cmd, lv, layout, kRecLayout | kRecShown, shown);
-        }
+    std::shared_ptr<Live> lv = g_cfg.enabled ? MakeLive(d, dstImage, w, h, f, exact, mask, nullptr, !plain, noHd) : nullptr;
+    bool later = false;
+    const uint32_t shown = hit && WriteHit1x(d, *hit, staged, us, lv && plain, &later) ? hit->id : 0;
+    if (lv) {
+        std::lock_guard<std::mutex> lk2(d->lock);
+        AddRec(d, cmd, lv, layout, kRecLayout | kRecShown, shown);
+        if (later)
+            ListWaitLocked(d, lv, kListArt);
+    }
+    if (later)
+        WantArt(*hit, w, h);
 }
 
 // ---------------------------------------------------------------- live writes
