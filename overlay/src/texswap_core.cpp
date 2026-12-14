@@ -85,6 +85,12 @@ void ReadConfig()
     wchar_t us[12] = L"";
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_SLOWREAD", us, 12);
     g_cfg.slowReadUs = (uint32_t)wcstoul(us, nullptr, 10);
+    us[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_STREAMDELAY", us, 12);
+    g_cfg.streamDelayMs = (uint32_t)wcstoul(us, nullptr, 10);
+    us[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_STREAMCACHE", us, 12);
+    g_cfg.streamCacheBytes = size_t(wcstoul(us, nullptr, 10)) << 10;
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOGPU", v, 4);
     g_cfg.noGpuFirst = v[0] == L'1';
@@ -370,9 +376,13 @@ void Skip(const char* why, uint32_t w, uint32_t h, uint32_t f, uint32_t regions)
 
 void CollectWants(uint32_t w, uint32_t h, uint32_t f, size_t prefixBytes, Wants* out)
 {
-    if (StreamPackWants(w, h, f)) {
+    bool learned = false;
+    if (StreamPackWants(w, h, f, &learned)) {
         out->exact = true;
-        out->prefixKnown = false;
+        if (learned)
+            out->streamPrefix = true;
+        else
+            out->prefixKnown = false;
     }
     auto note = [&](const Key& k) {
         if (k.width != w || k.height != h || !FormatAccepts(k.format, f))
@@ -428,6 +438,8 @@ MatchResult MatchLocked(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint
         for (const PromoteKey& p : g_cfg.promote)
             learn(p.key);
     }
+    if (r.hit && IsStream(*r.hit))
+        LearnStreamPrefix(*r.hit, prefixState);
     return r;
 }
 

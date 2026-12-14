@@ -334,7 +334,7 @@ internal static partial class PluginManager
 #endif
 
     // First ChaosGate version that accepted each level. 2 and 4 are retired.
-    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5", [11] = "0.8.6", [12] = "0.8.7", [13] = "0.8.18", [14] = "0.8.25" };
+    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5", [11] = "0.8.6", [12] = "0.8.7", [13] = "0.8.18", [14] = "0.8.25", [15] = "0.8.31" };
 
     public static bool Accepts(int level) => ApiLevels.Contains(level);
 

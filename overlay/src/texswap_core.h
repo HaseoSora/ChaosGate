@@ -17,6 +17,7 @@
 namespace cg::texswap::core {
 
 constexpr uint32_t kMaxSide = 2048;
+// Ids of texture pack rows; registry ids stay below it.
 constexpr uint32_t kStreamIdBit = 0x80000000u;
 constexpr size_t kMaxRegistryBytes = size_t(64) << 20;
 // Pixels of remembered game uploads, kept so a live change can be undone.
@@ -86,6 +87,9 @@ struct Config {
          keepDevice = false, loseGpu = false;
     // Microseconds per 64 KB added to each CPU read of staged text pages, as on uncached BAR staging.
     uint32_t slowReadUs = 0;
+    // Texture pack loads wait this long first; the pack cache holds this many bytes (0 = default).
+    uint32_t streamDelayMs = 0;
+    size_t streamCacheBytes = 0;
     std::vector<PromoteKey> promote;
 };
 
@@ -122,13 +126,16 @@ struct Entry {
     uint32_t id = 0;
     Key key{};
     uint32_t artW = 0, artH = 0, scale = 1;
-    uint32_t streamPack = 0;
+    // Texture pack rows: the pack's handle and the row's index in it.
+    uint32_t streamPack = 0, streamRow = 0;
     std::vector<uint8_t> rgba;
     std::string name;
     bool enabled = true;
     uint64_t hits = 0;
     uint32_t lastFormat = 0;
 };
+
+inline bool IsStream(const Entry& e) { return (e.id & kStreamIdBit) != 0; }
 
 extern std::mutex g_regLock;
 // Takes g_regLock into lk; false when a backend failed while waiting.
@@ -210,6 +217,8 @@ struct Wants {
     // Every exact key of this size has a learned prefix state of prefixBytes.
     bool prefixKnown = true;
     size_t prefixCount = 0;
+    // Texture pack rows of this size all have learned states; StreamPrefixPossible checks them.
+    bool streamPrefix = false;
     uint64_t prefixStates[kMaxPrefixKeys];
 };
 // Called with g_regLock held.
