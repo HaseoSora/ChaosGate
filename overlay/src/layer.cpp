@@ -23,7 +23,8 @@ template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(han
 
 #define CG_INSTANCE_FUNCS(X) \
     X(DestroyInstance) X(CreateWin32SurfaceKHR) X(DestroySurfaceKHR) \
-    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties)
+    X(GetPhysicalDeviceProperties) X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties) \
+    X(GetPhysicalDeviceFormatProperties)
 
 #define CG_DEVICE_FUNCS(X) \
     X(DestroyDevice) X(GetDeviceQueue) X(GetDeviceQueue2) X(DeviceWaitIdle) \
@@ -248,7 +249,18 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateDevice(VkPhysicalDevice physical, const 
     VkPhysicalDeviceMemoryProperties memProps{};
     if (inst->GetPhysicalDeviceMemoryProperties)
         inst->GetPhysicalDeviceMemoryProperties(physical, &memProps);
-    cg::texswap::OnCreateDevice(Key(*out), *out, gdpa, d->setLoaderData, d->props, memProps);
+    uint32_t blitFormats = 0;
+    if (inst->GetPhysicalDeviceFormatProperties) {
+        const VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+        const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        for (uint32_t i = 0; i < 4; ++i) {
+            VkFormatProperties fp{};
+            inst->GetPhysicalDeviceFormatProperties(physical, formats[i], &fp);
+            if ((fp.optimalTilingFeatures & blit) == blit)
+                blitFormats |= 1u << i;
+        }
+    }
+    cg::texswap::OnCreateDevice(Key(*out), *out, gdpa, d->setLoaderData, d->props, memProps, d->families.data(), n, blitFormats);
     {
         std::lock_guard<std::mutex> lk(g_mapLock);
         g_devices[Key(*out)] = d;

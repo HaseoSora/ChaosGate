@@ -346,6 +346,12 @@ struct Dev {
     bool uploadSteer = false;
     uint32_t uploadKeep = ~0u, uploadCached = 0, uploadDl = 0;
     std::atomic<uint64_t> uploadMoved{0};
+
+    // HD copies of game pixels by a nearest blit in the game's command buffer: formats that can be blitted (bits as in
+    // OnCreateDevice), queue family flags, and set once the app takes a queue without graphics, where a blit is invalid.
+    uint32_t blitFormats = 0;
+    std::vector<VkQueueFlags> familyFlags;
+    std::atomic<bool> nonGraphicsQueue{false};
 };
 
 std::mutex g_devLock;
@@ -567,6 +573,96 @@ void RecordHdUpload(Dev* d, VkCommandBuffer cmd, const Promo& p, VkBuffer stagin
                 first ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0);
 }
 
+// An HD copy of game pixels made by the GPU: a nearest blit from the game image, recorded in the game's command buffer
+// right after its copy into that image.
+struct GpuCopy {
+    VkImage game = VK_NULL_HANDLE, hd = VK_NULL_HANDLE;
+    uint32_t w = 0, h = 0, k = 1;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool first = false;
+};
+
+uint32_t BlitBit(VkFormat f)
+{
+    switch (f) {
+    case VK_FORMAT_R8G8B8A8_UNORM: return 1;
+    case VK_FORMAT_R8G8B8A8_SRGB: return 2;
+    case VK_FORMAT_B8G8R8A8_UNORM: return 4;
+    case VK_FORMAT_B8G8R8A8_SRGB: return 8;
+    default: return 0;
+    }
+}
+
+// Null when the GPU can make the HD copy of this upload, else why not.
+const char* GpuCopyUnfit(Dev* d, VkFormat format, VkImageUsageFlags usage, VkImageLayout layout)
+{
+    if (GpuCopyOff())
+        return "GPU copy off for the test";
+    if (!d->CmdBlitImage)
+        return "no blit entry point";
+    if (d->nonGraphicsQueue.load(std::memory_order_relaxed))
+        return "the game uses a queue without graphics";
+    if (!(d->blitFormats & BlitBit(format)))
+        return "the format cannot be blitted";
+    if (!(usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return "the game image is not a copy source";
+    if (layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && layout != VK_IMAGE_LAYOUT_GENERAL)
+        return "the upload's layout is not TRANSFER_DST or GENERAL";
+    return nullptr;
+}
+
+void NoteCopyPath(const char* why)
+{
+    if (!FirstSighting(Fnv(kFnvOffset, why ? why : "gpu", strlen(why ? why : "gpu"))))
+        return;
+    if (why)
+        Log("texswap: HD copies of game pixels are made on the CPU (%s)", why);
+    else
+        Log("texswap: HD copies of game pixels are made on the GPU");
+}
+
+// After the game's copy: its image goes from the upload's layout to a blit source and back, the HD image is written whole.
+void RecordGpuCopy(Dev* d, VkCommandBuffer cmd, const GpuCopy& c)
+{
+    const bool general = c.layout == VK_IMAGE_LAYOUT_GENERAL;
+    const VkImageLayout srcLayout = general ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkImageMemoryBarrier b[2]{};
+    for (auto& x : b) {
+        x.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        x.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        x.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    b[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    b[0].oldLayout = c.layout;
+    b[0].newLayout = srcLayout;
+    b[0].image = c.game;
+    b[1].srcAccessMask = 0;
+    b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b[1].oldLayout = c.first ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b[1].image = c.hd;
+    // A refresh also waits for earlier samples of the HD image from any stage.
+    d->CmdPipelineBarrier(cmd, c.first ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.srcOffsets[1] = {int32_t(c.w), int32_t(c.h), 1};
+    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstOffsets[1] = {int32_t(c.w * c.k), int32_t(c.h * c.k), 1};
+    d->CmdBlitImage(cmd, c.game, srcLayout, c.hd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+    b[0].srcAccessMask = 0;
+    b[0].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b[0].oldLayout = srcLayout;
+    b[0].newLayout = c.layout;
+    b[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b[1].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
+}
+
 constexpr VkImageUsageFlags kPlainUsage =
     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 constexpr VkImageCreateFlags kPlainFlags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -717,9 +813,9 @@ void LiveNote(const char* why, uint32_t w, uint32_t h) { HdNote("live change not
 
 // Called with g_regLock held. Promotes the image to a k-times HD image holding art (scaled), or the game's pixels
 // upscaled when art is null. pack: a texture pack row whose art a live write brings once loaded. False after a fallback,
-// or when pack art cannot follow; both are logged.
+// or when pack art cannot follow; both are logged. *gpu is set when the caller records the upscale after the game's copy.
 bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* art, uint64_t exact, uint64_t mask, long long us,
-             bool* forGood, Entry* pack = nullptr)
+             bool* forGood, VkImageLayout layout, GpuCopy* gpu, Entry* pack = nullptr)
 {
     *forGood = true;
     Img img;
@@ -786,8 +882,10 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     VkBuffer staging = VK_NULL_HANDLE;
+    const char* cpuWhy = art ? nullptr : GpuCopyUnfit(d, img.format, img.usage, layout);
+    const bool onGpu = !art && !cpuWhy;
     why = CreateHdImage(d, img, *p);
-    if (!why)
+    if (!why && !onGpu)
         why = art ? AddStaging(d, *p, art->rgba->data(), art->artW, art->artH, IsBgra8(img.format), &staging)
                   : AddStaging(d, *p, t_copy.data(), gw, gh, false, &staging);
     if (why) {
@@ -813,7 +911,12 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
         return fallback(why);
     }
     // Once listed, the HD image goes only with the game image or its last view: the view hook may already use it.
-    RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_UNDEFINED);
+    if (onGpu)
+        *gpu = GpuCopy{gameImg, p->hd, gw, gh, k, layout, true};
+    else
+        RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_UNDEFINED);
+    if (!art)
+        NoteCopyPath(cpuWhy);
     hold.bytes = 0;
     if (auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p, false, false, pack != nullptr, pack != nullptr)) {
         std::lock_guard<std::mutex> lk(d->lock);
@@ -862,7 +965,7 @@ void PromoUnreadable(Dev* d, Promo& p, VkImage gameImg, const char* why, uint32_
 // Re-upload into a promoted image; t_copy holds the new pixels. Same content: the HD image already shows what the
 // registry asks for. Other content after the view exists refreshes it with matching art, else a nearest upscale.
 void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::shared_ptr<Promo>& p, uint64_t exact, uint64_t mask,
-                    uint32_t w, uint32_t h, VkFormat f)
+                    uint32_t w, uint32_t h, VkFormat f, const Img& img, VkImageLayout layout, GpuCopy* gpu)
 {
     bool viewBuilt, dropped = false;
     uint32_t reuploads;
@@ -893,11 +996,14 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
     Entry* later = hit && (IsStream(*hit) || !CheapScale(p->w, p->h, hit->artW, hit->artH)) ? hit : nullptr;
     if (later)
         hit = nullptr;
+    const char* cpuWhy = hit ? nullptr : GpuCopyUnfit(d, img.format, img.usage, layout);
     VkBuffer staging = VK_NULL_HANDLE;
-    const char* why = hit ? AddStaging(d, *p, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(f), &staging)
-                          : AddStaging(d, *p, t_copy.data(), w, h, false, &staging);
-    if (why)
-        return PromoUnreadable(d, *p, gameImg, why, w, h);
+    if (hit || cpuWhy) {
+        const char* why = hit ? AddStaging(d, *p, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(f), &staging)
+                              : AddStaging(d, *p, t_copy.data(), w, h, false, &staging);
+        if (why)
+            return PromoUnreadable(d, *p, gameImg, why, w, h);
+    }
     std::shared_ptr<Live> lv;
     {
         std::lock_guard<std::mutex> lk(d->lock);
@@ -933,7 +1039,12 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
         if (later)
             ListWaitLocked(d, lv, kListArt);
     }
-    RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (staging)
+        RecordHdUpload(d, cmd, *p, staging, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    else
+        *gpu = GpuCopy{gameImg, p->hd, w, h, p->k, layout, false};
+    if (!hit)
+        NoteCopyPath(cpuWhy);
     if (later)
         WantArt(*later, p->w, p->h);
     if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
@@ -2120,8 +2231,9 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
 
 // Runs while the copy is being recorded: wgpu has already filled and flushed the staging buffer,
 // and the GPU reads it only at the later vkQueueSubmit.
+// *gpu is set when an HD copy is to be recorded right after the game's copy.
 void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, VkImageLayout layout, uint32_t count,
-             const VkBufferImageCopy* r)
+             const VkBufferImageCopy* r, GpuCopy* gpu)
 {
     const bool log = g_cfg.log;
     const bool swap = g_cfg.enabled && (g_regCount.load(std::memory_order_relaxed) > 0 || !g_cfg.promote.empty() || HasStreamPacks());
@@ -2296,7 +2408,7 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     const long long us = (long long)perf::Us(t0, t2);
 
     if (promo)
-        return PromotedUpload(d, cmd, dstImage, promo, exact, mask, w, h, f);
+        return PromotedUpload(d, cmd, dstImage, promo, exact, mask, w, h, f, img, layout, gpu);
 
     if (logThis)
         LogUpload(w, h, f, exact, mask, pitch, mem.flags, us, (void*)dstImage, img.uploads, bytes, bpp);
@@ -2335,13 +2447,13 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
     bool noHd = false;
     if (hit && IsStream(*hit)) {
         // Promoted with the game's pixels; the art follows through Pump once the pack worker has it.
-        if (Promote(d, cmd, dstImage, k, nullptr, exact, mask, us, &noHd, hit))
+        if (Promote(d, cmd, dstImage, k, nullptr, exact, mask, us, &noHd, layout, gpu, hit))
             WantArt(*hit, w * k, h * k);
         else
             countMiss();
         return;
     }
-    if (k >= kMinScale && Promote(d, cmd, dstImage, k, hit, exact, mask, us, &noHd))
+    if (k >= kMinScale && Promote(d, cmd, dstImage, k, hit, exact, mask, us, &noHd, layout, gpu))
         return;
     const uint32_t shown = hit && WriteHit1x(d, *hit, staged, us) ? hit->id : 0;
     // Live writes into the game's image use its tracked layout, which only plain sampled textures keep simple.
@@ -4052,12 +4164,15 @@ VKAPI_ATTR void VKAPI_CALL H_CmdCopyBufferToImage(VkCommandBuffer cmd, VkBuffer 
     Dev* d = FindDev(DispatchKey(cmd));
     if (!d)
         return;
+    GpuCopy gpu;
     if (n && regions)
         try {
-            Inspect(d, cmd, src, dst, layout, n, regions);
+            Inspect(d, cmd, src, dst, layout, n, regions, &gpu);
         } catch (...) {
         }
     d->CmdCopyBufferToImage(cmd, src, dst, layout, n, regions);
+    if (gpu.hd)
+        RecordGpuCopy(d, cmd, gpu);
 }
 
 template <bool Khr>
@@ -4066,16 +4181,19 @@ VKAPI_ATTR void VKAPI_CALL H_CmdCopyBufferToImage2(VkCommandBuffer cmd, const Vk
     Dev* d = FindDev(DispatchKey(cmd));
     if (!d)
         return;
+    GpuCopy gpu;
     if (info && info->regionCount && info->pRegions && !info->pRegions[0].pNext) {
         const VkBufferImageCopy2& r2 = info->pRegions[0];
         VkBufferImageCopy r{r2.bufferOffset, r2.bufferRowLength, r2.bufferImageHeight, r2.imageSubresource, r2.imageOffset,
                             r2.imageExtent};
         try {
-            Inspect(d, cmd, info->srcBuffer, info->dstImage, info->dstImageLayout, info->regionCount, &r);
+            Inspect(d, cmd, info->srcBuffer, info->dstImage, info->dstImageLayout, info->regionCount, &r, &gpu);
         } catch (...) {
         }
     }
     (Khr ? d->CmdCopyBufferToImage2KHR : d->CmdCopyBufferToImage2)(cmd, info);
+    if (gpu.hd)
+        RecordGpuCopy(d, cmd, gpu);
 }
 
 // Layout changes of live images at their game-side size, recorded per command buffer and applied at submit.
@@ -4373,7 +4491,8 @@ void PlanUploadMemory(Dev* d, VkPhysicalDeviceType deviceType)
 
 
 void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PFN_vkSetDeviceLoaderData setLoaderData,
-                    const VkPhysicalDeviceProperties& props, const VkPhysicalDeviceMemoryProperties& mem)
+                    const VkPhysicalDeviceProperties& props, const VkPhysicalDeviceMemoryProperties& mem,
+                    const VkQueueFamilyProperties* families, uint32_t familyCount, uint32_t blitFormats)
 {
     EnsureConfig();
     if (!g_cfg.enabled && !g_cfg.log)
@@ -4386,6 +4505,13 @@ void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PF
     d->maxSide = props.limits.maxImageDimension2D;
     d->memProps = mem;
     d->setLoaderData = setLoaderData;
+    d->blitFormats = blitFormats;
+    try {
+        for (uint32_t i = 0; i < familyCount; ++i)
+            d->familyFlags.push_back(families[i].queueFlags);
+    } catch (...) {
+        d->blitFormats = 0;
+    }
 #define CG_TS_LOAD(n) d->n = (PFN_vk##n)gdpa(device, "vk" #n);
     CG_TS_NEXT(CG_TS_LOAD)
 #undef CG_TS_LOAD
@@ -4412,6 +4538,8 @@ void OnGetQueue(void* key, VkQueue queue, uint32_t family)
     Dev* d = FindDev(key);
     if (!d || !queue)
         return;
+    if (family >= d->familyFlags.size() || !(d->familyFlags[family] & VK_QUEUE_GRAPHICS_BIT))
+        d->nonGraphicsQueue = true;
     std::lock_guard<std::mutex> lk(d->lock);
     try {
         d->queues[queue] = family;

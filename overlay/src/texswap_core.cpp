@@ -140,6 +140,10 @@ void ReadConfig()
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_LIVEFULL", v, 4);
     g_cfg.liveFull = v[0] == L'1';
+    // HD copies of game pixels made on the CPU, as when the GPU copy is unavailable.
+    v[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOGPUCOPY", v, 4);
+    g_cfg.noGpuCopy = v[0] == L'1';
 #endif
 }
 

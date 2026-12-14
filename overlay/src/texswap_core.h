@@ -90,7 +90,7 @@ struct Config {
     // Set when CHAOSGATE_UPLOAD_MEMORY overrode the ini.
     bool uploadFromEnv = false;
     bool forceNonCoherent = false, textHazard = false, tight = false, fault = false, noGpuFirst = false,
-         keepDevice = false, loseGpu = false, noCachedMemory = false, liveFull = false;
+         keepDevice = false, loseGpu = false, noCachedMemory = false, liveFull = false, noGpuCopy = false;
     // Microseconds per 64 KB added to each CPU read of staged text pages, as on uncached BAR staging.
     uint32_t slowReadUs = 0;
     // Texture pack loads wait this long first; the pack cache holds this many bytes (0 = default).
@@ -122,6 +122,7 @@ inline uint32_t MaxTextSlots() { return g_cfg.tight ? 1 : kMaxTextSlots; }
 inline int64_t TextBudgetUs() { return g_cfg.tight ? 500 : kTextFrameBudgetUs; }
 inline uint64_t ReadbackBytes() { return g_cfg.tight ? kReadbackBytes / 8 : kReadbackBytes; }
 inline size_t MaxLiveBytes() { return g_cfg.liveFull ? 0 : kMaxLiveBytes; }
+inline bool GpuCopyOff() { return g_cfg.noGpuCopy; }
 // src: memory property flags of the staging read; host-cached memory is not slowed.
 void SlowRead(size_t bytes, uint32_t src);
 #else
@@ -132,6 +133,7 @@ constexpr uint32_t MaxTextSlots() { return kMaxTextSlots; }
 constexpr int64_t TextBudgetUs() { return kTextFrameBudgetUs; }
 constexpr uint64_t ReadbackBytes() { return kReadbackBytes; }
 constexpr size_t MaxLiveBytes() { return kMaxLiveBytes; }
+constexpr bool GpuCopyOff() { return false; }
 inline void SlowRead(size_t, uint32_t) {}
 #endif
 
