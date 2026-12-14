@@ -69,15 +69,92 @@ std::atomic<bool> g_userTyped{false};
 ULONGLONG g_textInputSince = 0;
 constexpr ULONGLONG kAutoLoginSettleMs = 1000;
 
+// Wine reports no IME, so winit never attaches or detaches one and Wine's ImmGetContext always returns a context.
+// There the client is told an IME exists and its calls are recorded, not passed on: -1 until it makes one, then 0 or 1.
+std::atomic<int> g_imeAllowed{-1};
+using AssocExFn = BOOL(WINAPI*)(HWND, HIMC, DWORD);
+using MetricsFn = int(WINAPI*)(int);
+AssocExFn g_assocEx = nullptr;
+MetricsFn g_metrics = nullptr;
+bool g_imeReal = false;
+
+BOOL WINAPI HkAssociateContextEx(HWND hwnd, HIMC imc, DWORD flags)
+{
+    if (hwnd && hwnd == g_hwnd)
+        g_imeAllowed = (imc || (flags & IACE_DEFAULT)) ? 1 : 0;
+    return g_imeReal ? g_assocEx(hwnd, imc, flags) : TRUE;
+}
+
+int WINAPI HkGetSystemMetrics(int index)
+{
+    return index == SM_IMMENABLED && !g_imeReal ? 1 : g_metrics(index);
+}
+
+// Swaps one entry in the client's import table; returns the old target.
+void* SwapImport(const char* dll, const char* name, void* hook)
+{
+    auto base = (uint8_t*)GetModuleHandleW(nullptr);
+    auto dos = (IMAGE_DOS_HEADER*)base;
+    auto nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress)
+        return nullptr;
+    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(base + dir.VirtualAddress); d->Name; ++d) {
+        if (_stricmp((const char*)(base + d->Name), dll) != 0 || !d->OriginalFirstThunk)
+            continue;
+        auto names = (IMAGE_THUNK_DATA*)(base + d->OriginalFirstThunk);
+        auto slots = (IMAGE_THUNK_DATA*)(base + d->FirstThunk);
+        for (; names->u1.AddressOfData; ++names, ++slots) {
+            if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal))
+                continue;
+            auto byName = (IMAGE_IMPORT_BY_NAME*)(base + names->u1.AddressOfData);
+            if (strcmp((const char*)byName->Name, name) != 0)
+                continue;
+            DWORD old = 0;
+            if (!VirtualProtect(&slots->u1.Function, sizeof(void*), PAGE_READWRITE, &old))
+                return nullptr;
+            void* prev = (void*)InterlockedExchangePointer((void**)&slots->u1.Function, hook);
+            VirtualProtect(&slots->u1.Function, sizeof(void*), old, &old);
+            return prev;
+        }
+    }
+    return nullptr;
+}
+
+void HookImeUnderWine()
+{
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version"))
+        return;
+    g_metrics = &GetSystemMetrics;
+    g_imeReal = GetSystemMetrics(SM_IMMENABLED) != 0;
+    g_assocEx = (AssocExFn)GetProcAddress(GetModuleHandleW(L"imm32.dll"), "ImmAssociateContextEx");
+    if (!g_assocEx || !SwapImport("imm32.dll", "ImmAssociateContextEx", (void*)&HkAssociateContextEx)) {
+        Log("text input: Wine, the client's ImmAssociateContextEx import was not found; chat state stays unknown");
+        return;
+    }
+    if (!g_imeReal && !SwapImport("user32.dll", "GetSystemMetrics", (void*)&HkGetSystemMetrics))
+        Log("text input: Wine, GetSystemMetrics import not found; chat state stays unknown");
+    else
+        Log("text input: Wine%s, following the client's IME calls", g_imeReal ? " with an IME" : "");
+}
+
 // winit leaves IME detached from the window until the game asks for text input.
 void ProbeTextInput()
 {
     if (!g_hwnd || GetCurrentThreadId() != g_windowThread)
         return;
-    HIMC imc = ImmGetContext(g_hwnd);
-    const int on = imc != nullptr;
-    if (imc)
-        ImmReleaseContext(g_hwnd, imc);
+    int on = g_imeAllowed;
+    if (on < 0) {
+        HIMC imc = ImmGetContext(g_hwnd);
+        on = imc != nullptr;
+        if (imc)
+            ImmReleaseContext(g_hwnd, imc);
+    }
     if (on != g_textInput) {
         g_textInput = on;
         g_textInputSince = GetTickCount64();
@@ -496,6 +573,7 @@ bool BindWindow(HWND hwnd)
     DWORD pid = 0;
     DWORD windowThread = GetWindowThreadProcessId(hwnd, &pid);
     g_windowThread = windowThread;
+    HookImeUnderWine();
     Log("bound to window %p (window thread %lu, present thread %lu)", (void*)hwnd, windowThread, GetCurrentThreadId());
     return true;
 }
