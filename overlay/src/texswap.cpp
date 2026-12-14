@@ -117,6 +117,8 @@ struct Live {
     // failed: no further live writes. tracked: counted in trackCount. noHd: a later start would not promote it either.
     // stream: orig counts against the texture pack budget instead of kMaxLiveBytes.
     bool failed = false, tracked = false, noHd = false, stream = false;
+    // blitSrc: without orig, the game image can be blitted into the HD image, so its layout is tracked too.
+    bool blitSrc = false, keptArtNoted = false;
     // In Dev::waitArt / Dev::waitSubmit (kListArt, kListSubmit).
     uint8_t listed = 0;
     // d->opLock: a Fill is staging a write for it.
@@ -259,7 +261,8 @@ struct Fill {
     // Entry id shown once written, and the game content the write was made for.
     uint32_t id = 0;
     uint64_t exact = 0;
-    bool hd = false, art = false;
+    // fromGame: no staging; the HD image is blitted from the game image.
+    bool hd = false, art = false, fromGame = false;
     // In Dev::liveRing, or in its own buffer when the ring stayed full.
     RingSpan span;
     Staging own;
@@ -348,10 +351,14 @@ struct Dev {
     std::atomic<uint64_t> uploadMoved{0};
 
     // HD copies of game pixels by a nearest blit in the game's command buffer: formats that can be blitted (bits as in
-    // OnCreateDevice), queue family flags, and set once the app takes a queue without graphics, where a blit is invalid.
+    // OnCreateDevice) and queue family flags.
     uint32_t blitFormats = 0;
     std::vector<VkQueueFlags> familyFlags;
-    std::atomic<bool> nonGraphicsQueue{false};
+    // Under lock: the app's command pools (true: family with graphics), and its command buffers from pools without
+    // graphics or of unknown family, where a blit is invalid.
+    std::unordered_map<VkCommandPool, bool> appPools;
+    std::unordered_map<VkCommandBuffer, VkCommandPool> noGraphicsCmds;
+    std::atomic<uint32_t> noGraphicsCount{0};
 };
 
 std::mutex g_devLock;
@@ -579,7 +586,10 @@ struct GpuCopy {
     VkImage game = VK_NULL_HANDLE, hd = VK_NULL_HANDLE;
     uint32_t w = 0, h = 0, k = 1;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    bool first = false;
+    // refresh: in a layer command buffer, from the game image's tracked layout.
+    bool first = false, refresh = false;
+    // Set by Inspect: the command buffer's pool is on a queue family without graphics, where a blit is invalid.
+    bool noGraphics = false;
 };
 
 uint32_t BlitBit(VkFormat f)
@@ -594,14 +604,16 @@ uint32_t BlitBit(VkFormat f)
 }
 
 // Null when the GPU can make the HD copy of this upload, else why not.
-const char* GpuCopyUnfit(Dev* d, VkFormat format, VkImageUsageFlags usage, VkImageLayout layout)
+const char* GpuCopyUnfit(Dev* d, bool noGraphics, VkFormat format, VkImageUsageFlags usage, VkImageLayout layout)
 {
+#ifdef CG_TEST
     if (GpuCopyOff())
         return "GPU copy off for the test";
+#endif
     if (!d->CmdBlitImage)
         return "no blit entry point";
-    if (d->nonGraphicsQueue.load(std::memory_order_relaxed))
-        return "the game uses a queue without graphics";
+    if (noGraphics)
+        return "the upload is recorded for a queue without graphics";
     if (!(d->blitFormats & BlitBit(format)))
         return "the format cannot be blitted";
     if (!(usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
@@ -621,6 +633,12 @@ void NoteCopyPath(const char* why)
         Log("texswap: HD copies of game pixels are made on the GPU");
 }
 
+// Whether a layer command buffer can later blit the game image into its HD image.
+bool RefreshFits(const Dev* d, VkFormat format, VkImageUsageFlags usage)
+{
+    return !GpuCopyOff() && d->CmdBlitImage && (d->blitFormats & BlitBit(format)) && (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+}
+
 // After the game's copy: its image goes from the upload's layout to a blit source and back, the HD image is written whole.
 void RecordGpuCopy(Dev* d, VkCommandBuffer cmd, const GpuCopy& c)
 {
@@ -633,7 +651,7 @@ void RecordGpuCopy(Dev* d, VkCommandBuffer cmd, const GpuCopy& c)
         x.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         x.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
-    b[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b[0].srcAccessMask = c.refresh ? VK_ACCESS_MEMORY_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
     b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     b[0].oldLayout = c.layout;
     b[0].newLayout = srcLayout;
@@ -653,7 +671,7 @@ void RecordGpuCopy(Dev* d, VkCommandBuffer cmd, const GpuCopy& c)
     blit.dstOffsets[1] = {int32_t(c.w * c.k), int32_t(c.h * c.k), 1};
     d->CmdBlitImage(cmd, c.game, srcLayout, c.hd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
     b[0].srcAccessMask = 0;
-    b[0].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b[0].dstAccessMask = c.refresh ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
     b[0].oldLayout = srcLayout;
     b[0].newLayout = c.layout;
     b[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -744,6 +762,10 @@ std::shared_ptr<Live> MakeLive(Dev* d, VkImage image, uint32_t w, uint32_t h, Vk
     lv->tracked = !promo && !failed;
     lv->noHd = noHd || failed;
     std::lock_guard<std::mutex> lk(d->lock);
+    if (promo && !keep && !failed) {
+        auto ii = d->imgs.find(image);
+        lv->blitSrc = lv->tracked = ii != d->imgs.end() && RefreshFits(d, f, ii->second.usage);
+    }
     try {
         auto& slot = d->lives[image];
         if (slot) {
@@ -882,7 +904,7 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     VkBuffer staging = VK_NULL_HANDLE;
-    const char* cpuWhy = art ? nullptr : GpuCopyUnfit(d, img.format, img.usage, layout);
+    const char* cpuWhy = art ? nullptr : GpuCopyUnfit(d, gpu->noGraphics, img.format, img.usage, layout);
     const bool onGpu = !art && !cpuWhy;
     why = CreateHdImage(d, img, *p);
     if (!why && !onGpu)
@@ -921,6 +943,8 @@ bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* ar
     if (auto lv = MakeLive(d, gameImg, gw, gh, img.format, exact, mask, p, false, false, pack != nullptr, pack != nullptr)) {
         std::lock_guard<std::mutex> lk(d->lock);
         AddRec(d, cmd, lv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, art ? art->id : 0);
+        if (lv->tracked)
+            AddRec(d, cmd, lv, layout, kRecLayout);
         if (pack)
             ListWaitLocked(d, lv, kListArt);
     } else if (pack) {
@@ -996,7 +1020,7 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
     Entry* later = hit && (IsStream(*hit) || !CheapScale(p->w, p->h, hit->artW, hit->artH)) ? hit : nullptr;
     if (later)
         hit = nullptr;
-    const char* cpuWhy = hit ? nullptr : GpuCopyUnfit(d, img.format, img.usage, layout);
+    const char* cpuWhy = hit ? nullptr : GpuCopyUnfit(d, gpu->noGraphics, img.format, img.usage, layout);
     VkBuffer staging = VK_NULL_HANDLE;
     if (hit || cpuWhy) {
         const char* why = hit ? AddStaging(d, *p, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(f), &staging)
@@ -1036,6 +1060,8 @@ void PromotedUpload(Dev* d, VkCommandBuffer cmd, VkImage gameImg, const std::sha
     if (lv) {
         std::lock_guard<std::mutex> lk(d->lock);
         AddRec(d, cmd, lv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, kRecHdUpload | kRecShown, hit ? hit->id : 0);
+        if (lv->tracked)
+            AddRec(d, cmd, lv, layout, kRecLayout);
         if (later)
             ListWaitLocked(d, lv, kListArt);
     }
@@ -2282,6 +2308,8 @@ void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, 
                 haveMem = true;
             }
         }
+        if (d->noGraphicsCount.load(std::memory_order_relaxed))
+            gpu->noGraphics = d->noGraphicsCmds.count(cmd) != 0;
     }
 
     const uint32_t w = img.extent.width, h = img.extent.height;
@@ -2651,6 +2679,17 @@ bool WritableLocked(Live& lv, VkQueue queue, VkImage* target, VkImageLayout* lay
     return !wait;
 }
 
+// Called with d->lock held. Whether the game image's layout on this queue is known, for a blit from it.
+bool GameReadableLocked(Live& lv, VkQueue queue, VkImageLayout* layout, bool* gaveUp)
+{
+    *layout = lv.layout;
+    if (lv.layout != VK_IMAGE_LAYOUT_UNDEFINED && lv.layout != VK_IMAGE_LAYOUT_PREINITIALIZED && lv.queue == queue)
+        return true;
+    *gaveUp = ++lv.waits >= kMaxLiveWaits;
+    lv.failed = *gaveUp;
+    return false;
+}
+
 // Submits a full ring may wait before a write takes a buffer of its own.
 constexpr uint32_t kMaxRingWaits = 8;
 
@@ -2676,6 +2715,7 @@ void Pump(Dev* d, VkQueue queue)
         return;
     }
     uint32_t family = UINT32_MAX;
+    bool graphics = false;
     std::vector<std::shared_ptr<Live>>& lives = d->pumpLives;
     lives.clear();
     {
@@ -2687,6 +2727,7 @@ void Pump(Dev* d, VkQueue queue)
             d->retry = true;
             return;
         }
+        graphics = family < d->familyFlags.size() && (d->familyFlags[family] & VK_QUEUE_GRAPHICS_BIT);
         auto take = [&](std::vector<std::shared_ptr<Live>>& v, uint8_t bit, std::atomic<uint32_t>& count) {
             for (auto& lv : v)
                 lv->listed &= uint8_t(~bit);
@@ -2730,7 +2771,7 @@ void Pump(Dev* d, VkQueue queue)
             const uint32_t id = want ? want->id : 0;
             VkImage target = VK_NULL_HANDLE;
             VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            bool gaveUp = false, writable = false, hd = false, noOrig = false;
+            bool gaveUp = false, writable = false, hd = false, noOrig = false, fromGame = false, note = false;
             uint32_t tw = 0, th = 0;
             std::shared_ptr<const std::vector<uint8_t>> orig;
             {
@@ -2749,14 +2790,21 @@ void Pump(Dev* d, VkQueue queue)
                     continue;
                 orig = lv->orig;
                 noOrig = !want && !orig;
-                if (!noOrig) {
+                fromGame = noOrig && hd && lv->blitSrc && graphics;
+                if (!noOrig || fromGame) {
                     writable = WritableLocked(*lv, queue, &target, &layout, &gaveUp);
+                    VkImageLayout gameLayout;
+                    if (writable && fromGame)
+                        writable = GameReadableLocked(*lv, queue, &gameLayout, &gaveUp);
                     if (!writable && !gaveUp)
                         ListWaitLocked(d, lv, kListSubmit);
+                } else if (!lv->keptArtNoted) {
+                    lv->keptArtNoted = note = true;
                 }
             }
-            if (noOrig)
-                LiveNote("its game pixels were not kept (memory limit for remembered textures)", lv->w, lv->h);
+            if (note)
+                HdNote("art removed, texture keeps it as its game pixels were not kept:", "memory limit for remembered textures", lv->w,
+                       lv->h);
             if (gaveUp)
                 LiveNote(hd ? "the game did not use the HD image's queue" : "the texture's layout stayed unknown on this queue", lv->w, lv->h);
             if (!writable)
@@ -2768,7 +2816,10 @@ void Pump(Dev* d, VkQueue queue)
             f.tw = tw;
             f.th = th;
             f.hd = hd;
-            if (want) {
+            f.fromGame = fromGame;
+            if (fromGame) {
+                f.rows = th;
+            } else if (want) {
                 ArtSrc src;
                 const ArtState st = LiveArt(*want, tw, th, &src);
                 if (st == ArtState::Waiting) {
@@ -2840,7 +2891,7 @@ void Pump(Dev* d, VkQueue queue)
             continue;
         }
         const size_t rowBytes = size_t(f.tw) * 4, bytes = rowBytes * f.th;
-        if (!f.span.len && !f.own.buf) {
+        if (!f.span.len && !f.own.buf && !f.fromGame) {
             // A write larger than the ring goes to its own buffer at once.
             const bool fits = AlignUp(bytes, kRingAlign) <= kLiveRingBytes;
             if (fits && ringBlocked)
@@ -2887,17 +2938,19 @@ void Pump(Dev* d, VkQueue queue)
     struct Ready {
         size_t fill;
         VkImage target;
-        VkImageLayout layout;
+        VkImageLayout layout, gameLayout;
     };
     std::vector<Ready> work;
     for (size_t i : done) {
         Fill& f = d->fills[i];
         VkImage target;
-        VkImageLayout layout;
+        VkImageLayout layout, gameLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         bool gaveUp = false, writable;
         {
             std::lock_guard<std::mutex> lk(d->lock);
             writable = WritableLocked(*f.live, queue, &target, &layout, &gaveUp);
+            if (writable && f.fromGame)
+                writable = GameReadableLocked(*f.live, queue, &gameLayout, &gaveUp);
         }
         if (gaveUp) {
             LiveNote(f.hd ? "the game did not use the HD image's queue" : "the texture's layout stayed unknown on this queue", f.live->w,
@@ -2909,7 +2962,7 @@ void Pump(Dev* d, VkQueue queue)
         if (!writable)
             continue;
         try {
-            work.push_back(Ready{i, target, layout});
+            work.push_back(Ready{i, target, layout, gameLayout});
         } catch (...) {
         }
     }
@@ -2952,6 +3005,11 @@ void Pump(Dev* d, VkQueue queue)
     if (!why) {
         for (auto& w : work) {
             Fill& f = d->fills[w.fill];
+            if (f.fromGame) {
+                const Live& lv = *f.live;
+                RecordGpuCopy(d, op.cmd, GpuCopy{lv.game, w.target, lv.w, lv.h, f.tw / lv.w, w.gameLayout, false, true});
+                continue;
+            }
             VkBuffer buf = f.own.buf;
             VkDeviceSize off = 0;
             if (f.span.len) {
@@ -3006,7 +3064,7 @@ void Pump(Dev* d, VkQueue queue)
         Fill& f = d->fills[w.fill];
         if (f.span.len)
             op.spans.push_back(f.span);
-        else
+        else if (!f.fromGame)
             op.staging.push_back(f.own);
         op.lives.push_back(f.live);
         f.span = RingSpan{};
@@ -4158,6 +4216,79 @@ VKAPI_ATTR void VKAPI_CALL H_DestroyImageView(VkDevice device, VkImageView view,
         DropText(d, deadText, ol.owns_lock());
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL H_CreateCommandPool(VkDevice device, const VkCommandPoolCreateInfo* ci, const VkAllocationCallbacks* a,
+                                                   VkCommandPool* out)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = d->CreateCommandPool(device, ci, a, out);
+    if (r == VK_SUCCESS && ci && out && *out) {
+        const uint32_t family = ci->queueFamilyIndex;
+        const bool graphics =
+            family < d->familyFlags.size() && (d->familyFlags[family] & VK_QUEUE_GRAPHICS_BIT) && !TestNoGraphicsPools();
+        std::lock_guard<std::mutex> lk(d->lock);
+        try {
+            d->appPools[*out] = graphics;
+        } catch (...) {
+        }
+    }
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL H_DestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* a)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return;
+    if (pool) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        d->appPools.erase(pool);
+        if (d->noGraphicsCount.load(std::memory_order_relaxed)) {
+            for (auto it = d->noGraphicsCmds.begin(); it != d->noGraphicsCmds.end();)
+                it = it->second == pool ? d->noGraphicsCmds.erase(it) : std::next(it);
+            d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
+        }
+    }
+    d->DestroyCommandPool(device, pool, a);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL H_AllocateCommandBuffers(VkDevice device, const VkCommandBufferAllocateInfo* ai, VkCommandBuffer* out)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = d->AllocateCommandBuffers(device, ai, out);
+    if (r != VK_SUCCESS || !ai || !out)
+        return r;
+    std::lock_guard<std::mutex> lk(d->lock);
+    auto pi = d->appPools.find(ai->commandPool);
+    if (pi != d->appPools.end() && pi->second)
+        return r;
+    // A pool created before the hooks counts as one without graphics.
+    try {
+        for (uint32_t i = 0; i < ai->commandBufferCount; ++i)
+            d->noGraphicsCmds[out[i]] = ai->commandPool;
+    } catch (...) {
+    }
+    d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
+    return r;
+}
+
+VKAPI_ATTR void VKAPI_CALL H_FreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t n, const VkCommandBuffer* cmds)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return;
+    if (n && cmds && d->noGraphicsCount.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        for (uint32_t i = 0; i < n; ++i)
+            d->noGraphicsCmds.erase(cmds[i]);
+        d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
+    }
+    d->FreeCommandBuffers(device, pool, n, cmds);
+}
+
 VKAPI_ATTR void VKAPI_CALL H_CmdCopyBufferToImage(VkCommandBuffer cmd, VkBuffer src, VkImage dst, VkImageLayout layout,
                                                   uint32_t n, const VkBufferImageCopy* regions)
 {
@@ -4396,6 +4527,10 @@ const HookEntry kHooks[] = {
     CG_TS_HOOK(BindBufferMemory2KHR, H_BindBufferMemory2<true>),
     CG_TS_HOOK(CreateImage, H_CreateImage),
     CG_TS_HOOK(DestroyImage, H_DestroyImage),
+    CG_TS_HOOK(CreateCommandPool, H_CreateCommandPool),
+    CG_TS_HOOK(DestroyCommandPool, H_DestroyCommandPool),
+    CG_TS_HOOK(AllocateCommandBuffers, H_AllocateCommandBuffers),
+    CG_TS_HOOK(FreeCommandBuffers, H_FreeCommandBuffers),
     CG_TS_HOOK(CmdCopyBufferToImage, H_CmdCopyBufferToImage),
     CG_TS_HOOK(CmdCopyBufferToImage2, H_CmdCopyBufferToImage2<false>),
     CG_TS_HOOK(CmdCopyBufferToImage2KHR, H_CmdCopyBufferToImage2<true>),
@@ -4538,8 +4673,6 @@ void OnGetQueue(void* key, VkQueue queue, uint32_t family)
     Dev* d = FindDev(key);
     if (!d || !queue)
         return;
-    if (family >= d->familyFlags.size() || !(d->familyFlags[family] & VK_QUEUE_GRAPHICS_BIT))
-        d->nonGraphicsQueue = true;
     std::lock_guard<std::mutex> lk(d->lock);
     try {
         d->queues[queue] = family;

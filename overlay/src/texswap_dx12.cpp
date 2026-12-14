@@ -139,7 +139,7 @@ struct Own {
     // Shown id of the last queued write.
     uint32_t target = 0;
     uint32_t reuploads = 0;
-    bool active = true, viewBuilt = false, failed = false, noHd = false, staleLogged = false;
+    bool active = true, viewBuilt = false, failed = false, noHd = false, staleLogged = false, keptArtNoted = false;
     // stuck: a first write could not be sent; written: one was.
     bool stuck = false, written = false;
     // g_execLock: the first write is recorded (the resource left COPY_DEST), and the fence value of the last list that wrote it.
@@ -1383,6 +1383,13 @@ void MakeUpscale(ID3D12Device* dev, uint32_t gen)
                              &errors)) ||
         !code)
         why = "shader compile failed";
+    if (Device() != dev || g_devGen.load() != gen) {
+        if (code)
+            code->Release();
+        if (errors)
+            errors->Release();
+        return;
+    }
     if (!why && (FAILED(dev->CreateRootSignature(0, code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&rs))) || !rs))
         why = "root signature creation failed";
     if (!why) {
@@ -1451,12 +1458,14 @@ void HelperMain()
         for (IUnknown* u : release)
             u->Release();
         for (const HelperJob& j : jobs) {
-            Run("texture helper", [&] {
-                if (j.ring)
-                    MakeLiveRing(j.dev, j.gen);
-                if (j.upscale)
-                    MakeUpscale(j.dev, j.gen);
-            });
+            // A job for a dropped device would hold it through the shader compile.
+            if (Device() == j.dev && g_devGen.load() == j.gen)
+                Run("texture helper", [&] {
+                    if (j.ring)
+                        MakeLiveRing(j.dev, j.gen);
+                    if (j.upscale)
+                        MakeUpscale(j.dev, j.gen);
+                });
             j.dev->Release();
         }
     }
@@ -1547,11 +1556,13 @@ const char* LiveRingLocked()
 // True when copies of game pixels can be scaled up on the GPU; the first call asks for the pipeline.
 bool UpscaleReady()
 {
+#ifdef CG_TEST
     if (GpuCopyOff()) {
         if (FirstSighting(Fnv(kFnvOffset, "dx12-cpu-copy", 13)))
             Log("texswap: HD copies of game pixels are made on the CPU (GPU copy off for the test)");
         return false;
     }
+#endif
     Excl r(&g_resLock);
     if (g_up.pso)
         return true;
@@ -2675,8 +2686,18 @@ void SyncLive()
             continue;
         Entry* want = desired(*o);
         // A copy without its game pixels can only take art.
-        if (!want && o->orig.empty())
+        if (!want && o->orig.empty()) {
+            bool note;
+            {
+                Excl lk(&g_lock);
+                note = o->active && o->target && !o->keptArtNoted;
+                o->keptArtNoted = o->keptArtNoted || note;
+            }
+            if (note)
+                HdNote("art removed, texture keeps it as its game pixels were not kept:", "memory limit for remembered textures",
+                       o->w / o->k, o->h / o->k);
             continue;
+        }
         const uint32_t target = want ? want->id : 0;
         {
             Excl lk(&g_lock);
@@ -3326,9 +3347,16 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         if (!w.staging)
             continue;
         Own& o = *w.own;
-        // Only queued once the pipeline exists, which goes only with the device.
-        if (w.up > 1 && !up.pso)
+        // Only queued once the pipeline exists, which goes only with the device. up = 0 marks the write as not sent.
+        if (w.up > 1 && !up.pso) {
+            if (w.span.len)
+                ReleaseSpan(w.span);
+            else if (drop.size() < drop.capacity())
+                drop.push_back(w.staging);
+            w.staging = nullptr;
+            w.up = 0;
             continue;
+        }
         D3D12_RESOURCE_STATES before = kShaderRead;
 #ifdef CG_TEST
         // CHAOSGATE_TEXSWAP_TEST_HAZARD: a wrong before-state, the positive control for the debug-layer pass.
@@ -3356,6 +3384,7 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         o.recorded = true;
         recorded++;
     }
+    ReleaseAll(drop);
     if (FAILED(c->list->Close())) {
         Log("texswap: layer command list could not be closed; texture copies stop");
         MarkFailed();
@@ -3370,8 +3399,14 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
     c->value = v;
     Excl lk(&g_lock);
     for (auto& w : work) {
-        if (!w.staging)
+        if (!w.staging) {
+            if (!w.up) {
+                w.own->failed = true;
+                if (!w.own->recorded)
+                    w.own->stuck = true;
+            }
             continue;
+        }
         w.own->lastUse = v;
         w.own->shown = w.shown;
         w.own->written = true;

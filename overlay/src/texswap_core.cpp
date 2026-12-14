@@ -144,6 +144,10 @@ void ReadConfig()
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOGPUCOPY", v, 4);
     g_cfg.noGpuCopy = v[0] == L'1';
+    // Every app command pool counts as one on a queue family without graphics.
+    v[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOGFXPOOL", v, 4);
+    g_cfg.noGraphicsPools = v[0] == L'1';
 #endif
 }
 
