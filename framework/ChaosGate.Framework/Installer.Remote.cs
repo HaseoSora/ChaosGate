@@ -12,7 +12,7 @@ internal static partial class Installer
         Ui.EndDisabled();
         if (PluginManager.RemoteStatus.Length > 0)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.AlignTextToFramePadding();
             var failed = PluginManager.RemoteStatus.StartsWith("Update check failed", StringComparison.Ordinal);
             if (failed)
@@ -29,7 +29,7 @@ internal static partial class Installer
         var official = e.Installed != null ? e.InstalledOfficial : e.OfferOfficial;
         if (official)
             return;
-        Ui.SameLine(0, 6);
+        Ui.SameLine(0, 6 * Z);
         Widgets.Badge("UNVERIFIED", T.TextDim);
         if (Ui.IsItemHovered())
             Ui.SetTooltip("Not signed by ChaosGate, or the files differ from the official release. Only use plugins from people you trust.");
@@ -40,7 +40,7 @@ internal static partial class Installer
         var testing = e.Installed != null ? e.InstalledTesting : e.OfferIsRemote && e.Remote!.Testing;
         if (!testing)
             return;
-        Ui.SameLine(0, 6);
+        Ui.SameLine(0, 6 * Z);
         Widgets.Badge("TESTING", T.Warn);
         if (Ui.IsItemHovered())
             Ui.SetTooltip("Signed, but less checked than a normal release.");
@@ -74,7 +74,7 @@ internal static partial class Installer
             Ui.SetTooltip("Offered only when newer than the normal version.");
         if (test != null && !opted && e.StableRemote is { Verified: true } s && SignedLists.CompareVersions(test.Entry.Version, s.Entry.Version) > 0)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.TextDisabled($"{test.Entry.Version} available");
         }
     }
@@ -109,7 +109,7 @@ internal static partial class Installer
             Ui.SetTooltip(state.RemoteUrl);
         if (off != null)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.TextDisabled(off);
         }
         Ui.BeginDisabled(!PluginManager.RemoteActive);

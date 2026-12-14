@@ -138,11 +138,16 @@ internal sealed class FrameworkSettings
     public float PluginTextSize { get; set; } = 15f;
     public bool Decorations { get; set; } = true;
     public bool FadeWhileAdjusting { get; set; } = true;
+    public bool? ScaleWithWindow { get; set; }
     public bool Notifications { get; set; } = true;
     public bool CompactCards { get; set; }
     public string Sort { get; set; } = "Name";
 
     [JsonIgnore] internal bool AutoScale => UiScaleMath.IsAuto(UiScaleAuto, UiScale);
+
+    // Unset follows this default, so changing it reaches everyone who never touched the checkbox.
+    internal const bool ScaleWithWindowDefault = true;
+    [JsonIgnore] internal bool ScaleWindow => ScaleWithWindow ?? ScaleWithWindowDefault;
 
     [JsonIgnore] private static string Path => System.IO.Path.Combine(Host.HomeDir, "chaosgate.json");
 
@@ -198,6 +203,7 @@ internal sealed class FrameworkSettings
 internal static unsafe class Style
 {
     public static FrameworkSettings Settings = new();
+    public static readonly Vector2 WindowPadding = new(12, 10), FramePadding = new(8, 4), ItemSpacing = new(8, 6), ItemInnerSpacing = new(6, 4);
     private static bool _dirty = true;
     private static int _autoPercent = 100;
 
@@ -307,10 +313,10 @@ internal static unsafe class Style
             ChildBorderSize = 1f,
             PopupBorderSize = 1f,
             FrameBorderSize = 0f,
-            WindowPadding = new Vec2(12, 10),
-            FramePadding = new Vec2(8, 4),
-            ItemSpacing = new Vec2(8, 6),
-            ItemInnerSpacing = new Vec2(6, 4),
+            WindowPadding = Style.WindowPadding,
+            FramePadding = Style.FramePadding,
+            ItemSpacing = Style.ItemSpacing,
+            ItemInnerSpacing = Style.ItemInnerSpacing,
             WindowTitleAlign = new Vec2(0f, 0.5f),
             FontScale = Scale,
         };
