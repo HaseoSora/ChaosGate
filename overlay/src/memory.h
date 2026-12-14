@@ -55,6 +55,8 @@ uint8_t TestArmAs(int32_t slot, uint64_t address, bool trap, uint32_t* reason);
 long TestHandler(void* exceptionPointers);
 // The next n module snapshots fail with ERROR_BAD_LENGTH.
 void TestFailModuleSnapshots(uint32_t n);
+// Module snapshots taken so far.
+uint32_t TestModuleSnapshots();
 // Whether the handler takes Dr6-clear single steps (Wine, or CHAOSGATE_TEST_WINE=1).
 bool TestWineHost();
 void TestForceWine(bool on);

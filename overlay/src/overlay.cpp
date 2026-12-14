@@ -126,8 +126,7 @@ void HookImeUnderWine()
     if (done)
         return;
     done = true;
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (!ntdll || !GetProcAddress(ntdll, "wine_get_version"))
+    if (!RunningUnderWine())
         return;
     g_metrics = &GetSystemMetrics;
     g_imeReal = GetSystemMetrics(SM_IMMENABLED) != 0;

@@ -1066,15 +1066,6 @@ void AddQueueVt(void** vt)
     }
 }
 
-bool IsWine()
-{
-    static const bool wine = [] {
-        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        return ntdll && GetProcAddress(ntdll, "wine_get_version");
-    }();
-    return wine;
-}
-
 // Committed pages marked guard or no-access are never touched: reading a stack guard page would use it up. Wine does not
 // report memory mapped outside its view as committed, so there the rest is read under SEH, within a fault budget, and a
 // page that faulted is not read again. On Windows memory that is not committed always faults and is skipped.
@@ -1106,7 +1097,7 @@ bool ReadWord(ReadCache& c, uint64_t a, uint64_t* out)
         if (!VirtualQuery((LPCVOID)a, &mbi, sizeof(mbi)))
             return false;
         committed = mbi.State == MEM_COMMIT;
-        ok = committed ? !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) : IsWine();
+        ok = committed ? !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) : RunningUnderWine();
         c.r[c.next++ % 32] = {(uint64_t)mbi.BaseAddress, (uint64_t)mbi.BaseAddress + mbi.RegionSize, ok, committed};
     }
     if (!ok || (!committed && c.faults >= kMaxScanFaults))

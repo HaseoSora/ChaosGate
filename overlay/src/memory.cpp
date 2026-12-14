@@ -49,11 +49,14 @@ struct SlotState {
     std::atomic<uint64_t> drAddress{0};
 };
 SlotState g_slots[kSlotCount];
-// Every address ever put in a debug register, for Dr6-clear hits on threads a disarm pass missed. Never cleared.
+// The last 32 distinct addresses put in a debug register, for Dr6-clear hits on threads a disarm pass missed.
+// Past 32 the oldest is overwritten.
 constexpr uint32_t kDrEver = 32;
 std::atomic<uint64_t> g_drEver[kDrEver];
 std::atomic<uint32_t> g_drEverNext{0};
-// Set once, before the handler is registered; only Wine reports breakpoint hits with Dr6 clear.
+std::atomic<bool> g_drEverWrapped{false};
+// Only Wine reports breakpoint hits with Dr6 clear. Set before the handler is registered from the ntdll exports, and
+// by the mode thread before the mode is published when the probe hit arrives with Dr6 clear.
 std::atomic<bool> g_wineHost{false};
 std::atomic<bool> g_vehInstalled{false};
 std::atomic<void*> g_vehHandle{nullptr};
@@ -66,6 +69,10 @@ std::once_flag g_modeOnce;
 // CHAOSGATE_ROOTS=breakpoints: no switch to entry traps.
 std::atomic<bool> g_modeForced{false};
 std::atomic<bool> g_drProbeHit{false};
+std::atomic<bool> g_drProbeDr6Clear{false};
+#ifdef CG_TEST
+std::atomic<bool> g_testProbeDr6Clear{false};
+#endif
 
 // Module facts, fixed once per process.
 std::atomic<uint64_t> g_base{0};
@@ -148,6 +155,12 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
     CONTEXT& c = *info->ContextRecord;
     // Wine can report this hit with Dr6 clear; nothing else single-steps CgDrProbe.
     if (c.Rip == (uint64_t)&CgDrProbe) {
+        uint64_t probeDr6 = c.Dr6;
+#ifdef CG_TEST
+        if (g_testProbeDr6Clear.load(std::memory_order_relaxed))
+            probeDr6 = 0;
+#endif
+        g_drProbeDr6Clear.store(!(probeDr6 & 1), std::memory_order_relaxed);
         g_drProbeHit.store(true, std::memory_order_relaxed);
         c.Dr6 = 0;
         c.EFlags |= 0x10000;
@@ -197,21 +210,23 @@ bool WineHost()
 {
     if (const std::wstring t = TestEnv(L"CHAOSGATE_TEST_WINE"); !t.empty())
         return t == L"1";
-    return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version") != nullptr;
+    return RunningUnderWine();
 }
 
-void RememberDrAddress(uint64_t address)
+// Returns true the first time an older address is overwritten.
+bool RememberDrAddress(uint64_t address)
 {
     for (std::atomic<uint64_t>& a : g_drEver) {
         uint64_t seen = a.load(std::memory_order_relaxed);
         if (seen == address)
-            return;
+            return false;
         if (!seen && a.compare_exchange_strong(seen, address, std::memory_order_relaxed))
-            return;
+            return false;
         if (seen == address)
-            return;
+            return false;
     }
     g_drEver[g_drEverNext.fetch_add(1, std::memory_order_relaxed) % kDrEver].store(address, std::memory_order_relaxed);
+    return !g_drEverWrapped.exchange(true, std::memory_order_relaxed);
 }
 
 bool EnsureVeh()
@@ -650,11 +665,13 @@ Applied ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done =
 
 #ifdef CG_TEST
 std::atomic<uint32_t> g_testSnapshotFails{0};
+std::atomic<uint32_t> g_testSnapshots{0};
 #endif
 
 HANDLE ModuleSnapshot()
 {
 #ifdef CG_TEST
+    g_testSnapshots.fetch_add(1);
     for (uint32_t n = g_testSnapshotFails.load(); n;)
         if (g_testSnapshotFails.compare_exchange_weak(n, n - 1)) {
             SetLastError(ERROR_BAD_LENGTH);
@@ -666,6 +683,9 @@ HANDLE ModuleSnapshot()
 
 enum class InImage { No, Yes, Unknown };
 std::atomic<uint32_t> g_snapshotLogs{0};
+// After a failed module snapshot, arms outside the exe return Pending for this long without taking another.
+constexpr uint64_t kSnapshotRetryMs = 250;
+std::atomic<uint64_t> g_snapshotFailedAt{0};
 
 // Whether the address is inside a loaded PE image, so breakpoints only land on mapped code.
 InImage InAnyImage(uint64_t address)
@@ -673,6 +693,9 @@ InImage InAnyImage(uint64_t address)
     uint64_t exeBase = 0, exeSize = 0;
     if (ClientImage(&exeBase, &exeSize) && address >= exeBase && address - exeBase < exeSize)
         return InImage::Yes;
+    const uint64_t now = GetTickCount64();
+    if (const uint64_t failedAt = g_snapshotFailedAt.load(std::memory_order_relaxed); failedAt && now - failedAt < kSnapshotRetryMs)
+        return InImage::Unknown;
     // ERROR_BAD_LENGTH: the module list changed during the snapshot.
     HANDLE snap = INVALID_HANDLE_VALUE;
     DWORD error = 0;
@@ -683,6 +706,7 @@ InImage InAnyImage(uint64_t address)
             break;
     }
     if (snap == INVALID_HANDLE_VALUE) {
+        g_snapshotFailedAt.store(now ? now : 1, std::memory_order_relaxed);
         if (g_snapshotLogs.fetch_add(1, std::memory_order_relaxed) < 4)
             Log("memory: module snapshot failed (error %lu); root arm left pending", error);
         return InImage::Unknown;
@@ -1025,6 +1049,9 @@ uint8_t ProbeDebugRegisters(std::string& why)
         return kModeUnavailable;
     }
     const std::wstring dr = TestEnv(L"CHAOSGATE_TEST_DR");
+#ifdef CG_TEST
+    g_testProbeDr6Clear.store(dr == L"dr6clear", std::memory_order_relaxed);
+#endif
     g_drProbe.stall = TestEnv(L"CHAOSGATE_TEST_PROBE") == L"stall";
     g_drProbe.ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_drProbe.go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1084,6 +1111,10 @@ uint8_t ProbeDebugRegisters(std::string& why)
             why = "probe did not run";
         } else if (g_drProbeHit.load(std::memory_order_relaxed)) {
             why = "probe hit";
+            if (g_drProbeDr6Clear.load(std::memory_order_relaxed) && !g_wineHost.load(std::memory_order_relaxed)) {
+                g_wineHost.store(true, std::memory_order_relaxed);
+                why += " with Dr6 clear, taken as Wine";
+            }
         } else {
             why = "probe ran without a hit";
             mode = kModeTrap;
@@ -1169,14 +1200,14 @@ uint32_t ArmBreakpoint(int32_t slot, uint64_t address)
     s.rsp.store(0, std::memory_order_relaxed);
     Applied applied;
     uint32_t result = kArmed;
-    bool switchNow = false;
+    bool switchNow = false, drWrapped = false;
     {
         // Same lock as Disarm and Maintain: each rewrites whole debug-register sets.
         std::lock_guard<std::mutex> l(g_threadMutex);
         // Only threads actually set count as armed; Maintain covers the rest.
         std::vector<uint32_t> done;
         s.drAddress.store(address, std::memory_order_relaxed);
-        RememberDrAddress(address);
+        drWrapped = RememberDrAddress(address);
         applied = ApplyToThreads(slot, address, &done);
         if (!applied.snapshot || (applied.attempts > 0 && applied.touched == 0)) {
             ApplySelf(slot, 0);
@@ -1197,6 +1228,8 @@ uint32_t ArmBreakpoint(int32_t slot, uint64_t address)
             g_armedThreads.insert(GetCurrentThreadId());
         }
     }
+    if (drWrapped)
+        Log("memory: more than %u debug-register addresses used; the oldest no longer match Dr6-clear hits", kDrEver);
     if (result != kArmed) {
         if (!applied.snapshot)
             Log("memory: root slot %d not armed: thread snapshot failed", slot);
@@ -1508,6 +1541,8 @@ void TestFailModuleSnapshots(uint32_t n) { g_testSnapshotFails.store(n); }
 bool TestWineHost() { return g_wineHost.load(); }
 
 void TestForceWine(bool on) { g_wineHost.store(on); }
+
+uint32_t TestModuleSnapshots() { return g_testSnapshots.load(); }
 
 void* TestVehHandle() { return g_vehHandle.load(); }
 
