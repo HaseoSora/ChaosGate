@@ -1128,22 +1128,30 @@ bool WriteStaged(Dev* d, const Staged& s, const uint8_t* rgba)
     return true;
 }
 
+// Pump records the layer's command buffers and runs inside the app's vkQueueSubmit; without either nothing is written.
+bool LiveWritesRun(const Dev* d) { return d->setLoaderData && d->QueueSubmit; }
+
 // Called with g_regLock held. Writes the entry's art at the texture's size into the staged upload. With follows, art that
 // needs a shrink or an area average comes from the pack worker: false with *later set while it is made, and a live
-// write brings it. Without, it is scaled here.
+// write brings it. Without, or when the worker could not make it, it is scaled here.
 bool WriteHit1x(Dev* d, Entry& e, const Staged& s, long long us, bool follows, bool* later)
 {
     *later = false;
     const uint8_t* px = e.rgba->data();
     ArtSrc src;
-    if (follows && !CheapScale(s.w, s.h, e.artW, e.artH)) {
+    bool scaleHere = e.scale != 1;
+    if (follows && LiveWritesRun(d) && !CheapScale(s.w, s.h, e.artW, e.artH)) {
         const ArtState st = LiveArt(e, s.w, s.h, &src);
-        if (st != ArtState::Ready) {
-            *later = st == ArtState::Waiting;
+        if (st == ArtState::Waiting) {
+            *later = true;
             return false;
         }
-        px = src.px->data();
-    } else if (e.scale != 1) {
+        if (st == ArtState::Ready) {
+            px = src.px->data();
+            scaleHere = false;
+        }
+    }
+    if (scaleHere) {
         try {
             t_base.resize(size_t(s.w) * s.h * 4);
         } catch (...) {
@@ -4687,7 +4695,7 @@ void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PF
     d->atom = props.limits.nonCoherentAtomSize;
     d->maxSide = props.limits.maxImageDimension2D;
     d->memProps = mem;
-    d->setLoaderData = setLoaderData;
+    d->setLoaderData = TestNoLoaderData() ? nullptr : setLoaderData;
     d->blitFormats = blitFormats;
     try {
         for (uint32_t i = 0; i < familyCount; ++i)
@@ -4707,7 +4715,7 @@ void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PF
     Log("texswap: upload hooks on (swap=%d log=%d dump=%u copy2=%d map2=%d promote=%zu live=%d)", g_cfg.enabled, g_cfg.log, g_cfg.dump,
         d->CmdCopyBufferToImage2 != nullptr || d->CmdCopyBufferToImage2KHR != nullptr,
         d->MapMemory2 != nullptr || d->MapMemory2KHR != nullptr, g_cfg.promote.size(),
-        g_cfg.enabled && setLoaderData != nullptr && d->QueueSubmit != nullptr);
+        g_cfg.enabled && LiveWritesRun(d));
     // The app has no handle to the device yet, so the plan is fixed before any requirements query.
     PlanUploadMemory(d, props.deviceType);
 #ifdef CG_TEST

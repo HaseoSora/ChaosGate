@@ -152,6 +152,10 @@ void ReadConfig()
     v[0] = 0;
     GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_CMDMAPFAIL", v, 4);
     g_cfg.cmdMapFail = v[0] == L'1';
+    // The loader gives no vkSetDeviceLoaderData, so the layer cannot record its own command buffers.
+    v[0] = 0;
+    GetEnvironmentVariableW(L"CHAOSGATE_TEXSWAP_TEST_NOLOADERDATA", v, 4);
+    g_cfg.noLoaderData = v[0] == L'1';
 #endif
 }
 

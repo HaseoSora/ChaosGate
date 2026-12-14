@@ -609,20 +609,25 @@ struct Staged {
 
 // Called with g_regLock held. Writes the entry's art at the texture's size into the game's staging buffer. With follows,
 // art that needs a shrink or an area average is written only once the pack worker has it cached; until then false with
-// *later set. Without, it is scaled here.
+// *later set. Without, or when the worker could not make it, it is scaled here.
 bool WriteHit1x(Entry& e, const Staged& s, long long us, bool follows, bool* later)
 {
     *later = false;
     const uint8_t* px = e.rgba->data();
     ArtSrc src;
+    bool scaleHere = e.scale != 1;
     if (follows && !CheapScale(s.w, s.h, e.artW, e.artH)) {
         const ArtState st = LiveArt(e, s.w, s.h, &src);
-        if (st != ArtState::Ready) {
-            *later = st == ArtState::Waiting;
+        if (st == ArtState::Waiting) {
+            *later = true;
             return false;
         }
-        px = src.px->data();
-    } else if (e.scale != 1) {
+        if (st == ArtState::Ready) {
+            px = src.px->data();
+            scaleHere = false;
+        }
+    }
+    if (scaleHere) {
         try {
             t_base.resize(size_t(s.w) * s.h * 4);
         } catch (...) {
@@ -913,7 +918,11 @@ void Hold(ID3D12Resource* gameRes, Tag* tag, const D3D12_RESOURCE_DESC& dd, DXGI
         }
         Write wr;
         // Art that only a shrink or an area average fits to the copy comes through SyncLive once the pack worker has it.
-        const bool artLater = hit && !CheapScale(o->w, o->h, hit->artW, hit->artH);
+        bool artLater = false;
+        if (!cwhy && hit && !CheapScale(o->w, o->h, hit->artW, hit->artH)) {
+            ArtSrc src;
+            artLater = LiveArt(*hit, o->w, o->h, &src) != ArtState::Failed;
+        }
         if (!cwhy)
             cwhy = hit && !artLater ? StageWrite(*o, hit->rgba->data(), hit->artW, hit->artH, IsBgra8(s.f), false, &wr)
                                     : StageWrite(*o, t_copy.data(), w, h, false, kk > 1 && UpscaleReady(), &wr);
