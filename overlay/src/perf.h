@@ -78,6 +78,9 @@ inline std::atomic<uint64_t> emptyRescans{0}, reads{0}, attachArmed{0};
 inline Timer hashCopy, hashFnv;
 inline std::atomic<uint64_t> prefixRejects{0};
 
+// HUD layer (hudlayer.cpp): CPU split in us; GPU passes in ns from timestamps, read back a few frames later.
+inline Timer crtCpu, crtHudNs, crtCompositeNs, crtSharpNs, crtTotalNs;
+
 inline uint64_t IntervalMs()
 {
 #ifdef CG_TEST

@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 
+#include "crt.h"
 #include "log.h"
 #include "memory.h"
 #include "overlay.h"
@@ -357,6 +358,10 @@ void Tick()
 {
     CaptureTick();
     ReadHidden();
+    if (g_appState == kUnavailable)
+        crt::ClientUnavailable("the client was not found");
+    else
+        crt::Tick(g_appState == kReady ? g_app : 0);
     const uint8_t state = g_state.load();
     if (state == kUnavailable)
         return;

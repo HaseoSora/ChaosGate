@@ -5,7 +5,9 @@
 #include <cstring>
 
 #include "codewrite.h"
+#include "crt.h"
 #include "graphics.h"
+#include "hudlayer.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "log.h"
@@ -325,8 +327,18 @@ void StyleSetParams(const StyleParams* p)
     s.WindowTitleAlign = V(p->windowTitleAlign);
     s.FontScaleMain = p->fontScale < 0.6f ? 0.6f : p->fontScale > 2.5f ? 2.5f : p->fontScale;
 }
-// The foreground layer is the game window's, wherever the calling window sits.
-ImDrawList* L(int32_t layer) { return g_suppress ? g_scratch : layer == 1 ? ImGui::GetForegroundDrawList(ImGui::GetMainViewport()) : ImGui::GetWindowDrawList(); }
+// The foreground layer is the game window's, wherever the calling window sits. Inside a HUD window, and for layer 2, it is
+// the HUD foreground.
+ImDrawList* L(int32_t layer)
+{
+    if (g_suppress)
+        return g_scratch;
+    if (layer == 0)
+        return ImGui::GetWindowDrawList();
+    if (ImDrawList* hud = hudlayer::Foreground(layer))
+        return hud;
+    return ImGui::GetForegroundDrawList(ImGui::GetMainViewport());
+}
 ImU32 U(Vec4 c) { return ImGui::ColorConvertFloat4ToU32(C(c)); }
 void DrawLine(int32_t l, Vec2 a, Vec2 b, Vec4 c, float t) { L(l)->AddLine(P(a), P(b), U(c), t); }
 void DrawRect(int32_t l, Vec2 a, Vec2 b, Vec4 c, float r, float t) { L(l)->AddRect(P(a), P(b), U(c), r, t); }
@@ -383,6 +395,32 @@ void RootMaintain() { memory::Maintain(); }
 uint8_t RootMode() { return memory::RootMode(); }
 uint8_t RootArmEx(int32_t slot, uint64_t address, uint32_t* reason) { return memory::ArmEx(slot, address, reason); }
 uint8_t TextInputActive() { return overlay::TextInput() == 1 ? 1u : 0u; }
+static_assert(sizeof(CrtState) == 92 && offsetof(CrtState, controls) == 20 && offsetof(CrtState, picturePos) == 76);
+uint8_t CrtState_(CrtState* out, uint32_t size)
+{
+    if (!out || !size)
+        return 0;
+    const crt::State s = crt::Get();
+    CrtState a{};
+    a.available = s.available;
+    a.kind = s.kind;
+    a.aspect = s.aspect;
+    a.imageFilter = s.imageFilter;
+    a.crtResolution = s.crtResolution;
+    a.thickness = s.thickness;
+    a.gain = s.gain;
+    a.saturation = s.saturation;
+    memcpy(a.controls, s.controls, sizeof(a.controls));
+    const ImVec2 d = ImGui::GetIO().DisplaySize;
+    crt::Picture(s.aspect, d.x, d.y, &a.picturePos.x, &a.picturePos.y, &a.pictureSize.x, &a.pictureSize.y);
+    memcpy(out, &a, size < sizeof(a) ? size : sizeof(a));
+    return s.available;
+}
+void UiSetWindowLayer(int32_t layer)
+{
+    if (layer == 0 || layer == 1)
+        hudlayer::SetWindowLayer(layer);
+}
 
 // ImGui's fringe points outward only for clockwise screen order (positive shoelace area with y down).
 void DrawPolygon(int32_t l, const Vec2* p, int32_t n, Vec4 col)
@@ -522,6 +560,7 @@ const NativeApi kTable = {
     graphics::UiHidden, UiSuppress,
     TexStreamOpen, TexStreamClose,
     RootMode, RootArmEx, codewrite::Swap,
+    CrtState_, UiSetWindowLayer,
 };
 
 } // namespace
