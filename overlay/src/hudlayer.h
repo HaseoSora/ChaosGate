@@ -27,7 +27,7 @@ struct Plan {
 
 // After ImGui::NewFrame, before plugins draw.
 void BeginFrame();
-// api.cpp: flags the current window's root for this frame.
+// api.cpp: flags the current window's root window, and so all its child windows, for this frame.
 void SetWindowLayer(int32_t layer);
 // api.cpp: target of draw layer 2, and of layer 1 inside a HUD window; nullptr when not drawing into the HUD foreground.
 ImDrawList* Foreground(int32_t layer);

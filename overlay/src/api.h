@@ -34,7 +34,7 @@ struct TexTextStats {
 };
 struct Vec4 { float x, y, z, w; };
 // Mirrors crt::State plus the picture rect in game-window coordinates. kind 0 off, 1 Basic scanlines, 2 CRT Royale,
-// 3 CRT Lottes Fast; aspect 0 4:3, 1 16:9, 2 stretch; imageFilter 0 off, 3 FXAA; controls in settings.xml order.
+// 3 CRT Lottes Fast; aspect 0 4:3, 1 16:9, 2 stretch; imageFilter as stored (0 off, 3 read as FXAA); controls in settings.xml order.
 struct CrtState {
     uint8_t available, kind, aspect, imageFilter;
     uint32_t crtResolution;
@@ -257,8 +257,8 @@ struct NativeApi {
     // 3 refused (range, or overlap with a root trap or another patch).
     uint8_t (*codeSwap)(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t* to, uint8_t restore);
 
-    // v21: the game's CRT filter (crt.h), read only; 1 when available. Layer of the current window and its child windows
-    // for this frame: 0 sharp, 1 HUD. HUD windows go through the game's CRT look while it is on; draw layer 2, and
+    // v21: the game's CRT filter (crt.h), read only; 1 when available. Layer of the current window's root window and all
+    // its child windows for this frame: 0 sharp, 1 HUD. HUD windows go through the game's CRT look while it is on; draw layer 2, and
     // layer 1 inside a HUD window, is the HUD foreground above them.
     uint8_t (*crtState)(CrtState* out, uint32_t size);
     void (*uiSetWindowLayer)(int32_t layer);
