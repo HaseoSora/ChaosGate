@@ -32,7 +32,7 @@ namespace {
 struct Site {
     std::atomic<uint64_t> at{0}; // published last, release; never changes afterwards
     uint64_t tramp = 0;
-    uint8_t len = 0, orig = 0;
+    uint8_t len = 0, orig = 0, second = 0; // second: displaced byte 2 of a 41 5x entry
     uint32_t refs = 0; // g_trapMutex
     std::atomic<uint64_t> hits{0};
     std::atomic<uint64_t> rcx{0}, rdx{0}, r8{0}, r9{0}, rsp{0};
@@ -164,12 +164,20 @@ int Arm(uint64_t address, bool selfTest, uint32_t* reason)
             if (index < 0) {
                 full = true;
             } else {
+                // The trampoline keeps these bytes for good, so a live patch on either of them refuses the site.
+                uint8_t clean[2] = {};
+                const uint8_t read = codewrite::ReadUnpatched(address, len, clean);
+                if (read == codewrite::kRefused)
+                    *reason = kCodePatched;
+                if (read != codewrite::kDone || memcmp(clean, now, len) != 0)
+                    return -1;
                 Site& s = g_sites[index];
-                s.tramp = BuildTrampoline((uint32_t)index, now, len, address + len);
+                s.tramp = BuildTrampoline((uint32_t)index, clean, len, address + len);
                 if (!s.tramp)
                     return -1;
                 s.len = len;
-                s.orig = now[0];
+                s.orig = clean[0];
+                s.second = clean[1];
                 s.at.store(address, std::memory_order_release);
                 g_published.fetch_add(1, std::memory_order_release);
             }
@@ -177,8 +185,12 @@ int Arm(uint64_t address, bool selfTest, uint32_t* reason)
         if (index >= 0) {
             Site& s = g_sites[index];
             if (s.refs == 0) {
-                // A different byte means someone else changed the entry since the site was published.
-                if (now[0] != s.orig)
+                // Different bytes mean someone else changed the entry since the site was published.
+                uint8_t clean[2] = {};
+                const uint8_t read = codewrite::ReadUnpatched(address, s.len, clean);
+                if (read == codewrite::kRefused)
+                    *reason = kCodePatched;
+                if (read != codewrite::kDone || clean[0] != s.orig || (s.len == 2 && clean[1] != s.second))
                     return -1;
                 written = codewrite::TrapByte(address, s.len, s.orig, 0xCC, true);
                 if (written != codewrite::kDone) {

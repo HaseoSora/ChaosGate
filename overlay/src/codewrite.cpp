@@ -234,6 +234,16 @@ bool Patched(uint64_t at)
     return OverlapsPatch(at, 1);
 }
 
+uint8_t ReadUnpatched(uint64_t at, uint32_t len, uint8_t* out)
+{
+    if (!at || !out || len < 1 || len > 8)
+        return kRefused;
+    std::lock_guard<std::mutex> l(g_codeWrite);
+    if (OverlapsPatch(at, len))
+        return kRefused;
+    return safemem::Copy(out, (const void*)at, len) ? kDone : kProtectFailed;
+}
+
 bool WritePointer(void** slot, void* value)
 {
     std::lock_guard<std::mutex> l(g_codeWrite);

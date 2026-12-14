@@ -49,6 +49,12 @@ struct SlotState {
     std::atomic<uint64_t> drAddress{0};
 };
 SlotState g_slots[kSlotCount];
+// Every address ever put in a debug register, for Dr6-clear hits on threads a disarm pass missed. Never cleared.
+constexpr uint32_t kDrEver = 32;
+std::atomic<uint64_t> g_drEver[kDrEver];
+std::atomic<uint32_t> g_drEverNext{0};
+// Set once, before the handler is registered; only Wine reports breakpoint hits with Dr6 clear.
+std::atomic<bool> g_wineHost{false};
 std::atomic<bool> g_vehInstalled{false};
 std::atomic<void*> g_vehHandle{nullptr};
 
@@ -149,10 +155,18 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
     }
     uint64_t dr6 = c.Dr6 & 0xF; // B0..B3, the instruction-breakpoint class only; TF (BS) passes through
     // Wine reports hits on threads armed by another thread with Dr6 clear: match Rip to the debug-register addresses.
-    if (!dr6 && !(c.EFlags & 0x100))
+    // BS (0x4000) marks a real single step; TF is already clear in the delivered context.
+    if (!dr6 && g_wineHost.load(std::memory_order_relaxed) && !(c.Dr6 & 0x4000)) {
         for (uint32_t slot = 0; slot < kSlotCount; slot++)
             if (g_slots[slot].drAddress.load(std::memory_order_relaxed) == c.Rip)
                 dr6 |= 1ull << slot;
+        if (!dr6)
+            for (const std::atomic<uint64_t>& a : g_drEver)
+                if (a.load(std::memory_order_relaxed) == c.Rip) {
+                    c.EFlags |= 0x10000;
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+    }
     if (!dr6)
         return EXCEPTION_CONTINUE_SEARCH;
     // Only these breakpoints raise instruction-class single-steps here, so every one is consumed,
@@ -177,10 +191,34 @@ LONG NTAPI RootHandler(PEXCEPTION_POINTERS info)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+std::wstring TestEnv(const wchar_t* name);
+
+bool WineHost()
+{
+    if (const std::wstring t = TestEnv(L"CHAOSGATE_TEST_WINE"); !t.empty())
+        return t == L"1";
+    return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version") != nullptr;
+}
+
+void RememberDrAddress(uint64_t address)
+{
+    for (std::atomic<uint64_t>& a : g_drEver) {
+        uint64_t seen = a.load(std::memory_order_relaxed);
+        if (seen == address)
+            return;
+        if (!seen && a.compare_exchange_strong(seen, address, std::memory_order_relaxed))
+            return;
+        if (seen == address)
+            return;
+    }
+    g_drEver[g_drEverNext.fetch_add(1, std::memory_order_relaxed) % kDrEver].store(address, std::memory_order_relaxed);
+}
+
 bool EnsureVeh()
 {
     if (g_vehInstalled.load(std::memory_order_acquire))
         return true;
+    g_wineHost.store(WineHost(), std::memory_order_relaxed);
     void* h = AddVectoredExceptionHandler(1, &RootHandler);
     if (!h)
         return false;
@@ -195,11 +233,11 @@ bool EnsureVeh()
 }
 
 // Registers the handler again as first, then drops the older registration, so a handler added since start does not
-// see the trap int3 first. Once, at the first entry trap.
-std::once_flag g_vehReorder;
-void PutVehFirst()
+// see the trap int3 first. Once for the self-test and once at the first client entry trap.
+std::once_flag g_vehFirstSelfTest, g_vehFirstClient;
+void PutVehFirst(std::once_flag& once)
 {
-    std::call_once(g_vehReorder, [] {
+    std::call_once(once, [] {
         void* h = AddVectoredExceptionHandler(1, &RootHandler);
         if (!h)
             return;
@@ -610,26 +648,59 @@ Applied ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done =
     return r;
 }
 
-// 1 when the address is inside a loaded PE image, so breakpoints only land on mapped code.
-bool InAnyImage(uint64_t address)
+#ifdef CG_TEST
+std::atomic<uint32_t> g_testSnapshotFails{0};
+#endif
+
+HANDLE ModuleSnapshot()
 {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE)
-        return false;
+#ifdef CG_TEST
+    for (uint32_t n = g_testSnapshotFails.load(); n;)
+        if (g_testSnapshotFails.compare_exchange_weak(n, n - 1)) {
+            SetLastError(ERROR_BAD_LENGTH);
+            return INVALID_HANDLE_VALUE;
+        }
+#endif
+    return CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+}
+
+enum class InImage { No, Yes, Unknown };
+std::atomic<uint32_t> g_snapshotLogs{0};
+
+// Whether the address is inside a loaded PE image, so breakpoints only land on mapped code.
+InImage InAnyImage(uint64_t address)
+{
+    uint64_t exeBase = 0, exeSize = 0;
+    if (ClientImage(&exeBase, &exeSize) && address >= exeBase && address - exeBase < exeSize)
+        return InImage::Yes;
+    // ERROR_BAD_LENGTH: the module list changed during the snapshot.
+    HANDLE snap = INVALID_HANDLE_VALUE;
+    DWORD error = 0;
+    for (int attempt = 0; attempt < 3 && snap == INVALID_HANDLE_VALUE; attempt++) {
+        snap = ModuleSnapshot();
+        error = snap == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+        if (error && error != ERROR_BAD_LENGTH)
+            break;
+    }
+    if (snap == INVALID_HANDLE_VALUE) {
+        if (g_snapshotLogs.fetch_add(1, std::memory_order_relaxed) < 4)
+            Log("memory: module snapshot failed (error %lu); root arm left pending", error);
+        return InImage::Unknown;
+    }
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
-    bool ok = false;
+    InImage in = InImage::No;
     if (Module32FirstW(snap, &me)) {
         do {
             const uint64_t base = (uint64_t)me.modBaseAddr;
             if (address >= base && address - base < me.modBaseSize) {
-                ok = true;
+                in = InImage::Yes;
                 break;
             }
         } while (Module32NextW(snap, &me));
     }
     CloseHandle(snap);
-    return ok;
+    return in;
 }
 
 // End of the readable region holding addr, or 0. Only readable answers are reused: a guard page is always queried.
@@ -912,7 +983,7 @@ bool SelfTestPasses(bool ignoreMarker, std::string& why)
         why = "no exception handler";
         return false;
     }
-    PutVehFirst();
+    PutVehFirst(g_vehFirstSelfTest);
     double perHit = 0, untrapped = 0;
     const char* failure = nullptr;
     const bool ok = roottrap::SelfTest(&perHit, &untrapped, &failure);
@@ -1086,8 +1157,8 @@ DWORD WINAPI LateSwitchThread(void*)
 uint32_t ArmBreakpoint(int32_t slot, uint64_t address)
 {
     SlotState& s = g_slots[slot];
-    if (!InAnyImage(address))
-        return kOutsideImage;
+    if (const InImage in = InAnyImage(address); in != InImage::Yes)
+        return in == InImage::No ? kOutsideImage : kArmPending;
     if (!EnsureVeh())
         return kArmUnavailable;
     s.hits.store(0, std::memory_order_relaxed);
@@ -1105,6 +1176,7 @@ uint32_t ArmBreakpoint(int32_t slot, uint64_t address)
         // Only threads actually set count as armed; Maintain covers the rest.
         std::vector<uint32_t> done;
         s.drAddress.store(address, std::memory_order_relaxed);
+        RememberDrAddress(address);
         applied = ApplyToThreads(slot, address, &done);
         if (!applied.snapshot || (applied.attempts > 0 && applied.touched == 0)) {
             ApplySelf(slot, 0);
@@ -1160,7 +1232,7 @@ uint32_t ArmTrap(int32_t slot, uint64_t address)
         return kNotPatchable;
     if (!EnsureVeh())
         return kArmUnavailable;
-    PutVehFirst();
+    PutVehFirst(g_vehFirstClient);
     uint32_t reason = kNotPatchable;
     const int site = roottrap::Arm(address, false, &reason);
     if (site < 0)
@@ -1430,6 +1502,12 @@ void TestAnchorFirst(bool on) { g_testAnchorFirst.store(on); }
 uint64_t TestSetContexts() { return g_testSetContexts.load(); }
 
 long TestHandler(void* exceptionPointers) { return RootHandler((PEXCEPTION_POINTERS)exceptionPointers); }
+
+void TestFailModuleSnapshots(uint32_t n) { g_testSnapshotFails.store(n); }
+
+bool TestWineHost() { return g_wineHost.load(); }
+
+void* TestVehHandle() { return g_vehHandle.load(); }
 
 bool TestWaitMode(uint32_t ms)
 {

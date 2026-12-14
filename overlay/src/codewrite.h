@@ -20,6 +20,9 @@ uint8_t TrapByte(uint64_t at, uint8_t span, uint8_t from, uint8_t to, bool arm);
 // True when a live patch covers the byte.
 bool Patched(uint64_t at);
 
+// Copies len bytes (1-8) under the write lock: kRefused when a live patch touches them, kProtectFailed when unreadable.
+uint8_t ReadUnpatched(uint64_t at, uint32_t len, uint8_t* out);
+
 // Pointer store into a read-only data slot such as an import address.
 bool WritePointer(void** slot, void* value);
 
