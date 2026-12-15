@@ -129,7 +129,7 @@ bool Read(Text& out)
 
 bool Write(const std::string& s)
 {
-    // EmptyClipboard sends the owner WM_DESTROYCLIPBOARD and waits for it.
+    // EmptyClipboard sends the owner WM_DESTROYCLIPBOARD, which can block on a hung owner.
     const HWND owner = GetClipboardOwner();
     if (owner && IsHungAppWindow(owner)) {
         Report(kHungCopy, "the program that owns the clipboard is not responding; copy failed");

@@ -179,6 +179,8 @@ try {
             if ($LASTEXITCODE) { throw 'D3DX9 stub build failed.' }
         } else {
             $Stub = @('build-public', 'build') | ForEach-Object { Join-Path $root "overlay\$_\compat\d3dx9_43.dll" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            # The overlay build's stub differs from the pinned one, so a pinned build needs llvm-mingw.
+            if (-not $Repin) { throw 'Set LLVM_MINGW: the pinned runtime needs the D3DX9 stub built by llvm-mingw clang.' }
             if (-not $Stub) { throw 'No D3DX9 stub: set LLVM_MINGW or build the overlay first.' }
         }
     }
@@ -259,11 +261,13 @@ try {
     if (Test-Path $Out) { Rename-Item $Out (Split-Path $old -Leaf) }
     try { Copy-Item $staged $Out -Recurse }
     catch {
+        $copyError = $_
         Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
-        if (Test-Path $old) { Rename-Item $old (Split-Path $Out -Leaf) }
-        throw
+        if ((Test-Path $old) -and -not (Test-Path $Out)) { Rename-Item $old (Split-Path $Out -Leaf) -ErrorAction SilentlyContinue }
+        throw $copyError
     }
     Remove-Item -Recurse -Force $old -ErrorAction SilentlyContinue
+    if (Test-Path $old) { Write-Warning "Could not remove $old; delete it by hand." }
     $size = ($sorted | Measure-Object Size -Sum).Sum
     "crt-runtime.zip ($MegaBezel Mega Bezel): $($sorted.Count) files, $([Math]::Round($size / 1MB, 1)) MB unpacked, $([Math]::Round($bytes / 1MB, 1)) MB, SHA-256 $sha"
 }
