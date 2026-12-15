@@ -762,9 +762,21 @@ internal static unsafe partial class Installer
                 if (Ui.IsItemHovered() && e.Offer is { Changelog.Length: > 0 } offer)
                     Ui.SetTooltip($"Version {offer.Version}: {offer.Changelog}");
             }
+            var replacing = PluginManager.IsReplacing(e);
+            if (e.NameConflict && !e.Busy)
+            {
+                Ui.SameLine();
+                Ui.BeginDisabled(replacing);
+                if (Ui.PrimaryButton("Replace with the official plugin"))
+                    PluginManager.ReplaceWithOfficial(e);
+                Ui.EndDisabled();
+            }
             Ui.SameLine();
             var confirming = _confirmUninstall == e.InternalName;
-            if (Ui.Button(confirming ? "Confirm uninstall" : "Uninstall"))
+            Ui.BeginDisabled(replacing);
+            var uninstall = Ui.Button(confirming ? "Confirm uninstall" : "Uninstall");
+            Ui.EndDisabled();
+            if (uninstall)
             {
                 if (confirming)
                 {

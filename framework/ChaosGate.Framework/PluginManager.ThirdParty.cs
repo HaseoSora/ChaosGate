@@ -171,7 +171,7 @@ internal static partial class PluginManager
             if (e?.Installed is { } m && ThirdOriginOf(m) == null)
                 continue;
             var url = ThirdParty.PickRepo(name, e?.Installed != null, ThirdOrigins.GetValueOrDefault(name)?.RepoUrl, State.Repos,
-                (u, n) => ThirdPartyLists.TryGetValue(u, out var l) && l.TryGetValue(n, out var o) && !official.IsDisplay(ThirdParty.DisplayName(o.Entry)),
+                (u, n) => ThirdPartyLists.TryGetValue(u, out var l) && l.TryGetValue(n, out var o) && official.Taken(o.Entry.InternalName, ThirdParty.DisplayName(o.Entry)) == null,
                 official.Names.Contains);
             if (url != null)
                 (e ?? Get(name)).ThirdParty = ThirdPartyLists[url][name];
@@ -186,6 +186,8 @@ internal static partial class PluginManager
     private sealed record OfficialNameSets(HashSet<string> Names, HashSet<string> Display)
     {
         public bool IsDisplay(string name) => ThirdParty.Keys(name).Any(Display.Contains);
+
+        public string? Taken(string internalName, string displayName) => ThirdParty.NameTaken(internalName, displayName, Names.Contains, IsDisplay);
     }
 
     // Internal and display names of every official plugin this session knows, read or cached.

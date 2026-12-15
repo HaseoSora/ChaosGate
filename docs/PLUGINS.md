@@ -154,7 +154,9 @@ The list is a JSON file at any `https://` address on the default port, in the sa
 - The zip holds the plugin folder's files, with `plugin.json` at the top. Its `InternalName`, `Version`, `Author`, `ApiLevel` and `Clients` must match the entry, and the `Assembly` must be in it.
 - `Size` and `Sha256` must match the zip exactly, or nothing is installed. `TreeSha256` is optional; when given, the unpacked files must match it.
 - The download must be `https://` too, on every redirect. The limits are the official ones: list 1 MB, zip 32 MB, 64 MB unpacked, 256 files, 200 entries per list.
-- A name that is in the official list is refused, and so is a version the official list revokes.
+- A name that is in the official list is refused, and so is a version the official list revokes. An internal or display name that looks like an official plugin's name is refused too.
+- If the official list later takes or looks like the name of an installed plugin, that plugin stops and shows CONFLICT. It does not update. On a first start with no saved official list, the plugin loads and stops once the list arrives.
+- The player can uninstall it, or press "Replace with the official plugin". Its settings folder is renamed to `<InternalName>.third-party`, or `.third-party-2`, `-3` and so on when that name is taken. If the official plugin has the same internal name, it is installed in its place. If only the names look alike, the official plugin is installed under its own name and the third-party plugin is removed. If the replace fails, the settings folder gets its old name back when that name is still free.
 - A plugin updates only from the repository it was installed from. Updates are announced, never installed automatically. Removing a repository keeps its plugins installed, without updates.
 
 ## Official plugins
