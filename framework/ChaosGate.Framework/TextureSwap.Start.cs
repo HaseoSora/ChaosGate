@@ -55,6 +55,16 @@ internal static partial class OverlayIni
             Write(path, "promote", string.IsNullOrEmpty(value) ? null : value);
     }
 
+    // Writes late=1, or removes it. True when the file changed.
+    public static bool SyncLate(string path, bool on)
+    {
+        var current = GetPrivateProfileIntW(Section, "late", 0, path) == 1;
+        if (current == on)
+            return false;
+        Write(path, "late", on ? "1" : null);
+        return true;
+    }
+
     private static void Write(string path, string key, string? value)
     {
         if (!WritePrivateProfileStringW(Section, key, value, path))
