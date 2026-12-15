@@ -594,7 +594,7 @@ internal static partial class PluginManager
         var from = e.Installed?.Version ?? "none";
         var to = e.Available!.Version;
         Host.Log($"auto-updating {e.InternalName} {from} -> {to}");
-        if (Install(e, null, (cur, ok) => AutoUpdated(cur, ok, from, to), trackSource: true))
+        if (Install(e, null, (cur, ok) => { if (ok || !CopyCancelled) AutoUpdated(cur, ok, from, to); }, trackSource: true))
             return;
         e.TriedAvailableHash = Hash(e.Available);
         AutoUpdated(e, false, from, to);
