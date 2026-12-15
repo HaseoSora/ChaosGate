@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -73,7 +74,8 @@ VkFormat StoredFormat(VkFormat f, bool* srgb)
 }
 
 // A librashader chain built on a detached worker thread: preset parsed, shaders compiled, LUT uploads recorded into
-// cb. The render thread frees it once done is set; one still running at exit is leaked.
+// cb. The render thread frees it once done is set; one still running at exit is leaked. thread is a duplicate of the
+// worker's handle, signalled when it ends, also when the process kills it at exit.
 struct PresetJob {
     uint32_t gen = 0;
     std::string path, library, why;
@@ -87,8 +89,11 @@ struct PresetJob {
     libra_vk_filter_chain_t chain = nullptr;
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
+    HANDLE thread = nullptr;
     std::atomic<bool> done{false};
 };
+
+constexpr DWORD kJobWaitMs = 30000;
 
 // A chain dropped while its LUT upload was still on the GPU: freed once the fence signals, or when its device goes.
 struct Parked {
@@ -118,8 +123,10 @@ struct DeviceChain {
     uint64_t frames = 0, completed = 0;
     uint32_t inW = 0, inH = 0, outW = 0, outH = 0;
 };
-// Render thread; DeviceGone runs after the device is idle.
+// DeviceGone runs after the device is idle.
 std::vector<std::unique_ptr<DeviceChain>> g_chains;
+// g_chains and g_parked: the render thread, and vkDestroyDevice on the game's thread. Record re-enters Destroy.
+std::recursive_mutex g_chainLock;
 
 struct PresetImage {
     VkImage image = VK_NULL_HANDLE;
@@ -830,6 +837,8 @@ void FreeJob(PresetJob*& j)
         j->lib->vkFree(&j->chain);
     if (j->pool)
         j->f.DestroyCommandPool(j->device, j->pool, nullptr);
+    if (j->thread)
+        CloseHandle(j->thread);
     delete j;
     j = nullptr;
 }
@@ -964,8 +973,14 @@ void Start(DeviceChain& c, const Target& t, const preset::Request& req)
     j->family = t.family;
     preset::Report(req.gen, preset::kLoading, "Loading the preset.");
     try {
-        std::thread(RunJob, j).detach();
+        std::thread th(RunJob, j);
+        const HANDLE self = GetCurrentProcess();
+        if (!DuplicateHandle(self, th.native_handle(), self, &j->thread, SYNCHRONIZE, FALSE, 0))
+            j->thread = nullptr;
+        th.detach();
     } catch (...) {
+        if (j->thread)
+            CloseHandle(j->thread);
         delete j;
         preset::Report(req.gen, preset::kFailed, "No thread for the preset compile.");
         return;
@@ -1314,6 +1329,7 @@ void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index,
 
 void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_chainLock);
     if (slot)
         slot->armed = UINT32_MAX;
     const Plan& plan = post::Current();
@@ -1433,34 +1449,51 @@ void Destroy(Swap*& s)
 {
     if (!s)
         return;
+    std::lock_guard<std::recursive_mutex> lk(g_chainLock);
     DestroyPresetPass(*s);
     DestroyObjects(*s);
     delete s;
     s = nullptr;
 }
 
+namespace {
+// False when the compile has not finished: still running past the timeout, or its thread was killed at exit.
+bool WaitJob(PresetJob& j)
+{
+    if (j.done.load(std::memory_order_acquire))
+        return true;
+    Log("post filter: waiting for the preset compile before its device goes");
+    if (j.thread)
+        WaitForSingleObject(j.thread, kJobWaitMs);
+    else
+        for (const ULONGLONG t0 = GetTickCount64(); !j.done.load(std::memory_order_acquire) && GetTickCount64() - t0 < kJobWaitMs;)
+            Sleep(5);
+    if (j.done.load(std::memory_order_acquire))
+        return true;
+    Log("post filter: the preset compile did not finish; it is left behind");
+    return false;
+}
+} // namespace
+
 void WaitCompile(void* deviceKey)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_chainLock);
     DeviceChain* c = FindChain(deviceKey);
-    if (!c || !c->job || c->job->done.load(std::memory_order_acquire))
-        return;
-    Log("post filter: waiting for the preset compile before its device goes");
-    while (!c->job->done.load(std::memory_order_acquire))
-        Sleep(5);
+    if (c && c->job && !WaitJob(*c->job))
+        c->job = nullptr;
 }
 
 void DeviceGone(void* deviceKey)
 {
+    std::lock_guard<std::recursive_mutex> lk(g_chainLock);
     for (auto it = g_chains.begin(); it != g_chains.end(); ++it) {
         DeviceChain& c = **it;
         if (c.deviceKey != deviceKey)
             continue;
-        if (c.job) {
-            // A VkDevice has no reference count: the compile must end before vkDestroyDevice.
-            while (!c.job->done.load(std::memory_order_acquire))
-                Sleep(5);
+        // A VkDevice has no reference count: the compile must end before vkDestroyDevice.
+        if (c.job && WaitJob(*c.job))
             FreeJob(c.job);
-        }
+        c.job = nullptr;
         DropChain(c);
         FreeParked(c.device);
         g_chains.erase(it);

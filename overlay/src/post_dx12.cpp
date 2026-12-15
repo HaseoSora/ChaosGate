@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -112,14 +113,18 @@ struct State {
     double nsPerTick = 0;
     bool timingTried = false;
     bool timed[kMaxRing] = {};
-    // Bound in place of a chain's sampler heap: static samplers in later lists read the last sampler heap bound, and a
-    // freed chain's one removes the device.
-    ID3D12DescriptorHeap* samplers = nullptr;
     std::unique_ptr<Preset> preset;
 };
 State g;
+// Bound in place of a chain's sampler heap: static samplers in later lists read the last sampler heap bound, and a
+// freed chain's one removes the device. Kept across ReleaseAll, which can run while it is bound in the open list.
+ID3D12DescriptorHeap* g_samplers = nullptr;
+const void* g_samplerDevice = nullptr;
 // The device a chain has drawn on, compared only.
 const void* g_chainDrewOn = nullptr;
+// Overlay frames, and the last one with a chain alive. Lists in flight then are done after the ring.
+uint64_t g_frame = 0, g_chainFrame = 0;
+constexpr uint64_t kBindMargin = 2;
 
 template <class T> void SafeRelease(T*& p)
 {
@@ -148,6 +153,7 @@ void ReleaseCopy()
 }
 
 void ReleasePreset();
+void Bind(const Target& t, ID3D12GraphicsCommandList* list);
 
 void ReleaseAll()
 {
@@ -171,7 +177,6 @@ void ReleaseAll()
     SafeRelease(g.lottes);
     SafeRelease(g.scanmul);
     SafeRelease(g.root);
-    SafeRelease(g.samplers);
     g = State{};
 }
 
@@ -359,6 +364,25 @@ void MakeQueries(const Target& t)
     g.nsPerTick = 1e9 / (double)freq;
 }
 
+#ifdef CG_TEST
+// CHAOSGATE_TEST_POST_REMAKE=sec: once, the objects are remade as for a new back buffer format.
+bool TestRemake()
+{
+    static double at = -1;
+    static ULONGLONG start = 0;
+    if (at < 0) {
+        char v[32] = "";
+        at = GetEnvironmentVariableA("CHAOSGATE_TEST_POST_REMAKE", v, sizeof(v)) ? atof(v) : 1e30;
+        start = GetTickCount64();
+    }
+    if ((double)(GetTickCount64() - start) / 1000.0 < at)
+        return false;
+    at = 1e30;
+    Log("post: test: remaking the DX12 objects as for a format change");
+    return true;
+}
+#endif
+
 bool Ensure(const Target& t)
 {
     if (g.device && g.device != t.device) {
@@ -366,7 +390,11 @@ bool Ensure(const Target& t)
         Fail("the device changed under it");
         return false;
     }
-    if ((g.failed && g.gen != post::Generation()) || (g.made && !g.failed && g.rtvFormat != t.rtvFormat)) {
+    bool remake = g.made && !g.failed && g.rtvFormat != t.rtvFormat;
+#ifdef CG_TEST
+    remake = remake || (g.made && !g.failed && TestRemake());
+#endif
+    if ((g.failed && g.gen != post::Generation()) || remake) {
         // A retry or a new back buffer format: earlier overlay lists finish before the objects go.
         if (!t.waitIdle(1000))
             return false;
@@ -602,21 +630,22 @@ void DropImages(Preset& p)
 
 bool MakeSamplers(ID3D12Device* d)
 {
-    if (g.samplers)
-        return true;
+    if (g_samplers)
+        return g_samplerDevice == d;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
     hd.NumDescriptors = 1;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.samplers)))) {
-        g.samplers = nullptr;
+    if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_samplers)))) {
+        g_samplers = nullptr;
         return false;
     }
+    g_samplerDevice = d;
     D3D12_SAMPLER_DESC sd{};
     sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     sd.MaxLOD = D3D12_FLOAT32_MAX;
-    d->CreateSampler(&sd, g.samplers->GetCPUDescriptorHandleForHeapStart());
+    d->CreateSampler(&sd, g_samplers->GetCPUDescriptorHandleForHeapStart());
     return true;
 }
 
@@ -878,9 +907,10 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     const frame_d3d12_opt_t opt = preset::DxFrameOptions(*p.lib, plan.sh > 0 ? plan.sw / plan.sh : 0.0f);
     std::string why;
     g_chainDrewOn = t.device;
+    g_chainFrame = g_frame;
     const bool ran = preset::Ok(*p.lib, p.lib->dxFrame(&p.chain, list, (size_t)p.frames, in, out, nullptr, nullptr, &opt), &why);
     // The chain binds its own heaps and root signature.
-    BindHeaps(t, list);
+    Bind(t, list);
     if (!ran) {
         preset::Report(p.gen, preset::kFailed, why.c_str());
         Move(list, p.dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -913,15 +943,23 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     }
 }
 
+void Bind(const Target& t, ID3D12GraphicsCommandList* list)
+{
+    if (t.device == g_chainDrewOn && g_frame - g_chainFrame <= (uint64_t)t.ring + kBindMargin && MakeSamplers(t.device)) {
+        ID3D12DescriptorHeap* heaps[] = {t.srvHeap, g_samplers};
+        list->SetDescriptorHeaps(2, heaps);
+    } else
+        list->SetDescriptorHeaps(1, &t.srvHeap);
+}
+
 } // namespace
 
 void BindHeaps(const Target& t, ID3D12GraphicsCommandList* list)
 {
-    if (t.device == g_chainDrewOn && MakeSamplers(t.device)) {
-        ID3D12DescriptorHeap* heaps[] = {t.srvHeap, g.samplers};
-        list->SetDescriptorHeaps(2, heaps);
-    } else
-        list->SetDescriptorHeaps(1, &t.srvHeap);
+    g_frame++;
+    if ((g.preset && g.preset->chain) || !g_parked.empty())
+        g_chainFrame = g_frame;
+    Bind(t, list);
 }
 
 void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE rtv, int slot)
@@ -1057,6 +1095,9 @@ void SlotDone(int slot)
 void Release()
 {
     ReleaseAll();
+    SafeRelease(g_samplers);
+    g_samplerDevice = nullptr;
+    g_chainDrewOn = nullptr;
     post::BackendReset();
 }
 
