@@ -137,6 +137,11 @@ internal static partial class PluginManager
         {
             var next = OverlayIni.SyncTextureSwap(OverlayIniPath, wanted, out var changed);
             OverlayIni.SyncPromote(OverlayIniPath, promote, out var promoteChanged);
+            // The late search (finding textures uploaded before a swap was registered) runs only while such a plugin is installed.
+            var late = PromoteValue(withDefaults: false) != null || State.TextureSwap.Any(n => Entries.TryGetValue(n, out var e) && e.Installed != null
+                                                   && HoldOf(e) == null && Accepts(e.Installed.ApiLevel));
+            if (OverlayIni.SyncLate(OverlayIniPath, late))
+                Host.Log($"late texture search {(late ? "on" : "off")} from the next game start");
             if (promoteChanged)
                 Host.Log(promote == null ? "no textures prepared for live changes from the next game start"
                                          : $"textures prepared for live changes from the next game start: {promote}");

@@ -362,7 +362,8 @@ struct Cand {
     uint32_t writes = 0, pending = 0, readAt = UINT32_MAX;
     uint64_t readExact = 0, readMask = 0;
 };
-enum : uint8_t { kRecTransition, kRecCopy, kRecUnknown };
+// kRecWrite: a whole-resource copy into a candidate, which leaves its state unknown.
+enum : uint8_t { kRecTransition, kRecCopy, kRecUnknown, kRecWrite };
 struct Rec {
     ID3D12Resource* res;
     uint64_t serial;
@@ -387,6 +388,8 @@ std::atomic<uint32_t> g_busyCount{0};
 // Releases on the lock-free path, and layer calls about to mark textures busy: while one marks, releases take g_relLock.
 std::atomic<uint32_t> g_relFast{0}, g_marking{0};
 std::atomic<bool> g_lateOk{false};
+// Set once the game makes a texture with an initial layout (enhanced barriers), whose layouts ResourceBarrier does not show.
+std::atomic<bool> g_lateRefused{false};
 // Held while the layer checks that textures are alive and marks them busy: releases already past the lock-free check
 // finish first, later ones see g_releasing and g_busy.
 struct MarkScope {
@@ -3816,7 +3819,10 @@ void Late(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t don
         const uint64_t gen = g_regGen.load();
         if (g_lateGen.load() != gen) {
             g_lateGen = gen;
-            LatePlan();
+            if (g_lateRefused.load())
+                g_lateQueue.clear();
+            else
+                LatePlan();
         }
         if (!g_lateQueue.empty())
             LateRecord(q, orig, dev, done);
@@ -3985,7 +3991,8 @@ void PlaceWrites(ID3D12CommandQueue* q, std::vector<Write>& work, std::vector<ID
                 continue;
             }
             const Cand& c = it->second;
-            if (!c.known || c.mixed || c.queue != q || std::find(g_releasing.begin(), g_releasing.end(), w.game) != g_releasing.end()) {
+            if (!c.known || c.mixed || c.pending || c.queue != q || g_lateRefused.load(std::memory_order_relaxed) ||
+                std::find(g_releasing.begin(), g_releasing.end(), w.game) != g_releasing.end()) {
                 fate[i] = 1;
                 continue;
             }
@@ -4382,36 +4389,80 @@ using CreateListFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMM
 using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
 constexpr int kVtReset = 10;          // ID3D12GraphicsCommandList::Reset
 constexpr int kVtBarrier = 26;        // ID3D12GraphicsCommandList::ResourceBarrier
+constexpr int kVtCopyResource = 17;   // ID3D12GraphicsCommandList::CopyResource
 constexpr int kVtCreateList = 12;     // ID3D12Device::CreateCommandList
 constexpr int kVtRelease = 2;         // IUnknown::Release
-VSlot g_bar, g_reset, g_mkList;
+VSlot g_bar, g_reset, g_mkList, g_copyRes;
+using CopyResourceFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*);
 
 // Resource vtables whose Release goes through HkRelease, patched at the first candidate of each.
 struct RelSlot {
     std::atomic<void**> vt{nullptr};
     void* orig = nullptr;
+    // The patch of this vtable did not go in: its textures are never candidates.
+    std::atomic<bool> failed{false};
 };
 RelSlot g_relSlots[4];
+#ifdef CG_TEST
+thread_local int64_t t_relOrigTicks = 0;
+#endif
 SRWLOCK g_relPatchLock = SRWLOCK_INIT;
 
+ReleaseFn ReleaseOrig(void** vt)
+{
+    ReleaseFn any = nullptr;
+    for (RelSlot& s : g_relSlots) {
+        void** cur = s.vt.load(std::memory_order_acquire);
+        if (cur == vt)
+            return (ReleaseFn)s.orig;
+        if (cur && !any)
+            any = (ReleaseFn)s.orig;
+    }
+    // A vtable that took a patched Release pointer from one of ours: every D3D12 resource class shares one Release.
+    if (FirstSighting(Fnv(kFnvOffset, "dx12-late-relvt", 15)))
+        Log("texswap: a resource Release came through an unlisted vtable; passed to the first patched class's Release");
+    return any;
+}
+
+#ifdef CG_TEST
+// Cost of the Release hook: calls, calls past the lock-free check, and time outside the game's Release.
+std::atomic<uint64_t> g_relCalls{0}, g_relSlow{0}, g_relOwnTicks{0};
+ULONG HkReleaseBody(IUnknown* u);
 ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
 {
+    const int64_t t0 = perf::Now();
+    t_relOrigTicks = 0;
+    const ULONG n = HkReleaseBody(u);
+    g_relOwnTicks += (uint64_t)(perf::Now() - t0 - t_relOrigTicks);
+    if ((++g_relCalls & 0x3FFF) == 0)
+        Log("texswap: test: Release hook %llu calls, %llu past the lock-free check, own time %llu us",
+            (unsigned long long)g_relCalls.load(), (unsigned long long)g_relSlow.load(),
+            (unsigned long long)perf::Us(0, (int64_t)g_relOwnTicks.load()));
+    return n;
+}
+#define CG_REL_ORIG(x) ([&] { const int64_t o0 = perf::Now(); const ULONG r_ = (x); t_relOrigTicks += perf::Now() - o0; return r_; }())
+ULONG HkReleaseBody(IUnknown* u)
+#else
+#define CG_REL_ORIG(x) (x)
+ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
+#endif
+{
     void** vt = *reinterpret_cast<void***>(u);
-    ReleaseFn orig = nullptr;
-    for (RelSlot& s : g_relSlots)
-        if (s.vt.load(std::memory_order_acquire) == vt) {
-            orig = (ReleaseFn)s.orig;
-            break;
-        }
+    const ReleaseFn orig = ReleaseOrig(vt);
+    if (!orig)
+        return 0;
     g_relFast.fetch_add(1);
     if (!g_marking.load() && !g_busyCount.load()) {
-        const ULONG n = orig(u);
+        const ULONG n = CG_REL_ORIG(orig(u));
         g_relFast.fetch_sub(1);
         return n;
     }
     g_relFast.fetch_sub(1);
+#ifdef CG_TEST
+    g_relSlow++;
+#endif
     if (g_failed.load(std::memory_order_relaxed) || !Take(&g_relLock))
-        return orig(u);
+        return CG_REL_ORIG(orig(u));
     auto* res = static_cast<ID3D12Resource*>(u);
     uint64_t wait = 0;
     for (const auto& b : g_busy)
@@ -4430,6 +4481,14 @@ ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
     ReleaseSRWLockExclusive(&g_relLock);
     bool keep = false;
     if (f) {
+        // Only the last reference waits: AddRef then the caller's Release tells how many others are left.
+        u->AddRef();
+        if (CG_REL_ORIG(orig(u)) > 1) {
+            f->Release();
+            f = nullptr;
+        }
+    }
+    if (f) {
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         bool done = ev && SUCCEEDED(f->SetEventOnCompletion(wait, ev)) && WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0;
         done = done || f->GetCompletedValue() >= wait;
@@ -4438,8 +4497,8 @@ ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
         f->Release();
         keep = !done;
     }
-    // Leaked rather than freed under the GPU.
-    const ULONG n = keep ? 1 : orig(u);
+    // A last reference whose wait timed out is leaked rather than freed under the GPU.
+    const ULONG n = keep ? 0 : CG_REL_ORIG(orig(u));
     if (keep && FirstSighting(Fnv(kFnvOffset, "dx12-late-keep", 14)))
         Log("texswap: a texture the layer was still writing or reading was released; it is kept for the session");
     if (listed && Take(&g_relLock)) {
@@ -4459,13 +4518,13 @@ bool WatchRelease(ID3D12Resource* res)
     void** vt = *reinterpret_cast<void***>(res);
     for (RelSlot& s : g_relSlots)
         if (s.vt.load(std::memory_order_acquire) == vt)
-            return true;
+            return !s.failed.load(std::memory_order_acquire);
     Excl lk(&g_relPatchLock);
     RelSlot* slot = nullptr;
     for (RelSlot& s : g_relSlots) {
         void** cur = s.vt.load(std::memory_order_acquire);
         if (cur == vt)
-            return true;
+            return !s.failed.load(std::memory_order_acquire);
         if (!cur && !slot)
             slot = &s;
     }
@@ -4480,7 +4539,12 @@ bool WatchRelease(ID3D12Resource* res)
     void* prev = InterlockedCompareExchangePointer(&vt[kVtRelease], (void*)&HkRelease, slot->orig);
     DWORD tmp = 0;
     VirtualProtect(&vt[kVtRelease], sizeof(void*), old, &tmp);
-    return prev == slot->orig;
+    if (prev != slot->orig) {
+        // The slot keeps its vtable so later lookups refuse it; orig stays valid for a call that already found it.
+        slot->failed.store(true, std::memory_order_release);
+        return false;
+    }
+    return true;
 }
 
 void PushRecs(ID3D12GraphicsCommandList* list, const Rec* recs, size_t n)
@@ -4625,7 +4689,7 @@ void DropRecs(ID3D12GraphicsCommandList* list)
         if (ci == g_cands.end() || ci->second.serial != r.serial)
             continue;
         ci->second.known = false;
-        if (r.kind == kRecCopy && ci->second.pending)
+        if ((r.kind == kRecCopy || r.kind == kRecWrite) && ci->second.pending)
             ci->second.pending--;
     }
 }
@@ -4663,10 +4727,44 @@ void ApplyRecs(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
                     c.pending--;
             } else {
                 c.known = false;
+                if (r.kind == kRecWrite && !r.applied && c.pending)
+                    c.pending--;
             }
             r.applied = true;
         }
     }
+}
+
+// CopyResource into or out of a candidate: its state is no longer known, and a copy into it is new content.
+void NoteCopyResource(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource* src)
+{
+    Rec recs[2];
+    size_t k = 0;
+    {
+        Excl cl(&g_candLock);
+        for (ID3D12Resource* r : {dst, src}) {
+            auto it = r ? g_cands.find(r) : g_cands.end();
+            if (it == g_cands.end())
+                continue;
+            uint8_t kind = kRecUnknown;
+            if (r == dst) {
+                it->second.writes++;
+                it->second.pending++;
+                kind = kRecWrite;
+            }
+            recs[k++] = Rec{r, it->second.serial, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, kind, false};
+        }
+    }
+    if (k)
+        PushRecs(list, recs, k);
+}
+
+void STDMETHODCALLTYPE HkCopyResource(ID3D12GraphicsCommandList* list, ID3D12Resource* dst, ID3D12Resource* src)
+{
+    ((CopyResourceFn)g_copyRes.orig)(list, dst, src);
+    if (t_layer || !g_candCount.load(std::memory_order_relaxed) || g_failed.load(std::memory_order_relaxed))
+        return;
+    Run("CopyResource", [&] { NoteCopyResource(list, dst, src); });
 }
 
 void STDMETHODCALLTYPE HkBarrier(ID3D12GraphicsCommandList* list, UINT n, const D3D12_RESOURCE_BARRIER* b)
@@ -4705,7 +4803,7 @@ void STDMETHODCALLTYPE HkCopy(ID3D12GraphicsCommandList* list, const D3D12_TEXTU
         return;
     Run("CopyTextureRegion", [&] {
         Inspect(dst, x, y, z, src, box);
-        if (g_lateOk.load(std::memory_order_relaxed) && !t_layer)
+        if (g_lateOk.load(std::memory_order_relaxed) && !g_lateRefused.load(std::memory_order_relaxed) && !t_layer)
             NoteCopy(list, dst, x, y, z, src, box);
     });
 }
@@ -4732,6 +4830,8 @@ void NoteCreate(int which, D3D12_RESOURCE_DIMENSION dim, uint64_t w, uint32_t h,
 {
     if (dim == D3D12_RESOURCE_DIMENSION_BUFFER || FAILED(hr))
         return;
+    if ((which == 3 || which == 4) && g_lateOk.load() && !g_lateRefused.exchange(true))
+        Log("texswap: the game makes textures with enhanced barrier layouts; the late swap search is off for the session");
     const uint32_t n = g_otherCreates[which].fetch_add(1, std::memory_order_relaxed);
     if (n < 4 || n == 64 || n == 1024)
         Log("texswap: texture %llux%u fmt=%d made through %s (%u so far); uploads into it are still checked at the copy",
@@ -4846,14 +4946,15 @@ bool InstallLocked(ID3D12Device* dev)
         // A hook already in stays: with g_installed unset it only passes calls through.
         return false;
     }
-    if (g_cfg.enabled) {
+    if (g_cfg.enabled && g_cfg.late) {
         const bool bar = Patch(g_bar, &listVt[kVtBarrier], (void*)&HkBarrier);
         const bool reset = Patch(g_reset, &listVt[kVtReset], (void*)&HkReset);
         const bool mk = Patch(g_mkList, &devVt[kVtCreateList], (void*)&HkCreateList);
-        g_lateOk = bar && reset && mk;
+        const bool cr = Patch(g_copyRes, &listVt[kVtCopyResource], (void*)&HkCopyResource);
+        g_lateOk = bar && reset && mk && cr;
         if (!g_lateOk)
-            Log("texswap: late swap search off on DX12 (ResourceBarrier %s, Reset %s, CreateCommandList %s)", bar ? "ok" : "FAILED",
-                reset ? "ok" : "FAILED", mk ? "ok" : "FAILED");
+            Log("texswap: late swap search off on DX12 (ResourceBarrier %s, Reset %s, CreateCommandList %s, CopyResource %s)",
+                bar ? "ok" : "FAILED", reset ? "ok" : "FAILED", mk ? "ok" : "FAILED", cr ? "ok" : "FAILED");
     }
     const char* c1 = PatchVia<ID3D12Device4>(dev, g_cc1, kVtCreateCommitted1, (void*)&HkCommitted1);
     const char* c2 = PatchVia<ID3D12Device8>(dev, g_cc2, kVtCreateCommitted2, (void*)&HkCommitted2);
@@ -4930,8 +5031,8 @@ bool Install(ID3D12Device* dev)
         return false;
     g_state = g_cfg.enabled ? (g_cfg.log ? OnWithLog : On) : LogOnly;
     g_installed = true;
-    Log("texswap: upload hooks on, DX12 (swap=%d log=%d dump=%u promote=%zu live=%d)", g_cfg.enabled, g_cfg.log, g_cfg.dump,
-        g_cfg.promote.size(), g_cfg.enabled);
+    Log("texswap: upload hooks on, DX12 (swap=%d log=%d dump=%u promote=%zu live=%d late=%d)", g_cfg.enabled, g_cfg.log,
+        g_cfg.dump, g_cfg.promote.size(), g_cfg.enabled, g_cfg.late);
 #ifdef CG_TEST
     if (g_cfg.enabled)
         LoadSeed();
