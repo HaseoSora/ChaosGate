@@ -107,6 +107,27 @@ private:
     SRWLOCK* l_;
 };
 
+// Shared, inside Run only.
+class Shared {
+public:
+    explicit Shared(SRWLOCK* l) : l_(l)
+    {
+        for (uint32_t i = 0;; ++i) {
+            if (TryAcquireSRWLockShared(l_))
+                return;
+            if (g_failed.load(std::memory_order_relaxed))
+                throw LockLost{};
+            Backoff(i);
+        }
+    }
+    ~Shared() { ReleaseSRWLockShared(l_); }
+    Shared(const Shared&) = delete;
+    Shared& operator=(const Shared&) = delete;
+
+private:
+    SRWLOCK* l_;
+};
+
 // g_regLock, inside Run only.
 class RegLock {
 public:
@@ -148,10 +169,14 @@ struct Own {
     // g_lock: in g_waitArt / g_waitSubmit (kListArt, kListSubmit). g_execLock: a Fill is staging a write for it.
     uint8_t listed = 0;
     bool filling = false;
+    // Found by the late search: res is the game's texture itself, not referenced, written in its tracked state.
+    bool inPlace = false;
+    uint64_t candSerial = 0;
+    uint32_t stateWaits = 0;
 
     ~Own()
     {
-        if (res)
+        if (res && !inPlace)
             res->Release();
         if (stream)
             StreamLiveRelease(counted);
@@ -216,6 +241,9 @@ struct Tag final : IUnknown {
     bool viewed = false, dropped = false;
     std::shared_ptr<Own> own;
     std::shared_ptr<Page> page;
+    // Late search candidate: its key in g_cands, compared only.
+    ID3D12Resource* candRes = nullptr;
+    std::atomic<uint64_t> candSerial{0};
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
     {
@@ -242,6 +270,9 @@ struct Write {
     RingSpan span;
     // Over 1: the span holds the game's pixels at 1x, scaled up this many times on the GPU.
     uint32_t up = 1;
+    // In place: the game's texture and its state when the write is recorded.
+    ID3D12Resource* game = nullptr;
+    D3D12_RESOURCE_STATES state = kShaderRead;
 };
 
 enum : uint8_t { kListArt = 1, kListSubmit = 2 };
@@ -314,6 +345,64 @@ std::atomic<uint32_t> g_prewarmK{0}, g_lastK{0};
 // unchanged since the upload's device was checked (t_gen).
 std::atomic<uint32_t> g_devGen{0};
 thread_local uint32_t t_gen = 0;
+
+// Late search: plain RGBA/BGRA textures with a seen upload. Their state after the last executed list that touched them
+// comes from the barriers and copies recorded per list, applied at ExecuteCommandLists.
+struct Cand {
+    uint64_t serial = 0;
+    // Alive while the entry is listed: its release erases the entry first.
+    Tag* tag = nullptr;
+    uint32_t w = 0, h = 0, vkf = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    // mixed: touched on more than one queue, so copy-queue decay may apply.
+    bool known = false, mixed = false, reading = false;
+    const ID3D12CommandQueue* queue = nullptr;
+    // writes: copies into it recorded; pending: of those, not executed yet.
+    uint32_t writes = 0, pending = 0, readAt = UINT32_MAX;
+    uint64_t readExact = 0, readMask = 0;
+};
+enum : uint8_t { kRecTransition, kRecCopy, kRecUnknown };
+struct Rec {
+    ID3D12Resource* res;
+    uint64_t serial;
+    D3D12_RESOURCE_STATES before, after;
+    uint8_t kind;
+    bool applied;
+};
+// Lock order: g_relLock, g_recLock, g_candLock; g_lock before g_candLock. None is held while a resource is released.
+SRWLOCK g_candLock = SRWLOCK_INIT;
+auto& g_cands = *new std::unordered_map<ID3D12Resource*, Cand>;
+std::atomic<uint32_t> g_candCount{0};
+uint64_t g_candSerial = 0;
+SRWLOCK g_recLock = SRWLOCK_INIT;
+auto& g_recs = *new std::unordered_map<ID3D12GraphicsCommandList*, std::vector<Rec>>;
+std::atomic<uint32_t> g_recListCount{0};
+// Game textures the layer's GPU work uses, until g_fence passes the value; and textures inside a Release call. A release
+// waits for that work, and no new work starts on a texture being released.
+SRWLOCK g_relLock = SRWLOCK_INIT;
+auto& g_busy = *new std::vector<std::pair<ID3D12Resource*, uint64_t>>;
+auto& g_releasing = *new std::vector<ID3D12Resource*>;
+std::atomic<uint32_t> g_busyCount{0};
+// Releases on the lock-free path, and layer calls about to mark textures busy: while one marks, releases take g_relLock.
+std::atomic<uint32_t> g_relFast{0}, g_marking{0};
+std::atomic<bool> g_lateOk{false};
+// Held while the layer checks that textures are alive and marks them busy: releases already past the lock-free check
+// finish first, later ones see g_releasing and g_busy.
+struct MarkScope {
+    MarkScope()
+    {
+        g_marking.fetch_add(1);
+        for (uint32_t i = 0; g_relFast.load(); ++i)
+            Backoff(i);
+    }
+    ~MarkScope() { g_marking.fetch_sub(1); }
+    MarkScope(const MarkScope&) = delete;
+    MarkScope& operator=(const MarkScope&) = delete;
+};
+
+// Set while the layer records its own lists, whose barriers are not the game's.
+thread_local bool t_layer = false;
 
 // Under g_resLock.
 struct Ring {
@@ -449,6 +538,14 @@ ULONG Tag::Release()
     const ULONG r = --refs;
     if (r != 0)
         return r;
+    if (const uint64_t serial = candSerial.load(); attached && serial && !g_failed.load() && Take(&g_candLock)) {
+        auto it = g_cands.find(candRes);
+        if (it != g_cands.end() && it->second.serial == serial) {
+            g_cands.erase(it);
+            g_candCount = (uint32_t)g_cands.size();
+        }
+        ReleaseSRWLockExclusive(&g_candLock);
+    }
     // After a fault the locks may stay taken: the page and copy are kept for the session rather than freed under the GPU.
     const bool locked = attached && (page || own) && !g_failed.load() && Take(&g_lock);
     if (attached && page) {
@@ -476,7 +573,9 @@ ULONG Tag::Release()
                     g_owns.erase(it);
                 g_ownCount = (uint32_t)g_owns.size();
                 UnlistWaitLocked(own.get());
-                if (own->res) {
+                if (own->inPlace) {
+                    own->res = nullptr;
+                } else if (own->res) {
                     try {
                         g_grave.push_back(own);
                     } catch (...) {
@@ -836,9 +935,9 @@ void DropLocked(const std::shared_ptr<Own>& o, Tag* tag)
     UnlistWaitLocked(o.get());
     if (tag && tag->own == o) {
         tag->own.reset();
-        tag->dropped = true;
+        tag->dropped = !o->inPlace;
     }
-    if (o->res) {
+    if (o->res && !o->inPlace) {
         try {
             g_grave.push_back(o);
         } catch (...) {
@@ -1086,7 +1185,7 @@ void OwnUpload(const std::shared_ptr<Own>& o, Tag* tag, uint64_t exact, uint64_t
     bool hasRes;
     {
         Excl lk(&g_lock);
-        hasRes = o->res != nullptr;
+        hasRes = o->res != nullptr && !o->inPlace;
     }
     if (!hasRes) {
         if (exact == o->exact) {
@@ -2540,7 +2639,7 @@ ID3D12Resource* ViewTarget(ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW
             }
         }
         const std::shared_ptr<Own>& o = tag.t->own;
-        if (o && o->active && o->res) {
+        if (o && o->active && o->res && !o->inPlace) {
             if (o->stuck && !o->written) {
                 why = "the copy's first write could not be sent";
             } else if (ViewFits(vd, o->copyFmt)) {
@@ -3239,6 +3338,530 @@ void TextWork(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t
 void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t done);
 void DropDeviceLocked(DWORD waitMs);
 
+// ---------------------------------------------------------------- late search
+
+// A finished read-back being hashed on its own thread; the read-back buffer stays mapped until done is set.
+struct LateJob {
+    struct Span {
+        uint64_t off;
+        uint32_t w, h, pitch;
+        bool ok = false;
+        uint64_t exact = 0, mask = 0;
+        long long us = 0;
+        size_t at = 0;
+    };
+    std::vector<Span> spans;
+    const uint8_t* map = nullptr;
+    std::vector<uint8_t> px;
+    std::atomic<bool> done{false};
+};
+
+struct LateWant {
+    ID3D12Resource* res;
+    uint64_t serial;
+    uint64_t bytes;
+    uint32_t waits;
+};
+
+struct LateRead {
+    ID3D12Resource* res;
+    uint64_t serial;
+    uint32_t w, h, vkf, writes, pitch;
+    DXGI_FORMAT fmt;
+    D3D12_RESOURCE_STATES state;
+    uint64_t off;
+};
+
+// Under g_execLock. g_lateValue: fence value of the read in flight or being hashed, else 0.
+auto& g_lateQueue = *new std::vector<LateWant>;
+auto& g_lateReads = *new std::vector<LateRead>;
+auto& g_lateJob = *new std::shared_ptr<LateJob>;
+ID3D12Resource* g_lateBuf = nullptr;
+uint8_t* g_lateMap = nullptr;
+uint64_t g_lateBufBytes = 0, g_lateValue = 0;
+std::atomic<uint64_t> g_lateGen{0};
+std::atomic<bool> g_lateBusy{false};
+
+void LateNote(const char* why, uint32_t w, uint32_t h) { HdNote("late swap search skipped a texture:", why, w, h); }
+
+// Called with g_execLock held, with no read or hash job using the buffer.
+void LateDropBuffer()
+{
+    if (!g_lateBuf)
+        return;
+    const D3D12_RANGE none = {0, 0};
+    g_lateBuf->Unmap(0, &none);
+    std::vector<ID3D12Resource*> v;
+    try {
+        v.push_back(g_lateBuf);
+        ReleaseLater(v);
+    } catch (...) {
+        g_lateBuf->Release();
+    }
+    g_lateBuf = nullptr;
+    g_lateMap = nullptr;
+    g_lateBufBytes = 0;
+}
+
+// A READBACK buffer made and mapped on its own thread: creation costs about half a millisecond.
+struct LateBufJob {
+    ID3D12Device* dev = nullptr;
+    uint64_t bytes = 0;
+    ID3D12Resource* buf = nullptr;
+    uint8_t* map = nullptr;
+    const char* why = nullptr;
+    std::atomic<bool> done{false};
+};
+auto& g_lateMake = *new std::shared_ptr<LateBufJob>;
+
+void MakeLateBuffer(LateBufJob* j)
+{
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = j->bytes;
+    d.Height = 1;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* p = nullptr;
+    if (FAILED(j->dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&j->buf))) ||
+        !j->buf) {
+        j->buf = nullptr;
+        j->why = "read-back buffer creation failed";
+    } else if (FAILED(j->buf->Map(0, nullptr, &p)) || !p) {
+        j->buf->Release();
+        j->buf = nullptr;
+        j->why = "read-back buffer map failed";
+    } else {
+        j->map = static_cast<uint8_t*>(p);
+    }
+    j->dev->Release();
+    j->done.store(true, std::memory_order_release);
+}
+
+// Called with g_execLock held. A finished buffer job's buffer, unused.
+void LateDropMade()
+{
+    LateBufJob& j = *g_lateMake;
+    if (j.buf) {
+        const D3D12_RANGE none = {0, 0};
+        j.buf->Unmap(0, &none);
+        std::vector<ID3D12Resource*> v;
+        try {
+            v.push_back(j.buf);
+            ReleaseLater(v);
+        } catch (...) {
+            j.buf->Release();
+        }
+    }
+    g_lateMake.reset();
+}
+
+// Called with g_execLock held. True once a mapped buffer of at least `bytes` is kept; until then one is made on its own
+// thread. A failure is noted and leaves the search for this registry change.
+bool LateBufferReady(ID3D12Device* dev, uint64_t bytes)
+{
+    if (g_lateBuf && g_lateBufBytes >= bytes)
+        return true;
+    if (g_lateMake) {
+        if (!g_lateMake->done.load(std::memory_order_acquire))
+            return false;
+        if (const char* why = g_lateMake->why) {
+            g_lateMake.reset();
+            g_lateQueue.clear();
+            LateNote(why, 0, 0);
+            return false;
+        }
+        if (g_lateMake->bytes >= bytes) {
+            LateDropBuffer();
+            g_lateBuf = g_lateMake->buf;
+            g_lateMap = g_lateMake->map;
+            g_lateBufBytes = g_lateMake->bytes;
+            g_lateMake->buf = nullptr;
+            g_lateMake.reset();
+            return true;
+        }
+        LateDropMade();
+    }
+    std::shared_ptr<LateBufJob> j;
+    try {
+        j = std::make_shared<LateBufJob>();
+    } catch (...) {
+        return false;
+    }
+    j->dev = dev;
+    j->bytes = std::max<uint64_t>(bytes, kLateBytesPerPass);
+    dev->AddRef();
+    try {
+        std::thread([j] { MakeLateBuffer(j.get()); }).detach();
+    } catch (...) {
+        MakeLateBuffer(j.get());
+    }
+    g_lateMake = std::move(j);
+    return false;
+}
+
+uint64_t LateBytes(uint32_t w, uint32_t h) { return AlignUp(uint64_t(Align256(w * 4)) * h, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT); }
+
+// Called with g_execLock held. Textures of the sizes of enabled keys that no copy matches yet. A texture whose hashes
+// were read back since its last upload is listed only when a key matches them.
+void LatePlan()
+{
+    std::vector<Key> keys;
+    {
+        RegLock rl;
+        LateKeys(&keys);
+    }
+    g_lateQueue.clear();
+    Excl lk(&g_lock);
+    keys.erase(std::remove_if(keys.begin(), keys.end(),
+                              [](const Key& k) {
+                                  for (auto& o : g_owns)
+                                      if (o->active && KeyMatches(k, o->w / o->k, o->h / o->k, o->vkf, o->exact, o->mask))
+                                          return true;
+                                  return false;
+                              }),
+               keys.end());
+    if (keys.empty())
+        return;
+    Excl cl(&g_candLock);
+    for (auto& kv : g_cands) {
+        const Cand& c = kv.second;
+        if (c.reading || (c.tag->own && c.tag->own->active) || (c.tag->page && !c.tag->page->dead))
+            continue;
+        const bool known = c.readAt == c.writes;
+        bool sized = false, hit = false;
+        for (const Key& k : keys)
+            if (k.width == c.w && k.height == c.h && FormatAccepts(k.format, c.vkf)) {
+                sized = true;
+                hit = hit || (known && KeyMatches(k, c.w, c.h, c.vkf, c.readExact, c.readMask));
+            }
+        if (!sized || (known && !hit))
+            continue;
+        g_lateQueue.push_back(LateWant{kv.first, c.serial, LateBytes(c.w, c.h), 0});
+        if (g_lateQueue.size() >= 4096)
+            break;
+    }
+}
+
+// Called with g_execLock held, before the game's lists. Copies up to kLateBytesPerPass of queued textures whose state on
+// this queue is known into the read-back buffer; each goes back to that state in the same list.
+void LateRecord(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t done)
+{
+    uint64_t need = kLateBytesPerPass;
+    for (const LateWant& want : g_lateQueue)
+        need = std::max(need, want.bytes);
+    if (!LateBufferReady(dev, need))
+        return;
+    std::vector<LateRead> picks;
+    uint64_t total = 0;
+    const uint64_t v = g_fenceValue + 1;
+    {
+        MarkScope mark;
+        Excl rl(&g_relLock);
+        Excl cl(&g_candLock);
+        for (size_t n = 0; n < g_lateQueue.size();) {
+            LateWant& want = g_lateQueue[n];
+            auto it = g_cands.find(want.res);
+            if (it == g_cands.end() || it->second.serial != want.serial || it->second.reading) {
+                g_lateQueue.erase(g_lateQueue.begin() + n);
+                continue;
+            }
+            Cand& c = it->second;
+            if (!c.known || c.mixed || c.queue != q || c.pending ||
+                std::find(g_releasing.begin(), g_releasing.end(), want.res) != g_releasing.end()) {
+                if (++want.waits >= kMaxLateWaits)
+                    g_lateQueue.erase(g_lateQueue.begin() + n);
+                else
+                    ++n;
+                continue;
+            }
+            const UINT pitch = Align256(c.w * 4);
+            const uint64_t b = LateBytes(c.w, c.h);
+            if (!picks.empty() && total + b > kLateBytesPerPass) {
+                ++n;
+                continue;
+            }
+            picks.push_back(LateRead{want.res, c.serial, c.w, c.h, c.vkf, c.writes, pitch, c.fmt, c.state, total});
+            g_busy.emplace_back(want.res, v);
+            c.reading = true;
+            total += b;
+            g_lateQueue.erase(g_lateQueue.begin() + n);
+        }
+        g_busyCount = (uint32_t)g_busy.size();
+    }
+    if (picks.empty())
+        return;
+    const char* why = total > g_lateBufBytes ? "read-back buffer too small" : nullptr;
+    Cmd* c = why ? nullptr : FreeCmd(dev, done);
+    if (!why && !c)
+        why = "no free command list";
+    if (!why) {
+        std::vector<D3D12_RESOURCE_BARRIER> to, back;
+        to.reserve(picks.size());
+        back.reserve(picks.size());
+        for (const LateRead& p : picks)
+            if (p.state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                to.push_back(Transition(p.res, p.state, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                back.push_back(Transition(p.res, D3D12_RESOURCE_STATE_COPY_SOURCE, p.state));
+            }
+        if (!to.empty())
+            c->list->ResourceBarrier((UINT)to.size(), to.data());
+        const CopyTexFn copy = (CopyTexFn)g_copy.orig;
+        for (const LateRead& p : picks) {
+            D3D12_TEXTURE_COPY_LOCATION from = {};
+            from.pResource = p.res;
+            from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION into = {};
+            into.pResource = g_lateBuf;
+            into.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            into.PlacedFootprint.Offset = p.off;
+            into.PlacedFootprint.Footprint = {p.fmt, p.w, p.h, 1, p.pitch};
+            copy(c->list, &into, 0, 0, 0, &from, nullptr);
+        }
+        if (!back.empty())
+            c->list->ResourceBarrier((UINT)back.size(), back.data());
+        if (FAILED(c->list->Close())) {
+            Log("texswap: layer command list could not be closed; texture copies stop");
+            MarkFailed();
+            return;
+        }
+        ID3D12CommandList* lists[] = {c->list};
+        orig(q, 1, lists);
+    }
+    // Signalled on every path: a release may be waiting for v.
+    g_fenceValue = v;
+    q->Signal(g_fence, v);
+    if (c)
+        c->value = v;
+    if (why) {
+        Excl cl(&g_candLock);
+        for (const LateRead& p : picks) {
+            auto it = g_cands.find(p.res);
+            if (it != g_cands.end() && it->second.serial == p.serial)
+                it->second.reading = false;
+        }
+        LateNote(why, picks[0].w, picks[0].h);
+        return;
+    }
+    g_lateReads.swap(picks);
+    g_lateValue = v;
+}
+
+// Copies the read rows out of the mapped buffer and hashes them, off the game's threads.
+void LateHash(LateJob* j)
+{
+    try {
+        size_t total = 0;
+        for (const LateJob::Span& s : j->spans)
+            total += size_t(s.w) * s.h * 4;
+        j->px.resize(total);
+        size_t at = 0;
+        for (LateJob::Span& s : j->spans) {
+            const size_t rowBytes = size_t(s.w) * 4, bytes = rowBytes * s.h;
+            const int64_t t0 = perf::Now();
+            s.ok = safemem::CopyRows(j->px.data() + at, j->map + s.off, s.h, rowBytes, rowBytes, s.pitch);
+            if (s.ok) {
+                uint64_t prefix = 0;
+                HashCopy(j->px.data() + at, bytes, 0, true, &s.exact, &s.mask, &prefix);
+            }
+            s.us = (long long)perf::Us(t0, perf::Now());
+            s.at = at;
+            at += bytes;
+        }
+    } catch (...) {
+        j->px.clear();
+        for (LateJob::Span& s : j->spans)
+            s.ok = false;
+    }
+    j->done.store(true, std::memory_order_release);
+}
+
+// Called with g_execLock held, once the read's fence value is reached.
+void LateStartHash()
+{
+    {
+        Excl cl(&g_candLock);
+        for (const LateRead& r : g_lateReads) {
+            auto it = g_cands.find(r.res);
+            if (it != g_cands.end() && it->second.serial == r.serial)
+                it->second.reading = false;
+        }
+    }
+    std::shared_ptr<LateJob> j;
+    try {
+        j = std::make_shared<LateJob>();
+        j->map = g_lateMap;
+        for (const LateRead& r : g_lateReads)
+            j->spans.push_back(LateJob::Span{r.off, r.w, r.h, r.pitch});
+    } catch (...) {
+        j.reset();
+    }
+    if (!j) {
+        LateNote("out of memory", 0, 0);
+        return;
+    }
+    try {
+        std::thread([j] { LateHash(j.get()); }).detach();
+    } catch (...) {
+        LateHash(j.get());
+    }
+    g_lateJob = std::move(j);
+}
+
+// Called with g_regLock held, px holding the texture's pixels as read back. The texture becomes live in place: SyncLive
+// writes the art into it.
+bool MakeInPlace(const LateRead& r, uint64_t exact, uint64_t mask, const uint8_t* px, const Entry& want)
+{
+    std::shared_ptr<Own> o;
+    const size_t bytes = size_t(r.w) * r.h * 4;
+    try {
+        o = std::make_shared<Own>();
+        o->name = want.name;
+        if (g_liveBytes.load() + bytes <= MaxLiveBytes())
+            o->orig.assign(px, px + bytes);
+    } catch (...) {
+        return false;
+    }
+    o->w = r.w;
+    o->h = r.h;
+    o->vkf = r.vkf;
+    o->copyFmt = r.fmt;
+    o->content = o->exact = exact;
+    o->mask = mask;
+    o->game = r.res;
+    o->res = r.res;
+    o->inPlace = true;
+    o->candSerial = r.serial;
+    o->counted = o->orig.size();
+    bool listed = false;
+    {
+        Excl lk(&g_lock);
+        Tag* tag = nullptr;
+        {
+            Excl cl(&g_candLock);
+            auto it = g_cands.find(r.res);
+            if (it != g_cands.end() && it->second.serial == r.serial && it->second.writes == r.writes)
+                tag = it->second.tag;
+        }
+        if (tag && !(tag->own && tag->own->active) && !(tag->page && !tag->page->dead)) {
+            ListLocked(o, tag);
+            listed = tag->own == o;
+        }
+        if (listed)
+            g_liveBytes += o->counted;
+        else
+            o->counted = 0;
+    }
+    if (!listed)
+        return false;
+    if (o->orig.empty())
+        HdNote("texture cannot go back to its game pixels while the game runs:", "memory limit for remembered textures", r.w, r.h);
+    g_syncRetry = true;
+    return true;
+}
+
+// Called with g_execLock held, after the hash job is done.
+void LateApply()
+{
+    LateJob& j = *g_lateJob;
+    for (size_t n = 0; n < g_lateReads.size() && n < j.spans.size(); ++n) {
+        const LateRead& r = g_lateReads[n];
+        const LateJob::Span& s = j.spans[n];
+        if (!s.ok)
+            continue;
+        {
+            Excl cl(&g_candLock);
+            auto it = g_cands.find(r.res);
+            if (it == g_cands.end() || it->second.serial != r.serial || it->second.writes != r.writes)
+                continue;
+            it->second.readAt = r.writes;
+            it->second.readExact = s.exact;
+            it->second.readMask = s.mask;
+        }
+        RegLock rl;
+        Entry* want = Desired(r.w, r.h, r.vkf, s.exact, s.mask);
+        if (!want || IsStream(*want))
+            continue;
+        if (MakeInPlace(r, s.exact, s.mask, j.px.data() + s.at, *want))
+            NoteLateFound(r.w, r.h, r.vkf, *want, (void*)r.res, s.us);
+    }
+}
+
+void LateFree()
+{
+    g_lateReads.clear();
+    g_lateJob.reset();
+    g_lateValue = 0;
+}
+
+// Called with g_execLock held, before the game's lists and before their records are applied: a read starts from the
+// states the earlier executes left.
+void Late(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t done)
+{
+    if (g_lateValue && !g_lateJob && done >= g_lateValue) {
+        LateStartHash();
+        if (!g_lateJob)
+            LateFree();
+    }
+    if (g_lateJob && g_lateJob->done.load(std::memory_order_acquire)) {
+        LateApply();
+        LateFree();
+    }
+    if (!g_lateValue) {
+        const uint64_t gen = g_regGen.load();
+        if (g_lateGen.load() != gen) {
+            g_lateGen = gen;
+            LatePlan();
+        }
+        if (!g_lateQueue.empty())
+            LateRecord(q, orig, dev, done);
+    }
+    if (!g_lateValue && g_lateQueue.empty()) {
+        LateDropBuffer();
+        if (g_lateMake && g_lateMake->done.load(std::memory_order_acquire))
+            LateDropMade();
+    }
+    g_lateBusy = g_lateValue || !g_lateQueue.empty() || g_lateMake;
+}
+
+// Called with g_execLock held, at device loss. A hash job still reading the mapped buffer keeps it.
+void LateDropDevice()
+{
+    for (int n = 0; g_lateJob && !g_lateJob->done.load(std::memory_order_acquire) && n < 2000; ++n)
+        Sleep(1);
+    if (g_lateJob && !g_lateJob->done.load(std::memory_order_acquire)) {
+        Log("texswap: a late swap search was still hashing at device loss; its read-back buffer is not freed");
+        g_lateBuf = nullptr;
+        g_lateMap = nullptr;
+        g_lateBufBytes = 0;
+    }
+    LateFree();
+    LateDropBuffer();
+    for (int n = 0; g_lateMake && !g_lateMake->done.load(std::memory_order_acquire) && n < 2000; ++n)
+        Sleep(1);
+    if (g_lateMake && g_lateMake->done.load(std::memory_order_acquire))
+        LateDropMade();
+    g_lateMake.reset();
+    g_lateQueue.clear();
+    g_lateBusy = false;
+    {
+        Excl rl(&g_relLock);
+        g_busy.clear();
+        g_busyCount = 0;
+    }
+    Excl rl(&g_recLock);
+    Excl cl(&g_candLock);
+    g_recs.clear();
+    g_recListCount = 0;
+    g_cands.clear();
+    g_candCount = 0;
+}
+
 void ExecuteWork(ID3D12CommandQueue* q, ExecuteFn orig)
 {
     if (q->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -3281,9 +3904,20 @@ void ExecuteWork(ID3D12CommandQueue* q, ExecuteFn orig)
             g_queueRef->Release();
         g_queueRef = q;
     }
+    struct LayerScope {
+        LayerScope() { t_layer = true; }
+        ~LayerScope() { t_layer = false; }
+    } layer;
     Retire(done);
+    if (g_busyCount.load(std::memory_order_relaxed)) {
+        Excl rl(&g_relLock);
+        g_busy.erase(std::remove_if(g_busy.begin(), g_busy.end(), [done](const auto& b) { return b.second <= done; }), g_busy.end());
+        g_busyCount = (uint32_t)g_busy.size();
+    }
     SyncLive();
     WriteOwns(q, orig, dev, done);
+    if (g_lateOk.load(std::memory_order_relaxed) && !g_failed.load())
+        Late(q, orig, dev, done);
     if (!g_failed.load())
         TextWork(q, orig, dev, done);
 }
@@ -3317,6 +3951,84 @@ void RecordUpscale(ID3D12GraphicsCommandList* list, CopyTexFn copy, const Upscal
         copy(list, &to, 0, row0, 0, &from, nullptr);
         Barrier(list, up.scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     }
+}
+
+// Called with g_execLock held. Writes into game textures go out once their state on q is known, marked busy until the
+// next fence value; the others wait in g_pending, and are dropped once their texture is gone.
+void PlaceWrites(ID3D12CommandQueue* q, std::vector<Write>& work, std::vector<ID3D12Resource*>& drop)
+{
+    bool any = false;
+    {
+        Excl lk(&g_lock);
+        for (auto& w : work)
+            if (w.staging && w.own->inPlace) {
+                any = true;
+                w.game = w.own->active ? w.own->res : nullptr;
+            }
+    }
+    if (!any)
+        return;
+    const uint64_t next = g_fenceValue + 1;
+    // 0: goes out now; 1: waits for its state; 2: its texture is gone.
+    std::vector<uint8_t> fate(work.size(), 0);
+    {
+        MarkScope mark;
+        Excl rl(&g_relLock);
+        Excl cl(&g_candLock);
+        for (size_t i = 0; i < work.size(); ++i) {
+            Write& w = work[i];
+            if (!w.staging || !w.own->inPlace)
+                continue;
+            auto it = w.game ? g_cands.find(w.game) : g_cands.end();
+            if (it == g_cands.end() || it->second.serial != w.own->candSerial) {
+                fate[i] = 2;
+                continue;
+            }
+            const Cand& c = it->second;
+            if (!c.known || c.mixed || c.queue != q || std::find(g_releasing.begin(), g_releasing.end(), w.game) != g_releasing.end()) {
+                fate[i] = 1;
+                continue;
+            }
+            w.state = c.state;
+            g_busy.emplace_back(w.game, next);
+        }
+        g_busyCount = (uint32_t)g_busy.size();
+    }
+    std::vector<uint32_t> stale;
+    {
+        Excl lk(&g_lock);
+        for (size_t i = 0; i < work.size(); ++i) {
+            Write& w = work[i];
+            if (!fate[i])
+                continue;
+            if (fate[i] == 1 && ++w.own->stateWaits < kMaxLateWaits) {
+                try {
+                    g_pending.push_back(std::move(w));
+                    w.staging = nullptr;
+                    w.span = RingSpan{};
+                    continue;
+                } catch (...) {
+                }
+            }
+            if (fate[i] == 1) {
+                w.own->failed = true;
+                try {
+                    stale.push_back(w.own->w);
+                    stale.push_back(w.own->h);
+                } catch (...) {
+                }
+            }
+            if (w.span.len)
+                ReleaseSpan(w.span);
+            else if (drop.size() < drop.capacity())
+                drop.push_back(w.staging);
+            w.staging = nullptr;
+            w.span = RingSpan{};
+        }
+        g_pendingCount = (uint32_t)g_pending.size();
+    }
+    for (size_t i = 0; i + 1 < stale.size(); i += 2)
+        HdNote("live change not applied; texture keeps its current look:", "its GPU state is not known", stale[i], stale[i + 1]);
 }
 
 // Called with g_execLock held.
@@ -3368,6 +4080,7 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         ReleaseAll(drop);
         return;
     }
+    PlaceWrites(q, work, drop);
     const CopyTexFn copy = (CopyTexFn)g_copy.orig;
     Upscale up;
     {
@@ -3395,10 +4108,20 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
         if (g_cfg.textHazard)
             before = D3D12_RESOURCE_STATE_COMMON;
 #endif
-        if (o.recorded)
-            Barrier(c->list, o.res, before, D3D12_RESOURCE_STATE_COPY_DEST);
+        ID3D12Resource* dst = o.inPlace ? w.game : o.res;
+        if (o.inPlace) {
+            D3D12_RESOURCE_STATES from = w.state;
+#ifdef CG_TEST
+            if (g_cfg.textHazard)
+                from = from == D3D12_RESOURCE_STATE_COMMON ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COMMON;
+#endif
+            if (w.state != D3D12_RESOURCE_STATE_COPY_DEST)
+                Barrier(c->list, dst, from, D3D12_RESOURCE_STATE_COPY_DEST);
+        } else if (o.recorded) {
+            Barrier(c->list, dst, before, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
         D3D12_TEXTURE_COPY_LOCATION to = {};
-        to.pResource = o.res;
+        to.pResource = dst;
         to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         D3D12_TEXTURE_COPY_LOCATION from = {};
         from.pResource = w.staging;
@@ -3410,8 +4133,11 @@ void WriteOwns(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_
             from.PlacedFootprint.Footprint = {o.copyFmt, o.w, o.h, 1, w.pitch};
             copy(c->list, &to, 0, 0, 0, &from, nullptr);
         }
-        Barrier(c->list, o.res, D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead);
-        if (o.recorded)
+        if (!o.inPlace)
+            Barrier(c->list, dst, D3D12_RESOURCE_STATE_COPY_DEST, kShaderRead);
+        else if (w.state != D3D12_RESOURCE_STATE_COPY_DEST)
+            Barrier(c->list, dst, D3D12_RESOURCE_STATE_COPY_DEST, w.state);
+        if (o.recorded || o.inPlace)
             g_liveWrites++;
         o.recorded = true;
         recorded++;
@@ -3532,6 +4258,7 @@ void DropDeviceLocked(DWORD waitMs)
         return;
     }
     g_dropAt = 0;
+    LateDropDevice();
     for (auto& f : g_inflight)
         SafeRelease(f.second);
     g_inflight.clear();
@@ -3571,7 +4298,9 @@ void DropDeviceLocked(DWORD waitMs)
         for (auto* v : {&g_owns, &g_grave})
             for (auto& o : *v) {
                 o->active = false;
-                if (o->res) {
+                if (o->inPlace)
+                    o->res = nullptr;
+                else if (o->res) {
                     SafeRelease(o->res);
                     copies++;
                 }
@@ -3644,6 +4373,328 @@ void DropDevice(DWORD waitMs)
     DropDeviceLocked(waitMs);
 }
 
+// ---------------------------------------------------------------- late search tracking
+
+using BarrierFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+using ResetFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandAllocator*, ID3D12PipelineState*);
+using CreateListFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
+                                                 ID3D12PipelineState*, REFIID, void**);
+using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
+constexpr int kVtReset = 10;          // ID3D12GraphicsCommandList::Reset
+constexpr int kVtBarrier = 26;        // ID3D12GraphicsCommandList::ResourceBarrier
+constexpr int kVtCreateList = 12;     // ID3D12Device::CreateCommandList
+constexpr int kVtRelease = 2;         // IUnknown::Release
+VSlot g_bar, g_reset, g_mkList;
+
+// Resource vtables whose Release goes through HkRelease, patched at the first candidate of each.
+struct RelSlot {
+    std::atomic<void**> vt{nullptr};
+    void* orig = nullptr;
+};
+RelSlot g_relSlots[4];
+SRWLOCK g_relPatchLock = SRWLOCK_INIT;
+
+ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
+{
+    void** vt = *reinterpret_cast<void***>(u);
+    ReleaseFn orig = nullptr;
+    for (RelSlot& s : g_relSlots)
+        if (s.vt.load(std::memory_order_acquire) == vt) {
+            orig = (ReleaseFn)s.orig;
+            break;
+        }
+    g_relFast.fetch_add(1);
+    if (!g_marking.load() && !g_busyCount.load()) {
+        const ULONG n = orig(u);
+        g_relFast.fetch_sub(1);
+        return n;
+    }
+    g_relFast.fetch_sub(1);
+    if (g_failed.load(std::memory_order_relaxed) || !Take(&g_relLock))
+        return orig(u);
+    auto* res = static_cast<ID3D12Resource*>(u);
+    uint64_t wait = 0;
+    for (const auto& b : g_busy)
+        if (b.first == res)
+            wait = std::max(wait, b.second);
+    // g_fence lives while g_busy lists work: the device drop clears g_busy under g_relLock first.
+    ID3D12Fence* f = wait && g_fence && g_fence->GetCompletedValue() < wait ? g_fence : nullptr;
+    if (f)
+        f->AddRef();
+    bool listed = true;
+    try {
+        g_releasing.push_back(res);
+    } catch (...) {
+        listed = false;
+    }
+    ReleaseSRWLockExclusive(&g_relLock);
+    bool keep = false;
+    if (f) {
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        bool done = ev && SUCCEEDED(f->SetEventOnCompletion(wait, ev)) && WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0;
+        done = done || f->GetCompletedValue() >= wait;
+        if (ev)
+            CloseHandle(ev);
+        f->Release();
+        keep = !done;
+    }
+    // Leaked rather than freed under the GPU.
+    const ULONG n = keep ? 1 : orig(u);
+    if (keep && FirstSighting(Fnv(kFnvOffset, "dx12-late-keep", 14)))
+        Log("texswap: a texture the layer was still writing or reading was released; it is kept for the session");
+    if (listed && Take(&g_relLock)) {
+        auto it = std::find(g_releasing.begin(), g_releasing.end(), res);
+        if (it != g_releasing.end()) {
+            *it = g_releasing.back();
+            g_releasing.pop_back();
+        }
+        ReleaseSRWLockExclusive(&g_relLock);
+    }
+    return n;
+}
+
+// res is alive: the game is recording a copy into it.
+bool WatchRelease(ID3D12Resource* res)
+{
+    void** vt = *reinterpret_cast<void***>(res);
+    for (RelSlot& s : g_relSlots)
+        if (s.vt.load(std::memory_order_acquire) == vt)
+            return true;
+    Excl lk(&g_relPatchLock);
+    RelSlot* slot = nullptr;
+    for (RelSlot& s : g_relSlots) {
+        void** cur = s.vt.load(std::memory_order_acquire);
+        if (cur == vt)
+            return true;
+        if (!cur && !slot)
+            slot = &s;
+    }
+    if (!slot || vt[kVtRelease] == (void*)&HkRelease)
+        return false;
+    DWORD old = 0;
+    if (!VirtualProtect(&vt[kVtRelease], sizeof(void*), PAGE_READWRITE, &old))
+        return false;
+    // Listed before the hook is visible, so every call through it finds its original.
+    slot->orig = vt[kVtRelease];
+    slot->vt.store(vt, std::memory_order_release);
+    void* prev = InterlockedCompareExchangePointer(&vt[kVtRelease], (void*)&HkRelease, slot->orig);
+    DWORD tmp = 0;
+    VirtualProtect(&vt[kVtRelease], sizeof(void*), old, &tmp);
+    return prev == slot->orig;
+}
+
+void PushRecs(ID3D12GraphicsCommandList* list, const Rec* recs, size_t n)
+{
+    Excl rl(&g_recLock);
+    auto& v = g_recs[list];
+    v.insert(v.end(), recs, recs + n);
+    g_recListCount = (uint32_t)g_recs.size();
+}
+
+// After the game's copy into a texture: a plain full upload makes it a candidate; any copy into a candidate is recorded.
+void NoteCopy(ID3D12GraphicsCommandList* list, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
+              const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box)
+{
+    if (!dst || !dst->pResource || dst->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+        return;
+    ID3D12Resource* res = dst->pResource;
+    uint64_t serial = 0;
+    {
+        Shared cl(&g_candLock);
+        auto it = g_cands.find(res);
+        if (it != g_cands.end())
+            serial = it->second.serial;
+    }
+    if (!serial) {
+        if (!src || src->Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT || dst->SubresourceIndex || x || y || z)
+            return;
+        const D3D12_RESOURCE_DESC d = res->GetDesc();
+        const D3D12_SUBRESOURCE_FOOTPRINT& fp = src->PlacedFootprint.Footprint;
+        const uint32_t f = VkFormatOf(fp.Format);
+        if (!Plain(d) || !(IsRgba8(f) || IsBgra8(f)) || fp.Width != d.Width || fp.Height != d.Height || fp.Depth != 1 ||
+            (box && (box->left || box->top || box->front || box->right != d.Width || box->bottom != d.Height || box->back != 1)))
+            return;
+        ID3D12Device* rd = nullptr;
+        if (FAILED(res->GetDevice(IID_PPV_ARGS(&rd))) || !rd)
+            return;
+        const bool same = rd == Device();
+        rd->Release();
+        if (!same)
+            return;
+        if (!WatchRelease(res)) {
+            if (FirstSighting(Fnv(kFnvOffset, "dx12-late-unwatched", 19)))
+                Log("texswap: the late swap search cannot watch the release of a %llux%u texture; textures of its kind are skipped",
+                    (unsigned long long)d.Width, d.Height);
+            return;
+        }
+        TagRef tag;
+        tag.t = FindTag(res);
+        if (!tag.t) {
+            tag.t = AttachTag(res);
+            if (!tag.t)
+                return;
+            Excl lk(&g_lock);
+            tag.t->uploads = 1;
+        }
+        Excl cl(&g_candLock);
+        auto [it, fresh] = g_cands.try_emplace(res);
+        if (fresh) {
+            Cand& c = it->second;
+            c.serial = ++g_candSerial;
+            c.tag = tag.t;
+            c.w = (uint32_t)d.Width;
+            c.h = d.Height;
+            c.vkf = f;
+            c.fmt = fp.Format;
+            tag.t->candRes = res;
+            tag.t->candSerial = c.serial;
+            g_candCount = (uint32_t)g_cands.size();
+        }
+        serial = it->second.serial;
+    }
+    {
+        Excl cl(&g_candLock);
+        auto it = g_cands.find(res);
+        if (it == g_cands.end() || it->second.serial != serial)
+            return;
+        it->second.writes++;
+        it->second.pending++;
+    }
+    const Rec r{res, serial, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, kRecCopy, false};
+    PushRecs(list, &r, 1);
+}
+
+void NoteBarriers(ID3D12GraphicsCommandList* list, UINT n, const D3D12_RESOURCE_BARRIER* b)
+{
+    Rec recs[16];
+    std::vector<Rec> more;
+    size_t k = 0;
+    {
+        Shared cl(&g_candLock);
+        for (UINT i = 0; i < n; ++i) {
+            ID3D12Resource* r = nullptr;
+            uint8_t kind = kRecUnknown;
+            D3D12_RESOURCE_STATES before = D3D12_RESOURCE_STATE_COMMON, after = D3D12_RESOURCE_STATE_COMMON;
+            if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                const D3D12_RESOURCE_TRANSITION_BARRIER& t = b[i].Transition;
+                r = t.pResource;
+                before = t.StateBefore;
+                after = t.StateAfter;
+                // Subresource 0 is the whole of a one-mip, one-layer, one-plane texture.
+                if (b[i].Flags != D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY &&
+                    (t.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES || t.Subresource == 0))
+                    kind = kRecTransition;
+            } else if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                r = b[i].Aliasing.pResourceAfter;
+            }
+            if (!r)
+                continue;
+            auto it = g_cands.find(r);
+            if (it == g_cands.end())
+                continue;
+            const Rec x{r, it->second.serial, before, after, kind, false};
+            if (k < 16)
+                recs[k++] = x;
+            else
+                more.push_back(x);
+        }
+    }
+    if (k)
+        PushRecs(list, recs, k);
+    if (!more.empty())
+        PushRecs(list, more.data(), more.size());
+}
+
+// A reset or new list starts with no records. Records never applied went to a queue whose executes are not seen, or
+// nowhere: their textures' states are no longer known, and their copies are no longer pending.
+void DropRecs(ID3D12GraphicsCommandList* list)
+{
+    std::vector<Rec> old;
+    Excl rl(&g_recLock);
+    auto it = g_recs.find(list);
+    if (it == g_recs.end())
+        return;
+    old.swap(it->second);
+    g_recs.erase(it);
+    g_recListCount = (uint32_t)g_recs.size();
+    Excl cl(&g_candLock);
+    for (const Rec& r : old) {
+        if (r.applied)
+            continue;
+        auto ci = g_cands.find(r.res);
+        if (ci == g_cands.end() || ci->second.serial != r.serial)
+            continue;
+        ci->second.known = false;
+        if (r.kind == kRecCopy && ci->second.pending)
+            ci->second.pending--;
+    }
+}
+
+// Before the lists execute on q, after the layer's work ahead of them. A copy leaves its texture in COPY_DEST, whether
+// by a barrier or by promotion from COMMON, which does not decay for a write on a direct queue.
+void ApplyRecs(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
+{
+    Excl rl(&g_recLock);
+    Excl cl(&g_candLock);
+    for (UINT i = 0; i < n; ++i) {
+        if (!lists[i])
+            continue;
+        auto li = g_recs.find(static_cast<ID3D12GraphicsCommandList*>(lists[i]));
+        if (li == g_recs.end())
+            continue;
+        for (Rec& r : li->second) {
+            auto ci = g_cands.find(r.res);
+            if (ci == g_cands.end() || ci->second.serial != r.serial)
+                continue;
+            Cand& c = ci->second;
+            if (c.queue && c.queue != q)
+                c.mixed = true;
+            c.queue = q;
+            if (r.kind == kRecTransition) {
+                if (c.known && c.state != r.before && FirstSighting(Fnv(kFnvOffset, "dx12-late-state", 15)))
+                    Log("texswap: a %ux%u texture's barrier did not start from its tracked state; the game's barrier is followed", c.w,
+                        c.h);
+                c.state = r.after;
+                c.known = true;
+            } else if (r.kind == kRecCopy) {
+                c.state = D3D12_RESOURCE_STATE_COPY_DEST;
+                c.known = true;
+                if (!r.applied && c.pending)
+                    c.pending--;
+            } else {
+                c.known = false;
+            }
+            r.applied = true;
+        }
+    }
+}
+
+void STDMETHODCALLTYPE HkBarrier(ID3D12GraphicsCommandList* list, UINT n, const D3D12_RESOURCE_BARRIER* b)
+{
+    ((BarrierFn)g_bar.orig)(list, n, b);
+    if (!n || !b || t_layer || !g_candCount.load(std::memory_order_relaxed) || g_failed.load(std::memory_order_relaxed))
+        return;
+    Run("ResourceBarrier", [&] { NoteBarriers(list, n, b); });
+}
+
+HRESULT STDMETHODCALLTYPE HkReset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator* a, ID3D12PipelineState* pso)
+{
+    const HRESULT hr = ((ResetFn)g_reset.orig)(list, a, pso);
+    if (!t_layer && g_recListCount.load(std::memory_order_relaxed) && !g_failed.load(std::memory_order_relaxed))
+        Run("Reset", [&] { DropRecs(list); });
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HkCreateList(ID3D12Device* dev, UINT mask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* a,
+                                       ID3D12PipelineState* pso, REFIID riid, void** out)
+{
+    const HRESULT hr = ((CreateListFn)g_mkList.orig)(dev, mask, type, a, pso, riid, out);
+    // A new list may have the address of one released before it was reset.
+    if (SUCCEEDED(hr) && out && *out && g_recListCount.load(std::memory_order_relaxed) && !g_failed.load(std::memory_order_relaxed))
+        Run("CreateCommandList", [&] { DropRecs(static_cast<ID3D12GraphicsCommandList*>(*out)); });
+    return hr;
+}
+
 // ---------------------------------------------------------------- hooks
 
 void STDMETHODCALLTYPE HkCopy(ID3D12GraphicsCommandList* list, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
@@ -3652,7 +4703,11 @@ void STDMETHODCALLTYPE HkCopy(ID3D12GraphicsCommandList* list, const D3D12_TEXTU
     ((CopyTexFn)g_copy.orig)(list, dst, x, y, z, src, box);
     if (g_failed.load(std::memory_order_relaxed) || cg::dx12::InOverlayFrame())
         return;
-    Run("CopyTextureRegion", [&] { Inspect(dst, x, y, z, src, box); });
+    Run("CopyTextureRegion", [&] {
+        Inspect(dst, x, y, z, src, box);
+        if (g_lateOk.load(std::memory_order_relaxed) && !t_layer)
+            NoteCopy(list, dst, x, y, z, src, box);
+    });
 }
 
 void STDMETHODCALLTYPE HkSrv(ID3D12Device* dev, ID3D12Resource* res, const D3D12_SHADER_RESOURCE_VIEW_DESC* vd,
@@ -3791,6 +4846,15 @@ bool InstallLocked(ID3D12Device* dev)
         // A hook already in stays: with g_installed unset it only passes calls through.
         return false;
     }
+    if (g_cfg.enabled) {
+        const bool bar = Patch(g_bar, &listVt[kVtBarrier], (void*)&HkBarrier);
+        const bool reset = Patch(g_reset, &listVt[kVtReset], (void*)&HkReset);
+        const bool mk = Patch(g_mkList, &devVt[kVtCreateList], (void*)&HkCreateList);
+        g_lateOk = bar && reset && mk;
+        if (!g_lateOk)
+            Log("texswap: late swap search off on DX12 (ResourceBarrier %s, Reset %s, CreateCommandList %s)", bar ? "ok" : "FAILED",
+                reset ? "ok" : "FAILED", mk ? "ok" : "FAILED");
+    }
     const char* c1 = PatchVia<ID3D12Device4>(dev, g_cc1, kVtCreateCommitted1, (void*)&HkCommitted1);
     const char* c2 = PatchVia<ID3D12Device8>(dev, g_cc2, kVtCreateCommitted2, (void*)&HkCommitted2);
     const char* p1 = PatchVia<ID3D12Device8>(dev, g_cp1, kVtCreatePlaced1, (void*)&HkPlaced1);
@@ -3875,7 +4939,7 @@ bool Install(ID3D12Device* dev)
     return true;
 }
 
-void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig)
+void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig, UINT n, ID3D12CommandList* const* lists)
 {
     if (!g_installed.load(std::memory_order_relaxed) || g_failed.load(std::memory_order_relaxed))
         return;
@@ -3892,10 +4956,14 @@ void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig)
     const bool text = g_textActive.load(std::memory_order_relaxed) || g_pageCount.load(std::memory_order_relaxed) ||
                       g_textDeadCount.load(std::memory_order_relaxed) || g_textOpCount.load(std::memory_order_relaxed) ||
                       g_textIdleWork.load(std::memory_order_relaxed);
-    if (!live && !text && !g_pendingCount.load(std::memory_order_relaxed) && !g_graveCount.load(std::memory_order_relaxed) &&
-        !g_inflightCount.load(std::memory_order_relaxed))
-        return;
-    Run("ExecuteCommandLists", [&] { ExecuteWork(q, orig); });
+    const bool late = g_lateOk.load(std::memory_order_relaxed) &&
+                      (g_lateBusy.load(std::memory_order_relaxed) || g_busyCount.load(std::memory_order_relaxed) ||
+                       (g_candCount.load(std::memory_order_relaxed) && g_lateGen.load(std::memory_order_relaxed) != g_regGen.load()));
+    if (live || text || late || g_pendingCount.load(std::memory_order_relaxed) || g_graveCount.load(std::memory_order_relaxed) ||
+        g_inflightCount.load(std::memory_order_relaxed))
+        Run("ExecuteCommandLists", [&] { ExecuteWork(q, orig); });
+    if (n && lists && g_recListCount.load(std::memory_order_relaxed) && !g_failed.load(std::memory_order_relaxed))
+        Run("ExecuteCommandLists", [&] { ApplyRecs(q, n, lists); });
 }
 
 void DeviceLost(uint32_t waitMs)
