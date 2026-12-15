@@ -3,7 +3,7 @@
 
 namespace cg::post {
 
-// Full-frame filter over the finished frame (game picture and all overlay UI), drawn after the overlay's own pass.
+// Full-frame filter over the game's frame, drawn before the overlay's windows or, on request, after them over both.
 // It never runs while the game's own CRT filter is on. Render thread only.
 
 // kPreset: a RetroArch .slangp preset through librashader (post_preset.h).
@@ -21,7 +21,8 @@ struct Params {
     float thickness;     // Scanlines
     float scanline, mask, curvature, sharpness, corners; // Lottes
     float gain, saturation;
-    uint32_t area; // preset output: 0 the picture, 1 the whole window
+    uint32_t area;    // preset output: 0 the picture, 1 the whole window
+    uint32_t overlay; // 0 before the overlay's windows, 1 after them
 };
 
 // Clamps and stores the request; kind kOff turns the filter off. preset, library and params (UTF-8) only count for

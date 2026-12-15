@@ -498,7 +498,7 @@ bool CreateSwapchainResources(SwapchainData* s, uint32_t family)
     deps[0].dstSubpass = 0;
     deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    // Write access: the post filter begins this pass again right after the overlay's own instance wrote the image.
+    // Write access: the post filter and the overlay begin this pass one right after the other.
     deps[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     deps[1].srcSubpass = 0;
@@ -647,6 +647,11 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
             renewFence();
             return VK_NULL_HANDLE;
         }
+        const cg::post::vk::Target pt{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size(), s->usage,
+                                      s->views.data(), s->fences.data(), d->inst->instance, queue};
+        const bool postOver = cg::post::Current().p.overlay != 0;
+        if (!postOver)
+            cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
         VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rbi.renderPass = s->renderPass;
         rbi.framebuffer = s->framebuffers[index];
@@ -655,9 +660,8 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         // Textures were uploaded by textures::ProcessImGui before any viewport rendered.
         ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
-        const cg::post::vk::Target pt{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size(), s->usage,
-                                      s->views.data(), s->fences.data(), d->inst->instance, queue};
-        cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
+        if (postOver)
+            cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");
             cg::post::vk::Disarm(s->post, index);
