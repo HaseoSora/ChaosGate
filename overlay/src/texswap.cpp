@@ -40,7 +40,7 @@ template <typename T> void* DispatchKey(T handle) { return *reinterpret_cast<voi
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(CreateFence) X(DestroyFence) X(GetFenceStatus) \
     X(WaitForFences) X(CmdClearColorImage) X(ResetFences) X(ResetCommandPool) X(CmdBlitImage) X(CmdCopyBuffer) \
     X(InvalidateMappedMemoryRanges) X(GetBufferMemoryRequirements2) X(GetBufferMemoryRequirements2KHR) \
-    X(GetDeviceBufferMemoryRequirements) X(GetDeviceBufferMemoryRequirementsKHR) X(CmdCopyImageToBuffer)
+    X(GetDeviceBufferMemoryRequirements) X(GetDeviceBufferMemoryRequirementsKHR) X(CmdCopyImageToBuffer) X(CmdExecuteCommands)
 
 struct Mem {
     VkDeviceSize size = 0;
@@ -408,6 +408,8 @@ struct Dev {
         bool copy, applied;
     };
     std::unordered_map<VkCommandBuffer, std::vector<LateRec>> lateRecs;
+    // Under lock: the app's command buffers and their pools, so a destroyed pool's records go with it.
+    std::unordered_map<VkCommandPool, std::vector<VkCommandBuffer>> poolCmds;
     uint64_t imgSerial = 0;
     std::atomic<uint32_t> lateRecCount{0}, lateImages{0};
     // Under opLock: images to read back, and the one read in flight.
@@ -4912,6 +4914,38 @@ VKAPI_ATTR VkResult VKAPI_CALL H_CreateCommandPool(VkDevice device, const VkComm
     return r;
 }
 
+void DropLateRecs(Dev* d, VkCommandBuffer cmd);
+
+// Called with d->lock held. A reset or destroyed pool takes its command buffers' recordings with it.
+void DropPoolRecs(Dev* d, VkCommandPool pool, bool destroyed)
+{
+    auto pi = d->poolCmds.find(pool);
+    if (pi == d->poolCmds.end())
+        return;
+    if (d->lateRecCount.load(std::memory_order_relaxed) || d->recCount.load(std::memory_order_relaxed)) {
+        for (VkCommandBuffer c : pi->second) {
+            DropLateRecs(d, c);
+            d->recs.erase(c);
+        }
+        d->recCount = (uint32_t)d->recs.size();
+    }
+    if (destroyed)
+        d->poolCmds.erase(pi);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL H_ResetCommandPool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = d->ResetCommandPool(device, pool, flags);
+    if (r == VK_SUCCESS && pool && g_cfg.enabled) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        DropPoolRecs(d, pool, false);
+    }
+    return r;
+}
+
 VKAPI_ATTR void VKAPI_CALL H_DestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* a)
 {
     Dev* d = FindDev(DispatchKey(device));
@@ -4920,6 +4954,8 @@ VKAPI_ATTR void VKAPI_CALL H_DestroyCommandPool(VkDevice device, VkCommandPool p
     if (pool) {
         std::lock_guard<std::mutex> lk(d->lock);
         d->appPools.erase(pool);
+        // The pool frees its command buffers without vkFreeCommandBuffers.
+        DropPoolRecs(d, pool, true);
         if (d->noGraphicsCount.load(std::memory_order_relaxed)) {
             for (auto it = d->noGraphicsCmds.begin(); it != d->noGraphicsCmds.end();)
                 it = it->second == pool ? d->noGraphicsCmds.erase(it) : std::next(it);
@@ -4940,6 +4976,13 @@ VKAPI_ATTR VkResult VKAPI_CALL H_AllocateCommandBuffers(VkDevice device, const V
     bool lost = false;
     {
         std::lock_guard<std::mutex> lk(d->lock);
+        if (g_cfg.enabled)
+            try {
+                auto& v = d->poolCmds[ai->commandPool];
+                v.insert(v.end(), out, out + ai->commandBufferCount);
+            } catch (...) {
+                // Records of an unlisted buffer stay until it is begun again: its images wait, nothing is misread.
+            }
         auto pi = d->appPools.find(ai->commandPool);
         if (pi != d->appPools.end() && pi->second)
             return r;
@@ -4960,7 +5003,6 @@ VKAPI_ATTR VkResult VKAPI_CALL H_AllocateCommandBuffers(VkDevice device, const V
     return r;
 }
 
-void DropLateRecs(Dev* d, VkCommandBuffer cmd);
 
 VKAPI_ATTR void VKAPI_CALL H_FreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t n, const VkCommandBuffer* cmds)
 {
@@ -4973,10 +5015,20 @@ VKAPI_ATTR void VKAPI_CALL H_FreeCommandBuffers(VkDevice device, VkCommandPool p
             d->noGraphicsCmds.erase(cmds[i]);
         d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
     }
-    if (n && cmds && d->lateRecCount.load(std::memory_order_relaxed)) {
+    if (n && cmds && g_cfg.enabled) {
         std::lock_guard<std::mutex> lk(d->lock);
-        for (uint32_t i = 0; i < n; ++i)
+        auto pi = d->poolCmds.find(pool);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (pi != d->poolCmds.end()) {
+                auto& v = pi->second;
+                auto c = std::find(v.begin(), v.end(), cmds[i]);
+                if (c != v.end()) {
+                    *c = v.back();
+                    v.pop_back();
+                }
+            }
             DropLateRecs(d, cmds[i]);
+        }
     }
     d->FreeCommandBuffers(device, pool, n, cmds);
 }
@@ -5120,6 +5172,35 @@ void NoteLateCopy(Dev* d, VkCommandBuffer cmd, VkImage image, VkImageLayout layo
     ii->second.writes++;
     if (AddLateRec(d, cmd, ii->second, image, layout, true))
         ii->second.pending++;
+}
+
+// Layouts set inside secondary command buffers are not followed: the late images they touch become unknown when the
+// primary is submitted.
+VKAPI_ATTR void VKAPI_CALL H_CmdExecuteCommands(VkCommandBuffer cmd, uint32_t n, const VkCommandBuffer* secondaries)
+{
+    Dev* d = FindDev(DispatchKey(cmd));
+    if (!d)
+        return;
+    d->CmdExecuteCommands(cmd, n, secondaries);
+    if (!n || !secondaries || !d->lateRecCount.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lk(d->lock);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto it = d->lateRecs.find(secondaries[i]);
+        if (it == d->lateRecs.end())
+            continue;
+        std::vector<Dev::LateRec> touched;
+        try {
+            touched = it->second;
+        } catch (...) {
+            continue;
+        }
+        for (const Dev::LateRec& r : touched) {
+            auto ii = d->imgs.find(r.image);
+            if (ii != d->imgs.end() && ii->second.serial == r.serial)
+                AddLateRec(d, cmd, ii->second, r.image, VK_IMAGE_LAYOUT_UNDEFINED, false);
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL H_CmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst,
@@ -5330,6 +5411,7 @@ const HookEntry kHooks[] = {
     CG_TS_HOOK(DestroyImage, H_DestroyImage),
     CG_TS_HOOK(CreateCommandPool, H_CreateCommandPool),
     CG_TS_HOOK(DestroyCommandPool, H_DestroyCommandPool),
+    CG_TS_HOOK(ResetCommandPool, H_ResetCommandPool),
     CG_TS_HOOK(AllocateCommandBuffers, H_AllocateCommandBuffers),
     CG_TS_HOOK(FreeCommandBuffers, H_FreeCommandBuffers),
     CG_TS_HOOK(CmdCopyBufferToImage, H_CmdCopyBufferToImage),
@@ -5338,6 +5420,7 @@ const HookEntry kHooks[] = {
     CG_TS_SWAP_HOOK(CreateImageView, H_CreateImageView),
     CG_TS_SWAP_HOOK(DestroyImageView, H_DestroyImageView),
     CG_TS_SWAP_HOOK(CmdPipelineBarrier, H_CmdPipelineBarrier),
+    CG_TS_SWAP_HOOK(CmdExecuteCommands, H_CmdExecuteCommands),
     CG_TS_SWAP_HOOK(CmdPipelineBarrier2, H_CmdPipelineBarrier2<false>),
     CG_TS_SWAP_HOOK(CmdPipelineBarrier2KHR, H_CmdPipelineBarrier2<true>),
     CG_TS_SWAP_HOOK(BeginCommandBuffer, H_BeginCommandBuffer),
