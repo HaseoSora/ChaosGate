@@ -14,6 +14,7 @@ internal static partial class PluginManager
         public string? ExpectTree, Cleanup;
         // Saved only once the files are in, so a failed copy keeps the previous record.
         public SignedPlugin? Origin;
+        public ThirdPartyOffer? Third;
         public ThirdPartyOrigin? ThirdOrigin;
         public Action<PluginEntry, bool>? Done;
 
@@ -73,6 +74,8 @@ internal static partial class PluginManager
             if (p.Verified)
                 keys.Add(SignedKey(p.Entry.InternalName, p.Entry.Version));
         foreach (var o in Origins.Values)
+            keys.Add(SignedKey(o.InternalName, o.Version));
+        foreach (var o in ThirdOrigins.Values)
             keys.Add(SignedKey(o.InternalName, o.Version));
         return keys;
     }
@@ -217,7 +220,7 @@ internal static partial class PluginManager
 
     // Render thread. True when the copy started; done then runs on the render thread with the entry and whether the files went in.
     private static bool StartCopy(PluginEntry e, PluginManifest source, Action<PluginEntry, bool>? done, string? expectTree = null,
-        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null, ThirdPartyOrigin? thirdOrigin = null)
+        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null, ThirdPartyOffer? third = null, ThirdPartyOrigin? thirdOrigin = null)
     {
         if (!PluginSignature.ValidName(source.InternalName))
         {
@@ -242,6 +245,7 @@ internal static partial class PluginManager
             Staging = $"{target}.{NewTag()}.new",
             ExpectTree = expectTree,
             Origin = origin,
+            Third = third,
             ThirdOrigin = thirdOrigin,
             Cleanup = cleanup,
             Done = done,
@@ -321,6 +325,16 @@ internal static partial class PluginManager
                     j.TreeMismatch = true;
                 else
                     j.Error = "the copied files changed before install";
+            }
+            if (!j.TreeMismatch && j.Error == null && j.Third != null && ThirdPartyInstallRefusal(e, j.Third) is { } refused)
+            {
+                Host.Log($"{j.Name} {j.Version}: not installed from {j.Third.RepoUrl}: {refused}");
+                e.InstallError = "Not installed: " + refused + ".";
+                Notifications.Add("Plugin not installed", $"{e.Display.Name} {j.Version}: {refused}", NotifyKind.Error);
+                if (e.Installed != null && !e.Loaded && IsEnabled(e))
+                    Load(e);
+                j.Done?.Invoke(e, false);
+                return;
             }
             if (j.TreeMismatch || j.Error != null)
             {

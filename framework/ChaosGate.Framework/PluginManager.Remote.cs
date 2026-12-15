@@ -56,7 +56,7 @@ internal static partial class PluginManager
     private static readonly HashSet<string> InFlight = new(StringComparer.OrdinalIgnoreCase);
     private static Task? _fetch;
     private static ListFetch? _fetchedMain, _fetchedTesting;
-    private static bool _mainApplied;
+    private static bool _mainApplied, _mainPending, _officialFailed;
     private static readonly HashSet<string> StableNames = new(StringComparer.OrdinalIgnoreCase);
     private static string _lastFetchError = "", _lastTestingError = "";
     private static string? _testingProblem;
@@ -87,11 +87,13 @@ internal static partial class PluginManager
         if (!PluginSignature.PluginUrl(url))
         {
             RemoteStatus = "Update check failed: the plugin list address is not a ChaosGate release on GitHub.";
+            OfficialFailed();
             return;
         }
         RemoteHttp.UserAgentVersion = Host.Version;
         RemoteStatus = "Checking for updates...";
         _mainApplied = false;
+        _mainPending = true;
         _fetch = Task.Run(() => Fetch(url));
     }
 
@@ -178,6 +180,7 @@ internal static partial class PluginManager
 
     private static void ApplyMain(ListFetch m)
     {
+        _mainPending = false;
         var problem = m.Error ?? AcceptList(m.Repo!, m.Raw!, testing: false);
         if (problem != null)
         {
@@ -185,9 +188,11 @@ internal static partial class PluginManager
             if (problem != _lastFetchError)
                 Host.Log("plugin update check failed: " + problem + (m.Error == null ? $" (list {m.Repo!.List!.Serial}, last seen {ListHeader?.Serial})" : ""));
             _lastFetchError = problem;
+            OfficialFailed();
             return;
         }
         _lastFetchError = "";
+        _officialFailed = false;
         _remoteChecked = true;
         _mainApplied = true;
         Fill(RemoteList, m.Plugins!, "plugin list");
@@ -201,6 +206,16 @@ internal static partial class PluginManager
         }
         Rescan();
         OfferUpdates();
+        AnnounceThirdParty();
+    }
+
+    // Third-party offers waited for this check; with no list read this session they now use the cached one, if any.
+    private static void OfficialFailed()
+    {
+        _officialFailed = true;
+        if (ThirdPartyLists.Count == 0)
+            return;
+        Rescan();
         AnnounceThirdParty();
     }
 
@@ -531,15 +546,16 @@ internal static partial class PluginManager
                     return;
                 if (d.Enable)
                     SetEnabled(cur, true);
+                var shown = $"{m.Name} {m.Version}" + (d.Third != null ? " (third-party)" : "");
                 if (cur.Error == null)
                     if (fresh)
-                        Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{m.Name} {m.Version}", kind: NotifyKind.Success, key: m.InternalName);
+                        Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", shown, kind: NotifyKind.Success, key: m.InternalName);
                     else
-                        Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{m.Name} {m.Version}", kind: NotifyKind.Success, key: m.InternalName);
+                        Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", shown, kind: NotifyKind.Success, key: m.InternalName);
                 else
                     Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
             }, expectTree: d.Third != null ? d.Tree : d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true,
-                origin: d.Third == null ? d.Entry : null, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null);
+                origin: d.Third == null ? d.Entry : null, third: d.Third, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null);
         }
         finally
         {
@@ -638,7 +654,7 @@ internal static partial class PluginManager
             e.InstalledTesting = match?.Track == SignedLists.Testing;
             e.AvailableOfficial = e.Available != null && SignedMatch(e.Available, e) != null;
             RecordOrigin(e, match);
-            e.InstalledThirdParty = InstalledThirdPartyLabel(e);
+            UpdateThirdParty(e);
         }
         SyncHolds();
     }

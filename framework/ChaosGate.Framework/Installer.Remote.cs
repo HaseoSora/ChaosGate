@@ -6,7 +6,7 @@ internal static partial class Installer
     {
         if (!PluginManager.RemoteActive && PluginManager.State.Repos.Count == 0)
             return;
-        Ui.BeginDisabled(PluginManager.Checking || PluginManager.ThirdPartyChecking);
+        Ui.BeginDisabled(PluginManager.Checking);
         if (Ui.Button("Check for updates"))
             PluginManager.CheckForUpdates();
         Ui.EndDisabled();
@@ -30,12 +30,12 @@ internal static partial class Installer
         if (official)
             return;
         Ui.SameLine(0, 6 * Z);
-        var third = e.Installed != null ? e.InstalledThirdParty : e.OfferIsThirdParty ? e.ThirdParty!.Label : null;
+        var third = e.Installed != null ? e.InstalledThirdPartyRepo : e.OfferIsThirdParty ? e.ThirdParty!.RepoName : null;
         if (third != null)
         {
             Widgets.Badge("THIRD-PARTY", T.Warn);
             if (Ui.IsItemHovered())
-                Ui.SetTooltip(third + "\n" + ThirdParty.Warning);
+                Ui.SetTooltip(third);
             return;
         }
         Widgets.Badge("UNVERIFIED", T.TextDim);
@@ -157,10 +157,8 @@ internal static partial class Installer
             Ui.PushId(url);
             if (Ui.SmallButton("Remove"))
                 remove = url;
-            if (Ui.IsItemHovered())
-                Ui.SetTooltip(ThirdParty.RemoveNote);
             Ui.SameLine(0, 8 * Z);
-            Ui.Text(ThirdParty.RepoName(url));
+            Ui.Text(PluginManager.RepoName(url));
             if (Ui.IsItemHovered())
                 Ui.SetTooltip(url);
             var status = PluginManager.RepoStatus(url);
@@ -193,6 +191,6 @@ internal static partial class Installer
         if (repos.Count > 0)
             Ui.TextColored(T.Warn, ThirdParty.Warning);
         if (PluginManager.ThirdPartyWaiting)
-            Ui.TextDisabled("Waiting for the official plugin list.");
+            Ui.TextDisabled(PluginManager.OfficialListPending ? "Waiting for the official plugin list." : "Third-party repositories need the official plugin list.");
     }
 }

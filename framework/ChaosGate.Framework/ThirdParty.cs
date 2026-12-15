@@ -33,9 +33,23 @@ internal static class ThirdParty
             problem = "Only https:// addresses can be added.";
         else if (!PluginSignature.ThirdPartyUrl(u))
             problem = "Use an https:// address without a port or user name.";
+        else if (OfficialLooking(u))
+            problem = "This address belongs to ChaosGate.";
         else
             return u.AbsoluteUri;
         return null;
+    }
+
+    // The ChaosGate organisation and its Pages site never host a third-party list.
+    public static bool OfficialLooking(Uri u)
+    {
+        var host = u.IdnHost.ToLowerInvariant();
+        if (host == "dotchaosgate.github.io")
+            return true;
+        if (host is not ("github.com" or "www.github.com" or "raw.githubusercontent.com"))
+            return false;
+        var first = u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+        return Uri.UnescapeDataString(first).Equals("dotChaosGate", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool SameUrl(string? a, string? b) => a != null && b != null && string.Equals(a, b, StringComparison.Ordinal);
@@ -58,13 +72,18 @@ internal static class ThirdParty
         : !IsHash(p.Sha256) ? "invalid hash"
         : p.Size <= 0 || p.Size > PluginSignature.MaxZipBytes ? "invalid size"
         : !PluginSignature.ThirdPartyUrl(p.DownloadUrl) ? "the download address is not https"
+        : p.Clients.Length > SignedLists.MaxClients || p.Clients.Any(c => !SignedLists.ValidClient(c)) ? "invalid client"
         : null;
 
-    /// <summary>Why the entry may not be installed, or null. Official names and revoked versions are refused.</summary>
-    public static string? Refusal(SignedPlugin p, Func<string, bool> officialName, Func<string, string, Revocation?> revoked) =>
+    /// <summary>Why the entry may not be installed, or null. Official names, official display names and revoked versions are refused.</summary>
+    public static string? Refusal(SignedPlugin p, Func<string, bool> officialName, Func<string, bool> officialDisplayName,
+        Func<string, string, Revocation?> revoked) =>
         CheckEntry(p)
         ?? (officialName(p.InternalName) ? "an official plugin has this name" : null)
+        ?? (officialDisplayName(DisplayName(p)) ? "an official plugin has this display name" : null)
         ?? (revoked(p.InternalName, p.Version) != null ? $"version {p.Version} was revoked" : null);
+
+    public static string DisplayName(SignedPlugin p) => p.Name.Length > 0 ? p.Name : p.InternalName;
 
     /// <summary>The repository that may offer the plugin: for an installed copy only the one it came from, else the first that lists it.</summary>
     public static string? PickRepo(string name, bool installed, string? originUrl, IEnumerable<string> repoUrls,
@@ -143,12 +162,11 @@ internal static class ThirdParty
         PluginSignature.Normalize(p);
         p.Sha256 = p.Sha256.ToLowerInvariant();
         p.TreeSha256 = p.TreeSha256.ToLowerInvariant();
-        p.Name =Clip(p.Name, 64, lines: false);
+        p.Name = Clip(p.Name, 64, lines: false);
         p.Author = Clip(p.Author, 64, lines: false);
         p.Description = Clip(p.Description, 2000, lines: true);
         p.Changelog = Clip(p.Changelog, 2000, lines: true);
         p.Tags = p.Tags.Take(16).Select(t => Clip(t, 32, lines: false)).Where(t => t.Length > 0).ToArray();
-        p.Clients = p.Clients.Take(SignedLists.MaxClients).ToArray();
         p.KeyId = "";
         p.Signature = "";
         p.Track = null;
@@ -158,7 +176,7 @@ internal static class ThirdParty
 
     private static string Clip(string s, int max, bool lines)
     {
-        var t = new string(s.Where(c => lines && c == '\n' || !char.IsControl(c)).ToArray()).Trim();
+        var t = new string(s.Where(c => lines && c == '\n' || !char.IsControl(c) && char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format).ToArray()).Trim();
         return t.Length > max ? t[..max] : t;
     }
 
