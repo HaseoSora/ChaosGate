@@ -192,45 +192,6 @@ bool MayCompile(uint32_t gen)
     return false;
 }
 
-namespace {
-std::mutex g_threadsLock;
-bool g_threadsDone = false;
-
-bool EnvSet(const wchar_t* name) { return GetEnvironmentVariableW(name, nullptr, 0) > 0; }
-} // namespace
-
-FirstCompileThreads::FirstCompileThreads()
-{
-    g_threadsLock.lock();
-    if (g_threadsDone) {
-        g_threadsLock.unlock();
-        return;
-    }
-    held_ = true;
-    const DWORD cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (EnvSet(L"RAYON_NUM_THREADS") || EnvSet(L"RAYON_RS_NUM_CPUS")) {
-        Log("post filter: librashader threads left to the %s already set",
-            EnvSet(L"RAYON_NUM_THREADS") ? "RAYON_NUM_THREADS" : "RAYON_RS_NUM_CPUS");
-        return;
-    }
-    const DWORD n = cores / 2 > 0 ? cores / 2 : 1;
-    wchar_t text[16];
-    swprintf(text, 16, L"%lu", (unsigned long)n);
-    set_ = SetEnvironmentVariableW(L"RAYON_NUM_THREADS", text) != 0;
-    if (set_)
-        Log("post filter: librashader uses %lu of %lu threads for its first compile", (unsigned long)n, (unsigned long)cores);
-}
-
-FirstCompileThreads::~FirstCompileThreads()
-{
-    if (!held_)
-        return;
-    if (set_)
-        SetEnvironmentVariableW(L"RAYON_NUM_THREADS", nullptr);
-    g_threadsDone = true;
-    g_threadsLock.unlock();
-}
-
 uint8_t Message(char* out, uint32_t size)
 {
     std::lock_guard<std::mutex> lk(g_lock);

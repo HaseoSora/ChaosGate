@@ -789,7 +789,6 @@ void RunJob(PresetJob* j)
 {
     std::string why;
     j->lib = preset::Load(j->library, false, &why);
-    const preset::FirstCompileThreads threads;
     libra_shader_preset_t pre = nullptr;
     if (j->lib && preset::Parse(*j->lib, j->path, &pre, &why)) {
         const Fns& f = j->f;
