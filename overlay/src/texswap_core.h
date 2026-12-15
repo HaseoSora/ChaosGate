@@ -83,6 +83,8 @@ enum UploadMemory : uint8_t { UploadAuto = 0, UploadCached = 1, UploadOff = 2 };
 
 struct Config {
     bool enabled = true;
+    // late=1, written by the framework while a plugin that asks for swaps is installed: the late swap search runs.
+    bool late = false;
     bool log = false;
     uint32_t dump = 0;
     uint32_t dumpMin = 0;
