@@ -1,0 +1,11 @@
+dxcompiler.dll from the DirectX Shader Compiler v1.10.2611 release by Microsoft, x64, unmodified and signed by Microsoft.
+Source: https://github.com/microsoft/DirectXShaderCompiler, tag v1.10.2611.
+Release: https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611
+File: dxc_2026_11_26.zip, 32522444 bytes,
+SHA-256 c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113
+bin/x64/dxcompiler.dll, 22462304 bytes,
+SHA-256 518cca724267f5d89e1ab5610b70cdcb29311ed65bb9f20ce956f451e7245238
+
+Licence: University of Illinois/NCSA Open Source License (LICENSE-LLVM.txt) and MIT (LICENSE-MIT.txt, LICENCE-MIT.txt in
+the zip), both copied unmodified from that zip.
+librashader loads it to compile the shaders for Direct3D 12. dxil.dll is not shipped: librashader signs the shaders itself.

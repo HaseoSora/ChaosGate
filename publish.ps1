@@ -69,11 +69,6 @@ function Build-Overlay {
     if ($LASTEXITCODE) { throw 'overlay build failed' }
 }
 
-# librashader and the CRT shaders (full Mega Bezel), pinned downloads; the D3DX9 stub comes from the overlay build in $buildDir.
-function Add-CrtRuntime([string]$target, [string]$buildDir) {
-    & (Join-Path $root 'tools\crt-runtime.ps1') -Dest $target -Stub (Join-Path $root "overlay\$buildDir\compat\d3dx9_43.dll") -MegaBezel Full | Out-Host
-}
-
 function Test-LocalOnly([string]$name) {
     return ($name -in $LocalOnly) -or (Test-Path (Join-Path $root "plugins\$name\LOCAL-ONLY"))
 }
@@ -99,6 +94,10 @@ function Publish-Plugins([string]$target, [string[]]$only) {
         if ($env:CHAOSGATE_PUBLIC -and (Test-LocalOnly $name)) { throw "plugin $name is local-only and is never built public" }
         $staging = Join-Path $env:TEMP "chaosgate-plugin-$name"
         if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+        # The CRT runtime (librashader, dxcompiler, shaders) ships in the Crt plugin; public builds always repack it.
+        if ($name -eq 'Crt' -and ($env:CHAOSGATE_PUBLIC -or -not (Test-Path (Join-Path $_.DirectoryName 'runtime\crt-runtime.zip.sha256')))) {
+            & (Join-Path $root 'tools\crt-runtime.ps1') -Out (Join-Path $_.DirectoryName 'runtime') -MegaBezel Full | Out-Host
+        }
         dotnet publish $_.FullName -c Release -o $staging -nologo -v q
         if ($LASTEXITCODE) { throw "plugin $name publish failed" }
         $dest = Join-Path $target "plugins-available\$name"
@@ -184,7 +183,6 @@ function Build-PackageStaging([string[]]$needles) {
         Build-Overlay
         Publish-Core $staging
         Copy-Item (Join-Path $root 'overlay\build-public\chaosgate_overlay.dll') (Join-Path $staging 'overlay') -Force
-        Add-CrtRuntime $staging 'build-public'
         if ($Shared.Count) { Publish-Plugins $staging $Shared }
     }
     finally {
@@ -529,7 +527,6 @@ if (Get-Process Epitaph, Re-Fragment, ChaosGate, 'ChaosGate Launcher' -ErrorActi
 Build-Overlay
 Publish-Core $Out
 Assert-OverlayNotTest (Join-Path $Out 'overlay\chaosgate_overlay.dll') 'not published.'
-Add-CrtRuntime $Out 'build'
 Publish-Plugins $Out
 
 Get-FileHash (Join-Path $Out 'ChaosGate.exe'), (Join-Path $Out 'overlay\chaosgate_overlay.dll') |

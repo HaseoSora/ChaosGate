@@ -1,14 +1,16 @@
 param(
-    [Parameter(Mandatory)][string]$Dest,
+    [string]$Out = (Join-Path (Split-Path $PSScriptRoot) 'plugins\Crt\runtime'),
     [string]$Cache = (Join-Path $env:LOCALAPPDATA 'ChaosGate-build\downloads'),
     [string]$Stub = '',
     [ValidateSet('Full', 'Std')][string]$MegaBezel = 'Full'
 )
-# Writes librashader\ and shaders\ for the CRT presets into $Dest (an app folder or a package staging folder).
+# Writes the CRT plugin's runtime into $Out: crt-runtime.zip (librashader, dxcompiler, the D3DX9 stub and the shaders),
+# crt-runtime.zip.sha256 and crt-runtime.dlls.sha256 (rel=sha per DLL) for the plugin build, and the licence notices
+# from the zip beside it.
 # Downloads are pinned by SHA-256 and only unpacked, never run.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 
 $librashader = @{
     Url  = 'https://github.com/SnowflakePowered/librashader/releases/download/librashader-v0.12.0/librashader-x86_64-windows-v0.12.0-optimized.zip'
@@ -20,6 +22,20 @@ $mbPin = @{
     Zip = '48ab0caef50b36134b2acc26fc70c401c5a61be19232aa34c6790934e2be09f8'
     Top = 'Mega_Bezel_V1.17.1_2024-04-14/Mega_Bezel/'
 }
+$dxcPin = @{
+    Url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip'
+    Zip = 'c3a3a2ae487b80907671eb2b141749a875fe316f50de228d1bf20eb96374f113'
+    Dll = '518cca724267f5d89e1ab5610b70cdcb29311ed65bb9f20ce956f451e7245238'
+}
+# Shipped beside the archive as well as inside it.
+$notices = @(
+    'librashader/LICENSE-MPL-2.0.md', 'librashader/README.txt',
+    'librashader/DXC/LICENSE-LLVM.txt', 'librashader/DXC/LICENSE-MIT.txt', 'librashader/DXC/SOURCE.txt',
+    'shaders/slang-shaders/UPSTREAM.txt', 'shaders/slang-shaders/crt/shaders/crt-royale/LICENSE.TXT',
+    'shaders/slang-shaders/bezel/Mega_Bezel/CREDITS.txt', 'shaders/slang-shaders/bezel/Mega_Bezel/LICENSE-GPL-3.0.md',
+    'shaders/slang-shaders/bezel/Mega_Bezel/SOURCE.txt', 'shaders/slang-shaders/bezel/Mega_Bezel/README.md'
+)
+$zipTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
 # Std: the STD and POTATO presets with everything they read.
 $stdPresets = @('Presets/MBZ__3__STD.slangp', 'Presets/MBZ__5__POTATO.slangp')
 
@@ -66,44 +82,113 @@ function Get-Closure($entries, [string[]]$starts) {
     return $need
 }
 
-# librashader
-$lib = Join-Path $Dest 'librashader'
-New-Item -ItemType Directory -Force (Join-Path $lib 'compat') | Out-Null
-$zip = [IO.Compression.ZipFile]::OpenRead((Get-Pinned $librashader))
-try {
-    $entry = $zip.Entries | Where-Object FullName -eq 'librashader.dll'
-    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $lib 'librashader.dll'), $true)
+function Copy-Entry($zip, [string]$name, [string]$to) {
+    $e = $zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq $name }
+    if (@($e).Count -ne 1) { throw "$name not found once in the download." }
+    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $to, $true)
 }
-finally { $zip.Dispose() }
-if ((Get-FileHash (Join-Path $lib 'librashader.dll') -Algorithm SHA256).Hash -ne $librashader.Dll.ToUpper()) { throw 'librashader.dll does not match its pinned SHA-256.' }
-Copy-Item (Join-Path $root 'third_party\librashader\LICENSE-MPL-2.0.md'), (Join-Path $root 'third_party\librashader\README.txt') $lib -Force
-if (-not $Stub) { $Stub = Join-Path $root 'overlay\build-public\compat\d3dx9_43.dll' }
-if (-not (Test-Path $Stub)) { throw "No D3DX9 stub at $Stub; build the overlay first." }
-Copy-Item $Stub (Join-Path $lib 'compat\d3dx9_43.dll') -Force
 
-# shaders
-$slang = Join-Path $Dest 'shaders\slang-shaders'
-if (Test-Path $slang) { Remove-Item -Recurse -Force $slang }
-New-Item -ItemType Directory -Force $slang | Out-Null
-Copy-Item (Join-Path $root 'third_party\shaders\slang-shaders\*') $slang -Recurse
-$mb = Join-Path $slang 'bezel\Mega_Bezel'
-$zip = [IO.Compression.ZipFile]::OpenRead((Get-Pinned $mbPin))
-try {
-    $entries = @{}
-    foreach ($e in $zip.Entries) {
-        if ($e.FullName.StartsWith($mbPin.Top) -and $e.Name) { $entries[$e.FullName.Substring($mbPin.Top.Length)] = $e }
-    }
-    $keep = if ($MegaBezel -eq 'Std') { Get-Closure $entries ($stdPresets + 'README.md') } else { $entries.Keys }
-    foreach ($rel in $keep) {
-        $e = $entries[$rel]
-        if (-not $e) { continue }
-        $out = Join-Path $mb ($rel -replace '/', '\')
-        New-Item -ItemType Directory -Force (Split-Path $out) | Out-Null
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $out, $true)
-    }
+function Test-Pinned([string]$path, [string]$sha) {
+    if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $sha.ToUpper()) { throw "$(Split-Path $path -Leaf) does not match its pinned SHA-256." }
 }
-finally { $zip.Dispose() }
-Copy-Item (Join-Path $root 'third_party\shaders\Mega_Bezel\*') $mb -Force
 
-$size = (Get-ChildItem $Dest -Recurse -File | Where-Object { $_.FullName -like "$lib*" -or $_.FullName -like "$slang*" } | Measure-Object Length -Sum).Sum
-"librashader and shaders ($MegaBezel Mega Bezel) -> $Dest, $([Math]::Round($size / 1MB, 1)) MB"
+$work = Join-Path ([IO.Path]::GetTempPath()) "chaosgate-crt-runtime-$PID"
+if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+New-Item -ItemType Directory -Force $work | Out-Null
+try {
+    # librashader
+    $lib = Join-Path $work 'librashader'
+    $zip = [IO.Compression.ZipFile]::OpenRead((Get-Pinned $librashader))
+    try { Copy-Entry $zip 'librashader.dll' (Join-Path $lib 'librashader.dll') }
+    finally { $zip.Dispose() }
+    Test-Pinned (Join-Path $lib 'librashader.dll') $librashader.Dll
+    Copy-Item (Join-Path $root 'third_party\librashader\LICENSE-MPL-2.0.md'), (Join-Path $root 'third_party\librashader\README.txt') $lib -Force
+
+    # Only beside librashader.dll does the overlay load it.
+    $zip = [IO.Compression.ZipFile]::OpenRead((Get-Pinned $dxcPin))
+    try {
+        Copy-Entry $zip 'bin/x64/dxcompiler.dll' (Join-Path $lib 'dxcompiler.dll')
+        Copy-Entry $zip 'LICENSE-LLVM.txt' (Join-Path $lib 'DXC\LICENSE-LLVM.txt')
+        Copy-Entry $zip 'LICENCE-MIT.txt' (Join-Path $lib 'DXC\LICENSE-MIT.txt')
+    }
+    finally { $zip.Dispose() }
+    Test-Pinned (Join-Path $lib 'dxcompiler.dll') $dxcPin.Dll
+    $sig = Get-AuthenticodeSignature (Join-Path $lib 'dxcompiler.dll')
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "dxcompiler.dll is not validly signed by Microsoft ($($sig.Status))." }
+    Copy-Item (Join-Path $root 'third_party\dxc\SOURCE.txt') (Join-Path $lib 'DXC') -Force
+
+    if (-not $Stub) {
+        $tc = $env:LLVM_MINGW -replace '^/([a-zA-Z])/', '$1:/'
+        $cc = if ($tc) { Join-Path $tc 'bin\x86_64-w64-mingw32-clang.exe' } else { '' }
+        # The export directory carries the output file name.
+        $Stub = Join-Path "$work-stub" 'd3dx9_43.dll'
+        New-Item -ItemType Directory -Force "$work-stub" | Out-Null
+        if ($cc -and (Test-Path $cc)) {
+            & $cc -shared -s -O2 '-Wl,--no-insert-timestamp' -o $Stub (Join-Path $root 'overlay\compat\d3dx9_43.c')
+            if ($LASTEXITCODE) { throw 'D3DX9 stub build failed.' }
+        } else {
+            $Stub = @('build-public', 'build') | ForEach-Object { Join-Path $root "overlay\$_\compat\d3dx9_43.dll" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $Stub) { throw 'No D3DX9 stub: set LLVM_MINGW or build the overlay first.' }
+        }
+    }
+    New-Item -ItemType Directory -Force (Join-Path $lib 'compat') | Out-Null
+    Copy-Item $Stub (Join-Path $lib 'compat\d3dx9_43.dll') -Force
+
+    # shaders
+    $slang = Join-Path $work 'shaders\slang-shaders'
+    New-Item -ItemType Directory -Force $slang | Out-Null
+    Copy-Item (Join-Path $root 'third_party\shaders\slang-shaders\*') $slang -Recurse
+    $mb = Join-Path $slang 'bezel\Mega_Bezel'
+    $zip = [IO.Compression.ZipFile]::OpenRead((Get-Pinned $mbPin))
+    try {
+        $entries = @{}
+        foreach ($e in $zip.Entries) {
+            if ($e.FullName.StartsWith($mbPin.Top) -and $e.Name) { $entries[$e.FullName.Substring($mbPin.Top.Length)] = $e }
+        }
+        $keep = if ($MegaBezel -eq 'Std') { Get-Closure $entries ($stdPresets + 'README.md') } else { $entries.Keys }
+        foreach ($rel in $keep) {
+            $e = $entries[$rel]
+            if (-not $e) { continue }
+            $o = Join-Path $mb ($rel -replace '/', '\')
+            New-Item -ItemType Directory -Force (Split-Path $o) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $o, $true)
+        }
+    }
+    finally { $zip.Dispose() }
+    Copy-Item (Join-Path $root 'third_party\shaders\Mega_Bezel\*') $mb -Force
+
+    # Same bytes for the same files: sorted entries, fixed timestamps.
+    $sorted = [Collections.Generic.List[object]]::new()
+    foreach ($f in Get-ChildItem $work -Recurse -File) { $sorted.Add([pscustomobject]@{ Rel = $f.FullName.Substring($work.Length + 1).Replace('\', '/'); Full = $f.FullName; Size = $f.Length }) }
+    $sorted.Sort([Comparison[object]] { param($a, $b) [string]::CompareOrdinal($a.Rel, $b.Rel) })
+    if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    $archive = Join-Path $Out 'crt-runtime.zip'
+    $z = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($f in $sorted) {
+            $e = $z.CreateEntry($f.Rel, [IO.Compression.CompressionLevel]::Optimal)
+            $e.LastWriteTime = $zipTime
+            $dst = $e.Open(); $src = [IO.File]::OpenRead($f.Full)
+            try { $src.CopyTo($dst) } finally { $src.Dispose(); $dst.Dispose() }
+        }
+    }
+    finally { $z.Dispose() }
+    foreach ($n in $notices) {
+        $from = Join-Path $work ($n -replace '/', '\')
+        if (-not (Test-Path $from)) { throw "notice $n is missing." }
+        $to = Join-Path $Out ($n -replace '/', '\')
+        New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+        Copy-Item $from $to
+    }
+    $sha = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+    [IO.File]::WriteAllText("$archive.sha256", $sha)
+    $dlls = $sorted | Where-Object { $_.Rel -like '*.dll' } | ForEach-Object { "$($_.Rel)=$((Get-FileHash $_.Full -Algorithm SHA256).Hash.ToLower())" }
+    [IO.File]::WriteAllText((Join-Path $Out 'crt-runtime.dlls.sha256'), ($dlls -join "`n"))
+    $size = ($sorted | Measure-Object Size -Sum).Sum
+    "crt-runtime.zip ($MegaBezel Mega Bezel): $($sorted.Count) files, $([Math]::Round($size / 1MB, 1)) MB unpacked, $([Math]::Round((Get-Item $archive).Length / 1MB, 1)) MB, SHA-256 $sha"
+}
+finally {
+    Remove-Item -Recurse -Force $work, "$work-stub" -ErrorAction SilentlyContinue
+}
