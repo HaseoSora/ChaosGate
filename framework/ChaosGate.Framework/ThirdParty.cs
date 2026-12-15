@@ -90,21 +90,28 @@ internal static class ThirdParty
 
     public static string DisplayName(SignedPlugin p) => p.Name.Length > 0 ? p.Name : p.InternalName;
 
-    // Capitals and small letters read differently (Greek Ν is N, ν is v), so each case has its own table.
-    private const string UpperLookalike = "АВЕКМНОРСТХУІЈЅҺԚԜΑΒΕΖΗΙΚΜΝΟΡΤΥΧՍՕ";
-    private const string UpperLatin = "abekmhopctxyijshqwabezhikmnoptyxuo";
-    private const string LowerLookalike = "авекмнорстхуіјѕһԁԛԝαβγεζηικμνορτυχωսօհոɑıȷɡᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ";
-    private const string LowerLatin = "abekmhopctxyijshdqwabyeznikuvoptuxwuohnaijgabcdefghijklmnoprstuvwyz";
+    // Small capitals, kra and turned w are prototypes in confusables.txt but read as the Latin letter in another case.
+    private const string SmallForm = "\u1D00\u0299\u1D05\u1D07\uA730\u0262\u029C\u1D0A\u0138\u029F\u028D\u0274\u1D18\uA7AF\u0280\u1D1B";
+    private const string SmallLatin = "abdefghjklmnpqrt";
 
-    /// <summary>The form two display names are compared in: NFKC, no marks, format characters or blank letters, single spaces, lower case, common lookalikes as Latin.</summary>
+    /// <summary>The form two display names are compared in: a UTS #39 skeleton taken before and after NFKC and case folding, without format characters, blank letters or uncomposed marks, with single spaces, and with l, i, I, 1 and | as one letter.</summary>
     public static string Fold(string s)
     {
-        string n;
-        try { n = s.Normalize(NormalizationForm.FormKC); }
-        catch (ArgumentException) { n = s; }
-        var sb = new StringBuilder(n.Length);
+        if (FoldCache.TryGetValue(s, out var known))
+            return known;
+        if (FoldCache.Count >= 4096)
+            FoldCache.Clear();
+        return FoldCache[s] = FoldUncached(s);
+    }
+
+    // About 7 us a name; Rescan folds every official name again.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> FoldCache = new(StringComparer.Ordinal);
+
+    private static string FoldUncached(string s)
+    {
+        var sb = new StringBuilder(s.Length);
         var space = false;
-        foreach (var r in n.EnumerateRunes())
+        foreach (var r in Normalize(s, NormalizationForm.FormC).EnumerateRunes())
         {
             var cat = Rune.GetUnicodeCategory(r);
             if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format || Rune.IsControl(r)
@@ -118,21 +125,43 @@ internal static class ThirdParty
             if (space)
                 sb.Append(' ');
             space = false;
-            if (!r.IsBmp)
-            {
-                sb.Append(Rune.ToLowerInvariant(r).ToString());
-                continue;
-            }
-            var c = (char)r.Value;
-            var k = UpperLookalike.IndexOf(c);
+            sb.Append(r.ToString());
+        }
+        // NFKC alone turns lunate sigma into a Greek sigma, so the skeleton also runs before it; capitals map by their own shape before lowering.
+        var t = Normalize(Skeleton(sb.ToString()), NormalizationForm.FormKC);
+        t = Lower(Skeleton(Lower(Skeleton(t))));
+        return t.Replace('i', 'l');
+    }
+
+    private static string Normalize(string s, NormalizationForm form)
+    {
+        try { return s.Normalize(form); }
+        catch (ArgumentException) { return s; }
+    }
+
+    // UTS #39 skeleton: NFD, every code point to its prototype, NFD again.
+    private static string Skeleton(string s)
+    {
+        var sb = new StringBuilder(s.Length + 8);
+        foreach (var r in Normalize(s, NormalizationForm.FormD).EnumerateRunes())
+            if (Confusables.TryMap(r.Value, out var proto))
+                sb.Append(proto);
+            else
+                sb.Append(r.ToString());
+        return Normalize(sb.ToString(), NormalizationForm.FormD);
+    }
+
+    private static string Lower(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        foreach (var r in s.EnumerateRunes())
+        {
+            var l = Rune.ToLowerInvariant(r);
+            var k = l.IsBmp ? SmallForm.IndexOf((char)l.Value) : -1;
             if (k >= 0)
-            {
-                sb.Append(UpperLatin[k]);
-                continue;
-            }
-            var l = char.ToLowerInvariant(c);
-            k = l == c ? LowerLookalike.IndexOf(c) : -1;
-            sb.Append(k >= 0 ? LowerLatin[k] : l);
+                sb.Append(SmallLatin[k]);
+            else
+                sb.Append(l.ToString());
         }
         return sb.ToString();
     }
@@ -234,6 +263,8 @@ internal static class ThirdParty
     /// <summary>Drops control and format characters (keeping newlines when lines is set), trims, and cuts to max UTF-16 units without splitting a pair.</summary>
     internal static string Clip(string s, int max, bool lines)
     {
+        if (max <= 0)
+            return "";
         var sb = new StringBuilder(Math.Min(s.Length, max + 2));
         foreach (var r in s.EnumerateRunes())
             if (lines && r.Value == '\n' || !Rune.IsControl(r) && Rune.GetUnicodeCategory(r) != UnicodeCategory.Format)

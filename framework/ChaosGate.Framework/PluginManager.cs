@@ -869,6 +869,7 @@ internal static partial class PluginManager
             e.StackWarned = false;
             e.TimeFirstDraw = _startTimes != null;
             Host.Log($"loaded {m.InternalName} {m.Version}");
+            SettingsCleanup.Forget(m.InternalName);
             SyncTextureSwapLater();
         }
         catch (Exception ex)

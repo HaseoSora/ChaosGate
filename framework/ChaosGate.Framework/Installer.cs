@@ -779,10 +779,12 @@ internal static unsafe partial class Installer
                     }
                     else
                     {
-                        var settingsGone = deleteSettings && SettingsCleanup.Queue(name);
-                        if (settingsGone)
-                            _settingsRecheck = (name, Environment.TickCount64 + 3000);
-                        Notifications.Add("Uninstalled", m.Name + (settingsGone ? ", settings deleted" : ", settings kept"));
+                        var queued = deleteSettings && SettingsCleanup.Queue(name, m.Name);
+                        if (queued)
+                            _settingsRecheck = (name, m.Name, Environment.TickCount64 + 3000);
+                        else
+                            SettingsCleanup.Forget(name);
+                        Notifications.Add("Uninstalled", m.Name + (queued ? ", settings will be deleted" : ", settings kept"));
                     }
                 }
                 else
@@ -1262,20 +1264,26 @@ internal static unsafe partial class Installer
     }
 
     // A plugin whose unload finished late may have saved its settings again.
-    private static (string Name, long Due)? _settingsRecheck;
+    private static (string Name, string Shown, long Due)? _settingsRecheck;
 
     private static readonly HashSet<string> _settingsDeferred = new(StringComparer.OrdinalIgnoreCase);
 
     private static void RecheckDeletedSettings()
     {
-        while (SettingsCleanup.Deferred.TryDequeue(out var name))
-            if (_settingsDeferred.Add(name))
-                Notifications.Add("Settings in use", $"{name}: settings are deleted at the next start");
+        while (SettingsCleanup.Results.TryDequeue(out var done))
+        {
+            if (done.Outcome != SettingsOutcome.InUse)
+                _settingsDeferred.Remove(done.Name);
+            if (done.Outcome == SettingsOutcome.InUse && _settingsDeferred.Add(done.Name))
+                Notifications.Add("Settings in use", $"{done.Shown}: settings are deleted at the next start");
+            else if (done.Outcome == SettingsOutcome.Failed)
+                Notifications.Add("Settings not deleted", $"{done.Shown}: the folder could not be deleted", NotifyKind.Error);
+        }
         if (_settingsRecheck is not { } r || Environment.TickCount64 < r.Due)
             return;
         _settingsRecheck = null;
         if (!PluginManager.Entries.TryGetValue(r.Name, out var e) || e.Installed == null)
-            SettingsCleanup.Queue(r.Name);
+            SettingsCleanup.Queue(r.Name, r.Shown);
     }
 
     // Win32 clipboard on a worker thread: opening it can wait on another program's window.

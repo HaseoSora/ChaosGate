@@ -403,6 +403,7 @@ internal static partial class PluginManager
             TreeCache.Remove(j.Target);
             if (ok)
             {
+                SettingsCleanup.Forget(j.Name);
                 if (j.Origin != null)
                     SaveOrigin(j.Origin);
                 // Files from anywhere but a third-party repository end the link to it.
