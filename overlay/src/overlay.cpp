@@ -773,6 +773,8 @@ bool g_splitLogged = false;
 void (*g_splitRun)(void*) = nullptr;
 void* g_splitCtx = nullptr;
 bool g_splitFired = false;
+// A plugin modal is the top modal this frame: no raise and no split, so what is drawn on top is what takes the click.
+bool g_pluginModal = false;
 
 bool SplitWanted()
 {
@@ -792,11 +794,14 @@ bool OwnWindow(ImGuiWindow* w)
 // Before ImGui::Render: own windows draw over the filter, so they also take the mouse first.
 void RaiseOwnWindows()
 {
+    g_pluginModal = false;
     if (g_ownWindows.empty() || !SplitWanted())
         return;
     // ImGui blocks hover outside a modal's stack, so an own window raised over a plugin's modal could not be clicked.
-    if (ImGuiWindow* modal = ImGui::GetTopMostPopupModal(); modal && !OwnWindow(modal))
+    if (ImGuiWindow* modal = ImGui::GetTopMostPopupModal(); modal && !OwnWindow(modal)) {
+        g_pluginModal = true;
         return;
+    }
     ImGuiContext& g = *GImGui;
     static ImVector<ImGuiWindow*> roots;
     roots.resize(0);
@@ -824,7 +829,7 @@ void PrepareSplit(ImDrawData* dd)
     const bool wanted = SplitWanted();
     if (!wanted)
         g_splitLogged = false;
-    if (!dd || !reset || g_ownWindows.empty() || !wanted)
+    if (!dd || !reset || g_ownWindows.empty() || !wanted || g_pluginModal)
         return;
     g_splitOwn.resize(0);
     for (ImGuiWindow* w : GImGui->Windows)
