@@ -12,6 +12,7 @@
 #include "imgui_internal.h"
 #include "imgui_impl_vulkan.h"
 #include "imgui_impl_win32.h"
+#include "clipboard.h"
 #include "codewrite.h"
 #include "crt.h"
 #include "graphics.h"
@@ -452,6 +453,7 @@ void CreateContextOnce()
     ReadClientInfo();
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    clipboard::Install();
     ImGuiIO& io = ImGui::GetIO();
     g_iniPath = ToUtf8(HomeDir() + L"\\overlay-imgui.ini");
     io.IniFilename = g_iniPath.c_str();
@@ -942,6 +944,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
 #endif
         RaiseOwnWindows();
         ImGui::Render();
+        clipboard::Tick(io.WantTextInput || GImGui->WantTextInputNextFrame == 1);
         ops.AfterRender();
         const int64_t platformStart = perf::Now();
         // Every frame, so switching outside windows on later finds the platform frame count current.
