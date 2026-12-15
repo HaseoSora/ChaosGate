@@ -3,6 +3,7 @@
 //  royale-geometry-functions, extracted from crt-royale
 //  crt-royale: A full-featured CRT shader, with cheese.
 //  GPL & Copyright (C) 2014 TroggleMonkey <trogglemonkey@gmx.com>
+//  Modified by ChaosGate 2026-12-15: NaN guard in hrg_sphere_uv_to_xyz and hrg_sphere_xyz_to_uv.
 
 
 ////////////////////////////  MACROS AND CONSTANTS  ////////////////////////////
