@@ -153,7 +153,8 @@ internal static partial class PluginSignature
     }
 
     /// <summary>A third-party repository or download address: https on the default port, any host, no user info.</summary>
-    public static bool ThirdPartyUrl(Uri u) => PlainHttps(u) && u.IdnHost.Length > 0;
+    // A trailing dot names the same host to HttpClient but slips past host comparisons.
+    public static bool ThirdPartyUrl(Uri u) => PlainHttps(u) && u.IdnHost.Length > 0 && !u.IdnHost.EndsWith('.');
 
     public static bool ThirdPartyUrl(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) && ThirdPartyUrl(u);
 
@@ -385,7 +386,7 @@ internal static partial class PluginSignature
     }
 
     // The plugin.json inside must name the same plugin, version, author and API level the signature covers.
-    public static string? CheckManifest(string dir, SignedPlugin p)
+    public static string? CheckManifest(string dir, SignedPlugin p, Func<string, string>? cleanAuthor = null)
     {
         var path = Path.Combine(dir, "plugin.json");
         if (!File.Exists(path))
@@ -393,7 +394,7 @@ internal static partial class PluginSignature
         using var doc = JsonDocument.Parse(File.ReadAllText(path), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
         string Str(string key) => Prop(doc.RootElement, key) is { ValueKind: JsonValueKind.String } v ? v.GetString() ?? "" : "";
         var level = Prop(doc.RootElement, "ApiLevel") is { ValueKind: JsonValueKind.Number } l && l.TryGetInt32(out var lv) ? lv : 1;
-        if (Str("InternalName") != p.InternalName || Str("Version") != p.Version || Str("Author") != p.Author || level != p.ApiLevel)
+        if (Str("InternalName") != p.InternalName || Str("Version") != p.Version || (cleanAuthor?.Invoke(Str("Author")) ?? Str("Author")) != p.Author || level != p.ApiLevel)
             return "plugin.json does not match the signed entry";
         var clients = Prop(doc.RootElement, "Clients") is { ValueKind: JsonValueKind.Array } arr
             ? arr.EnumerateArray().Select(c => c.ValueKind == JsonValueKind.String ? c.GetString() ?? "" : "?").ToArray()
@@ -408,6 +409,19 @@ internal static partial class PluginSignature
 
     public static bool SameClients(IEnumerable<string> a, IEnumerable<string> b) =>
         a.Select(SignedLists.NormalizeClient).Order(StringComparer.Ordinal).SequenceEqual(b.Select(SignedLists.NormalizeClient).Order(StringComparer.Ordinal));
+
+    /// <summary>The Name in plugin.json, "" when absent; null when it is not a string or any top-level key repeats in any case.</summary>
+    // CheckManifest reads the first of repeated keys and the plugin loader the last, so a repeat could install under another name.
+    public static string? ManifestName(string dir)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dir, "plugin.json")), new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            return null;
+        var props = doc.RootElement.EnumerateObject().ToList();
+        if (props.Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != props.Count)
+            return null;
+        return Prop(doc.RootElement, "Name") is not { } v ? "" : v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    }
 
     private static JsonElement? Prop(JsonElement obj, string name)
     {

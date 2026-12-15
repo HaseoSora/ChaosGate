@@ -30,7 +30,7 @@ internal static partial class Installer
         if (official)
             return;
         Ui.SameLine(0, 6 * Z);
-        var third = e.Installed != null ? e.InstalledThirdPartyRepo : e.OfferIsThirdParty ? e.ThirdParty!.RepoName : null;
+        var third = e.Installed != null ? e.InstalledThirdPartyRepo : e.OfferIsThirdParty ? e.ThirdParty!.Host : null;
         if (third != null)
         {
             Widgets.Badge("THIRD-PARTY", T.Warn);

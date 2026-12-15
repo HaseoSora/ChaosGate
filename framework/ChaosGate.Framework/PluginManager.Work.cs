@@ -9,7 +9,7 @@ internal static partial class PluginManager
 
     private sealed class CopyJob
     {
-        public required string Name, Version, Source, Staging, Target;
+        public required string Name, Shown, Version, Source, Staging, Target;
         public required PluginEntry Entry;
         public string? ExpectTree, Cleanup;
         // Saved only once the files are in, so a failed copy keeps the previous record.
@@ -237,6 +237,7 @@ internal static partial class PluginManager
         var job = new CopyJob
         {
             Name = source.InternalName,
+            Shown = source.Name,
             Version = source.Version,
             Entry = e,
             Source = source.Directory,
@@ -326,7 +327,7 @@ internal static partial class PluginManager
                 else
                     j.Error = "the copied files changed before install";
             }
-            if (!j.TreeMismatch && j.Error == null && j.Third != null && ThirdPartyInstallRefusal(e, j.Third) is { } refused)
+            if (!j.TreeMismatch && j.Error == null && j.Third != null && ThirdPartyInstallRefusal(e, j.Third, j.Shown) is { } refused)
             {
                 Host.Log($"{j.Name} {j.Version}: not installed from {j.Third.RepoUrl}: {refused}");
                 e.InstallError = "Not installed: " + refused + ".";

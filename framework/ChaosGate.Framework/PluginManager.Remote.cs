@@ -202,6 +202,8 @@ internal static partial class PluginManager
         if (!RemoteActive)
         {
             SyncHolds();
+            if (ThirdPartyWaiting)
+                Rescan();
             return;
         }
         Rescan();
@@ -523,6 +525,13 @@ internal static partial class PluginManager
                 e.InstallError = "Not installed: plugin.json could not be read";
                 return;
             }
+            // The folder and record follow m, so it must be the entry that was checked.
+            if (m.InternalName != name || m.Version != d.Entry.Version)
+            {
+                e.InstallError = "Not installed: plugin.json does not match the list entry";
+                Host.Log($"{name} {d.Entry.Version}: not installed, plugin.json names {m.InternalName} {m.Version}");
+                return;
+            }
             // An update that finishes after an uninstall, or after a newer copy arrived, is dropped.
             if (e.Installed == null ? !d.Enable : e.Installed.ParsedVersion >= m.ParsedVersion)
                 return;
@@ -532,7 +541,7 @@ internal static partial class PluginManager
                 Host.Log($"{m.InternalName} {m.Version}: not installed, revoked: {revoked.Reason}");
                 return;
             }
-            if (d.Third != null && ThirdPartyInstallRefusal(e, d.Third) is { } refused)
+            if (d.Third != null && ThirdPartyInstallRefusal(e, d.Third, m.Name) is { } refused)
             {
                 e.InstallError = "Not installed: " + refused + ".";
                 Host.Log($"{m.InternalName} {m.Version}: not installed from {d.Third.RepoUrl}: {refused}");
