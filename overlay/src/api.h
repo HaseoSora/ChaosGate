@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 26;
+constexpr uint32_t kApiVersion = 28;
 #else
-constexpr uint32_t kApiVersion = 25;
+constexpr uint32_t kApiVersion = 27;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -45,10 +45,18 @@ struct CrtState {
     float controls[14];
     Vec2 picturePos, pictureSize;
 };
-// Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast; resolution 0 512x448, 1 1024x896, 2 the picture's own size.
+// Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast, 3 a .slangp preset; resolution 0 512x448,
+// 1 1024x896, 2 the picture's own size. A 40-byte struct (API level 17) stops after saturation. For kind 3: the preset's
+// path, the librashader folder (required) and parameter overrides "name=value;..." (UTF-8, copied during
+// the call), and the area it draws: 0 the picture, 1 the whole window. overlay (every kind): 0 draws the filter before
+// the overlay's windows, over the game's picture only; 1 after them, over both.
 struct PostFilterParams {
     uint32_t kind, resolution;
     float thickness, scanline, mask, curvature, sharpness, corners, gain, saturation;
+    const char* preset;
+    const char* library;
+    uint32_t area, overlay;
+    const char* params;
 };
 
 struct StyleParams {
@@ -281,6 +289,10 @@ struct NativeApi {
 
     // texStreamOpen with TexStreamRow2 rows; BC art is decoded to RGBA8 on the pack worker.
     uint32_t (*texStreamOpen2)(const char* path, const TexStreamRow2* rows, uint32_t count, uint32_t maxScale);
+
+    // The preset's state, 0 idle, 1 loading, 2 ready, 3 failed, with the line to show in out (empty when none).
+    // postFilterStatus is 6 while it is prepared.
+    uint8_t (*postFilterMessage)(char* out, uint32_t size);
 };
 
 // Filled in by the framework's Initialize.

@@ -407,15 +407,18 @@ uint8_t CrtState_(CrtState* out, uint32_t size)
     memcpy(out, &a, size < sizeof(a) ? size : sizeof(a));
     return s.available;
 }
-static_assert(sizeof(PostFilterParams) == 40 && sizeof(PostFilterParams) == sizeof(post::Params));
+static_assert(sizeof(PostFilterParams) == 72 && offsetof(PostFilterParams, preset) == 40 && offsetof(PostFilterParams, overlay) == 60 &&
+              offsetof(PostFilterParams, params) == 64);
 void PostFilterSet(const PostFilterParams* p, uint32_t size)
 {
     PostFilterParams a{};
     if (p)
         memcpy(&a, p, size < sizeof(a) ? size : sizeof(a));
-    post::Set({a.kind, a.resolution, a.thickness, a.scanline, a.mask, a.curvature, a.sharpness, a.corners, a.gain, a.saturation});
+    post::Set({a.kind, a.resolution, a.thickness, a.scanline, a.mask, a.curvature, a.sharpness, a.corners, a.gain, a.saturation, a.area, a.overlay},
+              a.preset, a.library, a.params);
 }
 uint8_t PostFilterStatus() { return post::Status(); }
+uint8_t PostFilterMessage(char* out, uint32_t size) { return post::PresetMessage(out, size); }
 
 // ImGui's fringe points outward only for clockwise screen order (positive shoelace area with y down).
 void DrawPolygon(int32_t l, const Vec2* p, int32_t n, Vec4 col)
@@ -576,6 +579,7 @@ const NativeApi kTable = {
     CrtState_, PostFilterSet, PostFilterStatus,
     codewrite::CaveAt, codewrite::CaveWrite,
     TexStreamOpen2,
+    PostFilterMessage,
 };
 
 } // namespace
