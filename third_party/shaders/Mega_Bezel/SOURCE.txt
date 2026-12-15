@@ -1,4 +1,6 @@
-Mega Bezel Reflection Shader V1.17.1_2024-04-14 by HyperspaceMadness, unmodified.
+Mega Bezel Reflection Shader V1.17.1_2024-04-14 by HyperspaceMadness.
+Modified by ChaosGate on 2026-12-15: shaders/base/common/royale-geometry-functions.inc (guard against NaN in
+hrg_sphere_uv_to_xyz and hrg_sphere_xyz_to_uv, which broke 3D 1 curvature on Vulkan). Every other file is unmodified.
 Source: https://github.com/HyperspaceMadness/Mega_Bezel
 Release: https://github.com/HyperspaceMadness/Mega_Bezel/releases/tag/Mega_Bezel_V1.17.1_2024-04-14
 File: Mega_Bezel_V1.17.1_2024-04-14.zip, 14730259 bytes,
