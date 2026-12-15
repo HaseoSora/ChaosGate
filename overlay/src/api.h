@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 28;
+constexpr uint32_t kApiVersion = 30;
 #else
-constexpr uint32_t kApiVersion = 27;
+constexpr uint32_t kApiVersion = 29;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -293,6 +293,8 @@ struct NativeApi {
     // The preset's state, 0 idle, 1 loading, 2 ready, 3 failed, with the line to show in out (empty when none).
     // postFilterStatus is 6 while it is prepared.
     uint8_t (*postFilterMessage)(char* out, uint32_t size);
+    // After Begin: the framework's own window, drawn above a post filter that covers plugin windows.
+    void (*uiOwnWindow)();
 };
 
 // Filled in by the framework's Initialize.

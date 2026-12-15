@@ -106,7 +106,7 @@ internal static unsafe partial class Installer
         Ui.PushStyleColor(StyleColor.WindowBg, Clear);
         Ui.PushStyleColor(BorderColor, Clear);
         Ui.PushStyleColor(ResizeGripColor, Clear);
-        var shown = Ui.Begin("ChaosGate###chaosgate-installer", ref open, WindowFlags.NoTitleBar | WindowFlags.NoCollapse | WindowFlags.NoScrollbar);
+        var shown = Ui.BeginOwn("ChaosGate###chaosgate-installer", ref open, WindowFlags.NoTitleBar | WindowFlags.NoCollapse | WindowFlags.NoScrollbar);
         Ui.PopStyleColor(3);
         if (shown)
         {
@@ -190,7 +190,7 @@ internal static unsafe partial class Installer
         Ui.PushStyleColor(StyleColor.WindowBg, Clear);
         Ui.PushStyleColor(BorderColor, Clear);
         Ui.PushStyleVar(WindowMinSize, Vector2.One);
-        var shown = Ui.Begin("ChaosGate###chaosgate-installer-bar", ref open,
+        var shown = Ui.BeginOwn("ChaosGate###chaosgate-installer-bar", ref open,
             WindowFlags.NoTitleBar | WindowFlags.NoCollapse | WindowFlags.NoScrollbar | WindowFlags.NoResize | WindowFlags.NoSavedSettings);
         Ui.PopStyleVar();
         Ui.PopStyleColor(2);

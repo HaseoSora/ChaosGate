@@ -184,6 +184,7 @@ internal unsafe struct NativeApi
 
     public delegate* unmanaged<byte*, StreamedTexture*, uint, uint, uint> TexStreamOpen2;
     public delegate* unmanaged<byte*, uint, byte> PostFilterMessage;
+    public delegate* unmanaged<void> UiOwnWindow;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -262,9 +263,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 28;
+    public const uint ApiVersion = 30;
 #else
-    public const uint ApiVersion = 27;
+    public const uint ApiVersion = 29;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;

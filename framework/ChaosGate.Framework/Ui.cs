@@ -169,6 +169,21 @@ public static unsafe class Ui
         return r;
     }
 
+    // ChaosGate's own windows stay above a post filter that covers plugin windows.
+    internal static bool BeginOwn(string name, WindowFlags flags = WindowFlags.None)
+    {
+        var r = Begin(name, flags);
+        A->UiOwnWindow();
+        return r;
+    }
+
+    internal static bool BeginOwn(string name, ref bool open, WindowFlags flags = WindowFlags.None)
+    {
+        var r = Begin(name, ref open, flags);
+        A->UiOwnWindow();
+        return r;
+    }
+
     public static void End()
     {
         if (_windows <= _windowFloor)

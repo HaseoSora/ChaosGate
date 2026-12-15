@@ -419,6 +419,7 @@ void PostFilterSet(const PostFilterParams* p, uint32_t size)
 }
 uint8_t PostFilterStatus() { return post::Status(); }
 uint8_t PostFilterMessage(char* out, uint32_t size) { return post::PresetMessage(out, size); }
+void UiOwnWindow() { overlay::MarkOwnWindow(); }
 
 // ImGui's fringe points outward only for clockwise screen order (positive shoelace area with y down).
 void DrawPolygon(int32_t l, const Vec2* p, int32_t n, Vec4 col)
@@ -580,6 +581,7 @@ const NativeApi kTable = {
     codewrite::CaveAt, codewrite::CaveWrite,
     TexStreamOpen2,
     PostFilterMessage,
+    UiOwnWindow,
 };
 
 } // namespace
