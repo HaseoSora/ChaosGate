@@ -356,7 +356,8 @@ struct Cand {
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     // mixed: touched on more than one queue, so copy-queue decay may apply.
-    bool known = false, mixed = false, reading = false;
+    // evicted: named in an Evict call and not made resident since.
+    bool known = false, mixed = false, reading = false, evicted = false;
     const ID3D12CommandQueue* queue = nullptr;
     // writes: copies into it recorded; pending: of those, not executed yet.
     uint32_t writes = 0, pending = 0, readAt = UINT32_MAX;
@@ -390,6 +391,9 @@ std::atomic<uint32_t> g_relFast{0}, g_marking{0};
 std::atomic<bool> g_lateOk{false};
 // Set once the game makes a texture with an initial layout (enhanced barriers), whose layouts ResourceBarrier does not show.
 std::atomic<bool> g_lateRefused{false};
+// Heaps the game evicted and has not made resident again, under g_candLock; their placed textures are not touched.
+auto& g_evictedHeaps = *new std::vector<ID3D12Pageable*>;
+std::atomic<uint32_t> g_heapsEvicted{0};
 // Held while the layer checks that textures are alive and marks them busy: releases already past the lock-free check
 // finish first, later ones see g_releasing and g_busy.
 struct MarkScope {
@@ -3575,7 +3579,7 @@ void LateRecord(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64
                 continue;
             }
             Cand& c = it->second;
-            if (!c.known || c.mixed || c.queue != q || c.pending ||
+            if (!c.known || c.mixed || c.queue != q || c.pending || c.evicted || g_heapsEvicted.load(std::memory_order_relaxed) ||
                 std::find(g_releasing.begin(), g_releasing.end(), want.res) != g_releasing.end()) {
                 if (++want.waits >= kMaxLateWaits)
                     g_lateQueue.erase(g_lateQueue.begin() + n);
@@ -3806,6 +3810,8 @@ void LateFree()
 // states the earlier executes left.
 void Late(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t done)
 {
+    if (g_lateRefused.load())
+        g_lateQueue.clear();
     if (g_lateValue && !g_lateJob && done >= g_lateValue) {
         LateStartHash();
         if (!g_lateJob)
@@ -3819,9 +3825,7 @@ void Late(ID3D12CommandQueue* q, ExecuteFn orig, ID3D12Device* dev, uint64_t don
         const uint64_t gen = g_regGen.load();
         if (g_lateGen.load() != gen) {
             g_lateGen = gen;
-            if (g_lateRefused.load())
-                g_lateQueue.clear();
-            else
+            if (!g_lateRefused.load())
                 LatePlan();
         }
         if (!g_lateQueue.empty())
@@ -3865,6 +3869,8 @@ void LateDropDevice()
     g_recs.clear();
     g_recListCount = 0;
     g_cands.clear();
+    g_evictedHeaps.clear();
+    g_heapsEvicted = 0;
     g_candCount = 0;
 }
 
@@ -3991,7 +3997,8 @@ void PlaceWrites(ID3D12CommandQueue* q, std::vector<Write>& work, std::vector<ID
                 continue;
             }
             const Cand& c = it->second;
-            if (!c.known || c.mixed || c.pending || c.queue != q || g_lateRefused.load(std::memory_order_relaxed) ||
+            if (!c.known || c.mixed || c.pending || c.evicted || c.queue != q || g_heapsEvicted.load(std::memory_order_relaxed) ||
+                g_lateRefused.load(std::memory_order_relaxed) ||
                 std::find(g_releasing.begin(), g_releasing.end(), w.game) != g_releasing.end()) {
                 fate[i] = 1;
                 continue;
@@ -4390,9 +4397,13 @@ using ReleaseFn = ULONG(STDMETHODCALLTYPE*)(IUnknown*);
 constexpr int kVtReset = 10;          // ID3D12GraphicsCommandList::Reset
 constexpr int kVtBarrier = 26;        // ID3D12GraphicsCommandList::ResourceBarrier
 constexpr int kVtCopyResource = 17;   // ID3D12GraphicsCommandList::CopyResource
+constexpr int kVtMakeResident = 34;   // ID3D12Device::MakeResident
+constexpr int kVtEvict = 35;          // ID3D12Device::Evict
 constexpr int kVtCreateList = 12;     // ID3D12Device::CreateCommandList
 constexpr int kVtRelease = 2;         // IUnknown::Release
-VSlot g_bar, g_reset, g_mkList, g_copyRes;
+VSlot g_bar, g_reset, g_mkList, g_copyRes, g_resident, g_evict, g_bar7;
+constexpr int kVtBarrier7 = 80;       // ID3D12GraphicsCommandList7::Barrier
+using ResidencyFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, ID3D12Pageable* const*);
 using CopyResourceFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*);
 
 // Resource vtables whose Release goes through HkRelease, patched at the first candidate of each.
@@ -4461,7 +4472,8 @@ ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
 #ifdef CG_TEST
     g_relSlow++;
 #endif
-    if (g_failed.load(std::memory_order_relaxed) || !Take(&g_relLock))
+    // Also after a fault: layer reads and writes already submitted still need their wait.
+    if (!Take(&g_relLock))
         return CG_REL_ORIG(orig(u));
     auto* res = static_cast<ID3D12Resource*>(u);
     uint64_t wait = 0;
@@ -4470,8 +4482,17 @@ ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
             wait = std::max(wait, b.second);
     // g_fence lives while g_busy lists work: the device drop clears g_busy under g_relLock first.
     ID3D12Fence* f = wait && g_fence && g_fence->GetCompletedValue() < wait ? g_fence : nullptr;
-    if (f)
+    if (f) {
+        // Only the last reference waits. Under g_relLock, so two releases of a busy texture cannot both see another
+        // reference left: AddRef, then the caller's Release tells how many others hold it.
+        u->AddRef();
+        if (CG_REL_ORIG(orig(u)) > 1) {
+            const ULONG left = CG_REL_ORIG(orig(u));
+            ReleaseSRWLockExclusive(&g_relLock);
+            return left;
+        }
         f->AddRef();
+    }
     bool listed = true;
     try {
         g_releasing.push_back(res);
@@ -4480,14 +4501,6 @@ ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
     }
     ReleaseSRWLockExclusive(&g_relLock);
     bool keep = false;
-    if (f) {
-        // Only the last reference waits: AddRef then the caller's Release tells how many others are left.
-        u->AddRef();
-        if (CG_REL_ORIG(orig(u)) > 1) {
-            f->Release();
-            f = nullptr;
-        }
-    }
     if (f) {
         HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         bool done = ev && SUCCEEDED(f->SetEventOnCompletion(wait, ev)) && WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0;
@@ -4767,10 +4780,81 @@ void STDMETHODCALLTYPE HkCopyResource(ID3D12GraphicsCommandList* list, ID3D12Res
     Run("CopyResource", [&] { NoteCopyResource(list, dst, src); });
 }
 
+// Evict and MakeResident of candidates, and of heaps, whose placed textures are not known.
+void NoteResidency(UINT n, ID3D12Pageable* const* objs, bool evict)
+{
+    Excl cl(&g_candLock);
+    for (UINT i = 0; i < n; ++i) {
+        ID3D12Pageable* o = objs[i];
+        if (!o)
+            continue;
+        auto it = g_cands.find(reinterpret_cast<ID3D12Resource*>(o));
+        if (it != g_cands.end()) {
+            it->second.evicted = evict;
+            if (evict)
+                it->second.known = false;
+            continue;
+        }
+        ID3D12Heap* heap = nullptr;
+        if (FAILED(o->QueryInterface(IID_PPV_ARGS(&heap))) || !heap)
+            continue;
+        heap->Release();
+        auto h = std::find(g_evictedHeaps.begin(), g_evictedHeaps.end(), o);
+        if (evict && h == g_evictedHeaps.end()) {
+            try {
+                g_evictedHeaps.push_back(o);
+            } catch (...) {
+            }
+            for (auto& kv : g_cands)
+                kv.second.known = false;
+        } else if (!evict && h != g_evictedHeaps.end()) {
+            *h = g_evictedHeaps.back();
+            g_evictedHeaps.pop_back();
+        }
+        g_heapsEvicted = (uint32_t)g_evictedHeaps.size();
+    }
+}
+
+void RefuseLate(const char* why);
+
+using Barrier7Fn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList7*, UINT32, const D3D12_BARRIER_GROUP*);
+
+void STDMETHODCALLTYPE HkBarrier7(ID3D12GraphicsCommandList7* list, UINT32 n, const D3D12_BARRIER_GROUP* g)
+{
+    ((Barrier7Fn)g_bar7.orig)(list, n, g);
+    if (n && !t_layer)
+        RefuseLate("enhanced barriers");
+}
+
+HRESULT STDMETHODCALLTYPE HkMakeResident(ID3D12Device* dev, UINT n, ID3D12Pageable* const* objs)
+{
+    const HRESULT hr = ((ResidencyFn)g_resident.orig)(dev, n, objs);
+    if (SUCCEEDED(hr) && n && objs && (g_candCount.load(std::memory_order_relaxed) || g_heapsEvicted.load(std::memory_order_relaxed)))
+        Run("MakeResident", [&] { NoteResidency(n, objs, false); });
+    return hr;
+}
+
+// Recorded before the call: once Evict returns the GPU may no longer touch them.
+HRESULT STDMETHODCALLTYPE HkEvict(ID3D12Device* dev, UINT n, ID3D12Pageable* const* objs)
+{
+    if (n && objs && g_candCount.load(std::memory_order_relaxed))
+        Run("Evict", [&] { NoteResidency(n, objs, true); });
+    return ((ResidencyFn)g_evict.orig)(dev, n, objs);
+}
+
 void STDMETHODCALLTYPE HkBarrier(ID3D12GraphicsCommandList* list, UINT n, const D3D12_RESOURCE_BARRIER* b)
 {
     ((BarrierFn)g_bar.orig)(list, n, b);
-    if (!n || !b || t_layer || !g_candCount.load(std::memory_order_relaxed) || g_failed.load(std::memory_order_relaxed))
+    if (!n || !b || t_layer || g_failed.load(std::memory_order_relaxed))
+        return;
+    // Aliased memory can change a texture's content and state without a barrier on it.
+    if (!g_lateRefused.load(std::memory_order_relaxed))
+        for (UINT i = 0; i < n; ++i)
+            if (b[i].Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                RefuseLate("aliasing barriers");
+                break;
+            }
+    if (!g_candCount.load(std::memory_order_relaxed))
         return;
     Run("ResourceBarrier", [&] { NoteBarriers(list, n, b); });
 }
@@ -4826,12 +4910,18 @@ std::atomic<uint32_t> g_otherCreates[5];
 constexpr const char* kCreateName[5] = {"CreateCommittedResource1", "CreateCommittedResource2", "CreatePlacedResource1",
                                         "CreateCommittedResource3", "CreatePlacedResource2"};
 
+void RefuseLate(const char* why)
+{
+    if (g_lateOk.load() && !g_lateRefused.exchange(true))
+        Log("texswap: the game uses %s; the late swap search is off for the session", why);
+}
+
 void NoteCreate(int which, D3D12_RESOURCE_DIMENSION dim, uint64_t w, uint32_t h, DXGI_FORMAT f, HRESULT hr)
 {
     if (dim == D3D12_RESOURCE_DIMENSION_BUFFER || FAILED(hr))
         return;
-    if ((which == 3 || which == 4) && g_lateOk.load() && !g_lateRefused.exchange(true))
-        Log("texswap: the game makes textures with enhanced barrier layouts; the late swap search is off for the session");
+    if (which == 3 || which == 4)
+        RefuseLate("textures with enhanced barrier layouts");
     const uint32_t n = g_otherCreates[which].fetch_add(1, std::memory_order_relaxed);
     if (n < 4 || n == 64 || n == 1024)
         Log("texswap: texture %llux%u fmt=%d made through %s (%u so far); uploads into it are still checked at the copy",
@@ -4926,9 +5016,16 @@ bool InstallLocked(ID3D12Device* dev)
     ID3D12CommandAllocator* alloc = nullptr;
     ID3D12GraphicsCommandList* list = nullptr;
     void** listVt = nullptr;
+    void** list7Vt = nullptr;
     if (SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
-        SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))))
+        SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list)))) {
         listVt = *reinterpret_cast<void***>(list);
+        ID3D12GraphicsCommandList7* l7 = nullptr;
+        if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&l7))) && l7) {
+            list7Vt = *reinterpret_cast<void***>(l7);
+            l7->Release();
+        }
+    }
     if (list)
         list->Release();
     if (alloc)
@@ -4951,10 +5048,16 @@ bool InstallLocked(ID3D12Device* dev)
         const bool reset = Patch(g_reset, &listVt[kVtReset], (void*)&HkReset);
         const bool mk = Patch(g_mkList, &devVt[kVtCreateList], (void*)&HkCreateList);
         const bool cr = Patch(g_copyRes, &listVt[kVtCopyResource], (void*)&HkCopyResource);
-        g_lateOk = bar && reset && mk && cr;
+        const bool res = Patch(g_resident, &devVt[kVtMakeResident], (void*)&HkMakeResident);
+        const bool ev = Patch(g_evict, &devVt[kVtEvict], (void*)&HkEvict);
+        // Without the interface the game cannot call Barrier.
+        const bool b7 = !list7Vt || Patch(g_bar7, &list7Vt[kVtBarrier7], (void*)&HkBarrier7);
+        g_lateOk = bar && reset && mk && cr && res && ev && b7;
         if (!g_lateOk)
-            Log("texswap: late swap search off on DX12 (ResourceBarrier %s, Reset %s, CreateCommandList %s, CopyResource %s)",
-                bar ? "ok" : "FAILED", reset ? "ok" : "FAILED", mk ? "ok" : "FAILED", cr ? "ok" : "FAILED");
+            Log("texswap: late swap search off on DX12 (ResourceBarrier %s, Reset %s, CreateCommandList %s, CopyResource %s, "
+                "MakeResident %s, Evict %s, Barrier %s)",
+                bar ? "ok" : "FAILED", reset ? "ok" : "FAILED", mk ? "ok" : "FAILED", cr ? "ok" : "FAILED", res ? "ok" : "FAILED",
+                ev ? "ok" : "FAILED", b7 ? "ok" : "FAILED");
     }
     const char* c1 = PatchVia<ID3D12Device4>(dev, g_cc1, kVtCreateCommitted1, (void*)&HkCommitted1);
     const char* c2 = PatchVia<ID3D12Device8>(dev, g_cc2, kVtCreateCommitted2, (void*)&HkCommitted2);
