@@ -661,6 +661,20 @@ bool EnsureBackend(DXGI_FORMAT fmt)
     return true;
 }
 
+struct PostSplit {
+    const ::cg::post::dx12::Target* pt;
+    ID3D12Resource* bb;
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+    int slot;
+};
+
+// Record leaves the back buffer as a bound render target; the backend's reset callback restores its own state.
+void RunPostSplit(void* p)
+{
+    const PostSplit& c = *static_cast<const PostSplit*>(p);
+    ::cg::post::dx12::Record(*c.pt, g_gpu.list, c.bb, c.rtv, c.slot);
+}
+
 // Render lock held, ImGui lock not held; the draw data stays valid until the next frame.
 bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
 {
@@ -715,8 +729,12 @@ bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
     const bool postOver = ::cg::post::Current().p.overlay != 0;
     if (!postOver)
         ::cg::post::dx12::Record(pt, g_gpu.list, bb, rtv, slot);
-    ImGui_ImplDX12_RenderDrawData(dd, g_gpu.list);
+    PostSplit split{&pt, bb, rtv, slot};
     if (postOver)
+        overlay::BeginPostSplit(&RunPostSplit, &split);
+    ImGui_ImplDX12_RenderDrawData(dd, g_gpu.list);
+    const bool splitDone = postOver && overlay::EndPostSplit();
+    if (postOver && !splitDone)
         ::cg::post::dx12::Record(pt, g_gpu.list, bb, rtv, slot);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;

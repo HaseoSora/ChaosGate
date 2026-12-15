@@ -28,6 +28,14 @@ struct FrameTarget {
 VkSemaphore RenderFrame(const FrameTarget& target, const std::function<VkSemaphore(ImDrawData*)>& submit);
 void OnDeviceDestroyed(void* deviceKey);
 bool Disabled();
+// ImGui lock held, after Begin. The current window and the windows opened from it stay above a post filter that covers
+// plugin windows.
+void MarkOwnWindow();
+// Render lock held, around this frame's RenderDrawData. When the frame puts the post filter between plugin windows and
+// ChaosGate's own, run is called once at that point and must leave the backend's render target as it found it.
+void BeginPostSplit(void (*run)(void*), void* ctx);
+// Whether run was called; when not, the caller draws the filter after the windows.
+bool EndPostSplit();
 // log false: the caller may be inside Log (a fault there leaves its lock taken).
 void Disable(const char* why, bool log = true);
 
