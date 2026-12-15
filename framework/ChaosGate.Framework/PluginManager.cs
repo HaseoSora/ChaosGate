@@ -226,6 +226,7 @@ internal sealed class PluginEntry
 
     public string? InstallError;
     public bool SettingsOpen;
+    public float SettingsWidth;
     public double DrawMs;
     public bool StackWarned;
     // Perf counters for the current minute.
