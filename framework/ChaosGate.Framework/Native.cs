@@ -177,7 +177,7 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<int, void> UiSetWindowLayer;
 
     // Take the overlay's code-write lock.
-    public delegate* unmanaged<byte*, uint, byte, ulong> CaveAt;
+    public delegate* unmanaged<byte*, uint, byte, uint*, ulong> CaveAt;
     public delegate* unmanaged<byte*, ulong, uint, byte*, uint, byte> CaveWrite;
 }
 

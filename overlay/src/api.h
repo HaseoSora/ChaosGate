@@ -264,9 +264,10 @@ struct NativeApi {
     void (*uiSetWindowLayer)(int32_t layer);
 
     // v22: code caves (codewrite.h), executable blocks near the client image reached by a jmp from a code patch. caveAt
-    // gives the address to build for; caveWrite writes the block once (0 done or already the same bytes, 1 other bytes
-    // there, 2 VirtualProtect failed, 3 refused). Blocks are never freed or rewritten.
-    uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh);
+    // gives the address to build for, or 0 with *reason 1 bad key or capacity, 2 no memory near the image, 3 arena full,
+    // 4 too many blocks. caveWrite writes the block once: 0 done or already the same bytes, 1 other bytes there,
+    // 2 VirtualProtect failed, 3 refused, 4 written but the page stayed writable (do not use). Blocks are never freed.
+    uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason);
     uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
 };
 
