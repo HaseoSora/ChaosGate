@@ -11,6 +11,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -282,6 +283,22 @@ struct Fill {
 
 // Lock order: d->opLock, g_regLock, g_textLock, g_devLock, d->resLock, d->lock, g_logLock. The texture pack cache and
 // queue locks are leaves under g_regLock.
+// A finished read-back being hashed on its own thread.
+struct LateJob {
+    struct Span {
+        VkDeviceSize off;
+        uint32_t w, h;
+        bool ok = false;
+        uint64_t exact = 0, mask = 0;
+        long long us = 0;
+        size_t at = 0;
+    };
+    std::vector<Span> spans;
+    const uint8_t* map = nullptr;
+    std::vector<uint8_t> px;
+    std::atomic<bool> done{false};
+};
+
 struct Dev {
     VkDevice device = VK_NULL_HANDLE;
     VkDeviceSize atom = 1;
@@ -391,9 +408,11 @@ struct Dev {
     Staging lateBuf;
     uint8_t* lateMap = nullptr;
     bool lateCoherent = true;
+    size_t lateBufBytes = 0;
     // Registry generation the queue was built for; set while a queue or a read is pending.
     std::atomic<uint64_t> lateGen{0};
     std::atomic<bool> lateBusy{false};
+    std::shared_ptr<LateJob> lateJob;
 };
 
 std::mutex g_devLock;
@@ -3863,6 +3882,15 @@ const char* MakeReadback(Dev* d, VkDeviceSize bytes, Staging* out, uint8_t** map
     return nullptr;
 }
 
+// Called with d->opLock held, with no read or hash job using the buffer.
+void LateDropBuffer(Dev* d)
+{
+    FreeStaging(d, d->lateBuf);
+    d->lateBuf = Staging{};
+    d->lateMap = nullptr;
+    d->lateBufBytes = 0;
+}
+
 void LateNote(const char* why) { HdNote("late swap search skipped a texture:", why, 0, 0); }
 
 // Called with d->opLock held. Images of the sizes of enabled keys that no live image matches yet. An image whose hashes
@@ -3962,7 +3990,14 @@ void LateRecord(Dev* d, VkQueue queue)
                 ii->second.lateReading = false;
         }
     };
-    const char* why = MakeReadback(d, bytes, &d->lateBuf, &d->lateMap, &d->lateCoherent);
+    const char* why = nullptr;
+    if (d->lateBuf.buf && d->lateBufBytes < bytes)
+        LateDropBuffer(d);
+    if (!d->lateBuf.buf) {
+        const size_t want = std::max(bytes, kLateBytesPerPass);
+        why = MakeReadback(d, want, &d->lateBuf, &d->lateMap, &d->lateCoherent);
+        d->lateBufBytes = why ? 0 : want;
+    }
     VkCommandPool pool = why ? VK_NULL_HANDLE : PoolFor(d, family);
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
@@ -4057,9 +4092,7 @@ void LateRecord(Dev* d, VkQueue queue)
             d->FreeCommandBuffers(d->device, pool, 1, &cmd);
         if (fence)
             d->DestroyFence(d->device, fence, nullptr);
-        FreeStaging(d, d->lateBuf);
-        d->lateBuf = Staging{};
-        d->lateMap = nullptr;
+        LateDropBuffer(d);
         unmark();
         LateNote(why);
         return;
@@ -4070,61 +4103,103 @@ void LateRecord(Dev* d, VkQueue queue)
     d->lateFence = fence;
 }
 
-// Called with d->opLock held. False while the read is in flight. Hashes what was read; an image an enabled entry names
-// becomes a live image holding these pixels, and the next Pump writes the art into it.
-bool LateFinish(Dev* d)
+// Hashes a finished read off the game's threads; the read-back buffer stays mapped until done is set.
+void LateHash(LateJob* j)
 {
-    const VkResult fr = d->GetFenceStatus(d->device, d->lateFence);
-    if (fr == VK_NOT_READY)
-        return false;
-    if (fr == VK_SUCCESS && !d->lateCoherent) {
+    try {
+        size_t total = 0;
+        for (const LateJob::Span& s : j->spans)
+            total += size_t(s.w) * s.h * 4;
+        j->px.resize(total);
+        size_t at = 0;
+        for (LateJob::Span& s : j->spans) {
+            const size_t rowBytes = size_t(s.w) * 4, bytes = rowBytes * s.h;
+            const int64_t t0 = perf::Now();
+            s.ok = safemem::CopyRows(j->px.data() + at, j->map + s.off, s.h, rowBytes, rowBytes, rowBytes);
+            if (s.ok) {
+                uint64_t prefix = 0;
+                HashCopy(j->px.data() + at, bytes, 0, true, &s.exact, &s.mask, &prefix);
+            }
+            s.us = (long long)perf::Us(t0, perf::Now());
+            s.at = at;
+            at += bytes;
+        }
+    } catch (...) {
+        j->px.clear();
+        for (LateJob::Span& s : j->spans)
+            s.ok = false;
+    }
+    j->done.store(true, std::memory_order_release);
+}
+
+// Called with d->opLock held, once the read's fence signalled.
+void LateStartHash(Dev* d, bool readOk)
+{
+    if (readOk && !d->lateCoherent) {
         VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
         range.memory = d->lateBuf.mem;
         range.size = VK_WHOLE_SIZE;
         d->InvalidateMappedMemoryRanges(d->device, 1, &range);
     }
-    bool found = false;
-    for (const Dev::LateRead& r : d->lateReads) {
-        bool same;
-        {
-            std::lock_guard<std::mutex> lk(d->lock);
+    {
+        std::lock_guard<std::mutex> lk(d->lock);
+        for (const Dev::LateRead& r : d->lateReads) {
             auto ii = d->imgs.find(r.image);
-            same = ii != d->imgs.end() && ii->second.writes == r.writes;
             if (ii != d->imgs.end())
                 ii->second.lateReading = false;
         }
-        if (!same || fr != VK_SUCCESS)
-            continue;
-        const size_t rowBytes = size_t(r.w) * 4, bytes = rowBytes * r.h;
+    }
+    std::shared_ptr<LateJob> j;
+    try {
+        j = std::make_shared<LateJob>();
+        j->map = d->lateMap;
+        for (const Dev::LateRead& r : d->lateReads)
+            j->spans.push_back(LateJob::Span{r.off, r.w, r.h});
+    } catch (...) {
+        j.reset();
+    }
+    if (!j) {
+        LateNote("out of memory");
+        return;
+    }
+    if (!readOk) {
+        j->done = true;
+    } else {
         try {
-            if (t_copy.size() < bytes)
-                t_copy.resize(bytes);
+            std::thread([j] { LateHash(j.get()); }).detach();
         } catch (...) {
-            LateNote("out of memory");
-            continue;
+            LateHash(j.get());
         }
-        const int64_t t0 = perf::Now();
-        if (!safemem::CopyRows(t_copy.data(), d->lateMap + r.off, r.h, rowBytes, rowBytes, rowBytes)) {
-            LateNote("read-back memory unreadable");
+    }
+    d->lateJob = std::move(j);
+}
+
+// Called with d->opLock held, after the hash job is done. An image an enabled entry names becomes a live image holding
+// the read pixels, and the next Pump writes the art into it.
+void LateApply(Dev* d)
+{
+    LateJob& j = *d->lateJob;
+    bool found = false;
+    for (size_t n = 0; n < d->lateReads.size() && n < j.spans.size(); ++n) {
+        const Dev::LateRead& r = d->lateReads[n];
+        const LateJob::Span& s = j.spans[n];
+        if (!s.ok)
             continue;
-        }
-        uint64_t exact = 0, mask = 0, prefix = 0;
-        HashCopy(t_copy.data(), bytes, 0, true, &exact, &mask, &prefix);
-        const long long us = (long long)perf::Us(t0, perf::Now());
         {
             std::lock_guard<std::mutex> lk(d->lock);
             auto ii = d->imgs.find(r.image);
             if (ii == d->imgs.end() || ii->second.writes != r.writes)
                 continue;
             ii->second.readAt = r.writes;
-            ii->second.readExact = exact;
-            ii->second.readMask = mask;
+            ii->second.readExact = s.exact;
+            ii->second.readMask = s.mask;
         }
         std::lock_guard<std::mutex> rl(g_regLock);
-        Entry* want = Desired(r.w, r.h, (uint32_t)r.f, exact, mask);
+        Entry* want = Desired(r.w, r.h, (uint32_t)r.f, s.exact, s.mask);
         if (!want || IsStream(*want))
             continue;
-        std::shared_ptr<Live> lv = MakeLive(d, r.image, r.w, r.h, r.f, exact, mask, nullptr, false, false, false, false, t_copy.data());
+        std::shared_ptr<Live> lv =
+            MakeLive(d, r.image, r.w, r.h, r.f, s.exact, s.mask, nullptr, false, false, false, false, j.px.data() + s.at);
         if (!lv)
             continue;
         bool kept;
@@ -4133,31 +4208,36 @@ bool LateFinish(Dev* d)
             // state only once it is listed.
             std::lock_guard<std::mutex> lk(d->lock);
             auto ii = d->imgs.find(r.image);
-            kept = ii != d->imgs.end() && ii->second.writes == r.writes && d->lives.count(r.image) && d->lives[r.image] == lv;
+            auto li = d->lives.find(r.image);
+            const bool ours = li != d->lives.end() && li->second == lv;
+            kept = ours && ii != d->imgs.end() && ii->second.writes == r.writes;
             if (kept) {
                 lv->layout = ii->second.layout;
                 lv->queue = ii->second.queue;
-            } else if (d->lives.count(r.image) && d->lives[r.image] == lv) {
+            } else if (ours) {
                 DropLiveLocked(d, r.image);
             }
         }
         if (!kept)
             continue;
         found = true;
-        NoteLateFound(r.w, r.h, (uint32_t)r.f, *want, (void*)r.image, us);
+        NoteLateFound(r.w, r.h, (uint32_t)r.f, *want, (void*)r.image, s.us);
     }
-    if (d->lateCmd)
-        d->FreeCommandBuffers(d->device, d->latePool, 1, &d->lateCmd);
-    d->DestroyFence(d->device, d->lateFence, nullptr);
-    FreeStaging(d, d->lateBuf);
-    d->lateCmd = VK_NULL_HANDLE;
-    d->lateFence = VK_NULL_HANDLE;
-    d->lateBuf = Staging{};
-    d->lateMap = nullptr;
-    d->lateReads.clear();
     if (found)
         d->retry = true;
-    return true;
+}
+
+// Called with d->opLock held. The read-back buffer is kept for the next pass of the same search.
+void LateFree(Dev* d)
+{
+    if (d->lateCmd)
+        d->FreeCommandBuffers(d->device, d->latePool, 1, &d->lateCmd);
+    if (d->lateFence)
+        d->DestroyFence(d->device, d->lateFence, nullptr);
+    d->lateCmd = VK_NULL_HANDLE;
+    d->lateFence = VK_NULL_HANDLE;
+    d->lateReads.clear();
+    d->lateJob.reset();
 }
 
 // Runs inside the app's vkQueueSubmit, before its batches and before this submit's layouts are applied: the layouts the
@@ -4165,7 +4245,19 @@ bool LateFinish(Dev* d)
 void Late(Dev* d, VkQueue queue)
 {
     std::lock_guard<std::mutex> ol(d->opLock);
-    if (!d->lateFence || LateFinish(d)) {
+    if (d->lateFence && !d->lateJob) {
+        const VkResult fr = d->GetFenceStatus(d->device, d->lateFence);
+        if (fr != VK_NOT_READY) {
+            LateStartHash(d, fr == VK_SUCCESS);
+            if (!d->lateJob)
+                LateFree(d);
+        }
+    }
+    if (d->lateJob && d->lateJob->done.load(std::memory_order_acquire)) {
+        LateApply(d);
+        LateFree(d);
+    }
+    if (!d->lateFence) {
         const uint64_t gen = g_regGen.load();
         if (d->lateGen.load() != gen) {
             d->lateGen = gen;
@@ -4174,6 +4266,8 @@ void Late(Dev* d, VkQueue queue)
         if (!d->lateQueue.empty())
             LateRecord(d, queue);
     }
+    if (!d->lateFence && d->lateQueue.empty() && d->lateBuf.buf)
+        LateDropBuffer(d);
     d->lateBusy = d->lateFence != VK_NULL_HANDLE || !d->lateQueue.empty();
 }
 
@@ -5298,12 +5392,16 @@ void OnDestroyDevice(void* key)
             FreeStaging(d, f.own);
         d->fills.clear();
         d->fillCount = 0;
-        if (d->lateFence)
-            d->DestroyFence(d->device, d->lateFence, nullptr);
-        FreeStaging(d, d->lateBuf);
-        d->lateFence = VK_NULL_HANDLE;
+        // A hash job still reading the mapped buffer keeps it: the memory is left to the driver's device teardown.
+        for (int n = 0; d->lateJob && !d->lateJob->done.load(std::memory_order_acquire) && n < 2000; ++n)
+            Sleep(1);
+        if (d->lateJob && !d->lateJob->done.load(std::memory_order_acquire)) {
+            Log("texswap: a late swap search was still hashing at device close; its read-back buffer is not freed");
+            d->lateBuf = Staging{};
+        }
         d->lateCmd = VK_NULL_HANDLE;
-        d->lateReads.clear();
+        LateFree(d);
+        LateDropBuffer(d);
         for (auto& p : d->pools)
             d->DestroyCommandPool(d->device, p.second, nullptr);
         d->pools.clear();
