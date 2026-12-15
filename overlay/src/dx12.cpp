@@ -708,7 +708,8 @@ bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
     g_gpu.list->SetDescriptorHeaps(1, &g_gpu.srvHeap);
     ImGui_ImplDX12_RenderDrawData(dd, g_gpu.list);
     const D3D12_RESOURCE_DESC bd = bb->GetDesc();
-    ::cg::post::dx12::Record({g_gpu.device, g_gpu.queue, fmt, (UINT)bd.Width, bd.Height, kRing, &WaitIdle}, g_gpu.list, bb, rtv, slot);
+    ::cg::post::dx12::Record({g_gpu.device, g_gpu.queue, fmt, (UINT)bd.Width, bd.Height, kRing, &WaitIdle, g_gpu.srvHeap}, g_gpu.list, bb,
+                             rtv, slot);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     g_gpu.list->ResourceBarrier(1, &barrier);

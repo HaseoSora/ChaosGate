@@ -308,6 +308,7 @@ VKAPI_ATTR void VKAPI_CALL CG_DestroyDevice(VkDevice device, const VkAllocationC
     if (!d)
         return;
     d->DeviceWaitIdle(device);
+    cg::post::vk::DeviceGone(d);
     cg::overlay::OnDeviceDestroyed(d);
     cg::texswap::OnDestroyDevice(Key(device));
     for (SwapchainData* s : orphans) {
@@ -655,7 +656,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
         const cg::post::vk::Target pt{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size(), s->usage,
-                                      s->views.data(), s->fences.data()};
+                                      s->views.data(), s->fences.data(), d->inst->instance, queue};
         cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");
@@ -815,6 +816,31 @@ PFN_vkVoidFunction BackendLoader(const char* name, void* user)
     if (PFN_vkVoidFunction f = d->gdpa(d->device, name))
         return f;
     return d->inst->gipa(d->inst->instance, name);
+}
+
+namespace {
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL PresetDeviceProc(VkDevice device, const char* name)
+{
+    DeviceData* d = device && name ? FindDevice(Key(device)) : nullptr;
+    return d ? BackendLoader(name, d) : nullptr;
+}
+} // namespace
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL PresetInstanceProc(VkInstance instance, const char* name)
+{
+    if (!name)
+        return nullptr;
+    if (!strcmp(name, "vkGetDeviceProcAddr"))
+        return (PFN_vkVoidFunction)&PresetDeviceProc;
+    InstanceData* i = nullptr;
+    if (instance)
+        i = FindInstance(Key(instance));
+    else {
+        std::lock_guard<std::mutex> lk(g_mapLock);
+        if (!g_instances.empty())
+            i = g_instances.begin()->second;
+    }
+    return i ? i->gipa(instance, name) : nullptr;
 }
 
 VkResult CreateSurface(void* deviceKey, HWND hwnd, VkSurfaceKHR* out)

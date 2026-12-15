@@ -4,9 +4,19 @@ using System.Runtime.Loader;
 
 namespace ChaosGate;
 
-public enum PostFilterKind { Off = 0, Scanlines = 1, LottesFast = 2 }
+public enum PostFilterKind
+{
+    Off = 0,
+    Scanlines = 1,
+    LottesFast = 2,
+    /// <summary>A RetroArch .slangp preset run through librashader (API level 19); see <see cref="PostFilterSettings.PresetPath"/>.</summary>
+    Preset = 3,
+}
 
-/// <summary>Grid CRT Lottes Fast reads the picture through, as the game's "CRT resolution" option.</summary>
+/// <summary>Where a preset draws: over the game's picture, or over the whole window (for presets with a bezel).</summary>
+public enum PostFilterArea { Picture = 0, Window = 1 }
+
+/// <summary>Grid CRT Lottes Fast and presets read the picture through, as the game's "CRT resolution" option.</summary>
 public enum PostFilterResolution { Grid512x448 = 0, Grid1024x896 = 1, Full = 2 }
 
 public enum PostFilterStatus
@@ -23,6 +33,8 @@ public enum PostFilterStatus
     OtherPlugin = 5,
     /// <summary>The game's CRT setting could not be read in this session, so the filter stays off.</summary>
     GameSettingUnknown = 6,
+    /// <summary>The preset is being loaded and compiled; the frame is left as it is meanwhile.</summary>
+    Preparing = 7,
 }
 
 /// <summary>Settings for <see cref="PostFilter"/>. Defaults are the game's own.</summary>
@@ -44,9 +56,19 @@ public struct PostFilterSettings
     /// <summary>After the filter: gain 0.5 to 2, saturation 0 to 2; 1 leaves the picture as it is.</summary>
     public float Gain { get; set; } = 1f;
     public float Saturation { get; set; } = 1f;
+    /// <summary>Preset: the .slangp file. Compiled off the render thread; a failure leaves the frame as it is and
+    /// <see cref="PostFilter.Message"/> says why.</summary>
+    public string? PresetPath { get; set; }
+    /// <summary>Preset: the folder holding librashader.dll; empty for the one ChaosGate ships.</summary>
+    public string? LibraryFolder { get; set; }
+    /// <summary>Preset: parameter values over the preset's own, applied without a recompile. Names the preset does not
+    /// have are skipped.</summary>
+    public IReadOnlyDictionary<string, float>? PresetParameters { get; set; }
+    public PostFilterArea Area { get; set; } = PostFilterArea.Picture;
 }
 
-/// <summary>A filter over the whole finished frame, game picture and every plugin window, drawn last (API level 17).
+/// <summary>A filter over the whole finished frame, game picture and every plugin window, drawn last (API level 17;
+/// presets level 19).
 /// One plugin owns it at a time: the first to set it keeps it until it sets <see cref="PostFilterKind.Off"/>, calls
 /// <see cref="Clear"/> or unloads. It never runs while the game's own CRT filter is on (<see cref="GameInfo.Crt"/>).</summary>
 public static unsafe class PostFilter
@@ -55,6 +77,7 @@ public static unsafe class PostFilter
     private static PluginLoadContext? _owner;
     private static bool _owned;
     private static NativePostFilter _pending;
+    private static string? _preset, _library, _params;
     private static bool _dirty;
 
     /// <summary>Applies from the next frame. False when another plugin owns the filter.</summary>
@@ -83,7 +106,12 @@ public static unsafe class PostFilter
                 Corners = settings.Corners,
                 Gain = settings.Gain,
                 Saturation = settings.Saturation,
+                Area = (uint)settings.Area,
             };
+            _preset = off ? null : settings.PresetPath;
+            _library = off ? null : settings.LibraryFolder;
+            _params = off || settings.PresetParameters == null ? null : string.Join(";",
+                settings.PresetParameters.Select(kv => kv.Key + "=" + kv.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture)));
             _dirty = true;
             return true;
         }
@@ -116,7 +144,31 @@ public static unsafe class PostFilter
             if (Native.Api == null)
                 return PostFilterStatus.Off;
             var s = Native.Api->PostFilterStatus();
-            return s <= 4 ? (PostFilterStatus)s : s == 5 ? PostFilterStatus.GameSettingUnknown : PostFilterStatus.Off;
+            return s <= 4 ? (PostFilterStatus)s : s == 5 ? PostFilterStatus.GameSettingUnknown : s == 6 ? PostFilterStatus.Preparing
+                : PostFilterStatus.Off;
+        }
+    }
+
+    /// <summary>The shaders that come with ChaosGate (CRT Lottes Fast, CRT Royale, Mega Bezel), in &lt;app&gt;\shaders.</summary>
+    public static string ShadersFolder =>
+        Path.GetFullPath(Path.Combine(Path.GetDirectoryName(typeof(PostFilter).Assembly.Location) ?? ".", "..", "shaders"));
+
+    /// <summary>The preset's last status line (why it failed, or that it is loading), empty when there is none or the
+    /// calling plugin does not own the filter.</summary>
+    public static string Message
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        get
+        {
+            var caller = AssemblyLoadContext.GetLoadContext(Assembly.GetCallingAssembly()) as PluginLoadContext;
+            lock (Lock)
+                if (!_owned || _owner != caller)
+                    return "";
+            if (Native.Api == null)
+                return "";
+            var buf = stackalloc byte[512];
+            Native.Api->PostFilterMessage(buf, 512);
+            return new string((sbyte*)buf);
         }
     }
 
@@ -125,6 +177,7 @@ public static unsafe class PostFilter
         _owned = false;
         _owner = null;
         _pending = default;
+        _preset = _library = _params = null;
         _dirty = true;
     }
 
@@ -139,14 +192,26 @@ public static unsafe class PostFilter
     internal static void Apply()
     {
         NativePostFilter p;
+        string? preset, library, pars;
         lock (Lock)
         {
             if (!_dirty)
                 return;
             _dirty = false;
             p = _pending;
+            (preset, library, pars) = (_preset, _library, _params);
         }
-        if (Native.Api != null)
+        if (Native.Api == null)
+            return;
+        // The overlay copies the strings during the call.
+        fixed (byte* pp = Utf8(preset), pl = Utf8(library), pq = Utf8(pars))
+        {
+            p.Preset = pp;
+            p.Library = pl;
+            p.Params = pq;
             Native.Api->PostFilterSet(&p, (uint)sizeof(NativePostFilter));
+        }
     }
+
+    private static byte[]? Utf8(string? s) => s == null ? null : System.Text.Encoding.UTF8.GetBytes(s + "\0");
 }

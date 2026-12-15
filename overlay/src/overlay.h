@@ -81,6 +81,8 @@ int TextInput();
 
 // Implemented by the layer.
 PFN_vkVoidFunction BackendLoader(const char* name, void* user);
+// For librashader, which loads its own functions: the next layer's, with the backends' command buffer allocation.
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL PresetInstanceProc(VkInstance instance, const char* name);
 void WaitDeviceIdle(void* deviceKey);
 // Surface for an overlay-owned window, created below this layer so the layer's own hooks never see it.
 VkResult CreateSurface(void* deviceKey, HWND hwnd, VkSurfaceKHR* out);

@@ -1,13 +1,18 @@
 #include "post_vk.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <memory>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "log.h"
 #include "overlay.h"
 #include "perf.h"
 #include "post.h"
+#include "post_preset.h"
 #include "post_spv.h"
 
 namespace cg::post::vk {
@@ -23,7 +28,10 @@ namespace {
     X(CreateGraphicsPipelines) X(DestroyPipeline) X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) \
     X(CmdResetQueryPool) X(CmdWriteTimestamp) X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdBeginRenderPass) \
     X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport) X(CmdSetScissor) \
-    X(CmdDraw) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(FreeDescriptorSets) X(WaitForFences)
+    X(CmdDraw) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(FreeDescriptorSets) X(WaitForFences) \
+    X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(QueueSubmit) \
+    X(CreateFence) X(DestroyFence) X(GetFenceStatus) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
+    X(BindBufferMemory) X(MapMemory) X(UnmapMemory) X(CmdCopyBufferToImage)
 
 struct Fns {
 #define CG_DECL(n) PFN_vk##n n = nullptr;
@@ -37,6 +45,10 @@ constexpr uint32_t kSets = 8;
 constexpr uint32_t kMaxGrids = 4;
 constexpr uint32_t kMaxImages = 16;
 constexpr VkFormat kGridFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+// Preset input and output. The chain's own passes default to this format, so its last pass needs no second pipeline.
+constexpr VkFormat kPresetFormat = VK_FORMAT_R8G8B8A8_UNORM;
+// Chain frames whose objects librashader keeps; RecordPreset waits when the GPU falls further behind.
+constexpr uint32_t kChainFrames = 8;
 
 static_assert(sizeof(Constants) == 112, "push constants stay within the guaranteed 128 bytes");
 
@@ -58,6 +70,67 @@ VkFormat StoredFormat(VkFormat f, bool* srgb)
     default: *srgb = false; return VK_FORMAT_UNDEFINED;
     }
 }
+
+// A librashader chain built on a worker thread: preset parsed, shaders compiled, LUT uploads recorded into cb.
+struct PresetJob {
+    uint32_t gen = 0;
+    std::string path, library, why;
+    Fns f;
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t family = 0;
+    const preset::Lib* lib = nullptr;
+    libra_vk_filter_chain_t chain = nullptr;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    std::atomic<bool> done{false};
+    std::thread thread;
+};
+
+// A device's chain. It does not depend on the swapchain, so a resize keeps it.
+struct DeviceChain {
+    void* deviceKey = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    Fns f;
+    std::unique_ptr<PresetJob> job;
+    const preset::Lib* lib = nullptr;
+    libra_vk_filter_chain_t chain = nullptr;
+    uint32_t gen = 0, paramGen = 0;
+    // The chain's LUT uploads until their fence signals.
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    // Chain frames recorded and the newest known finished on the GPU.
+    uint64_t frames = 0, completed = 0;
+    uint32_t inW = 0, inH = 0, outW = 0, outH = 0;
+};
+// Render thread; DeviceGone runs after the device is idle.
+std::vector<std::unique_ptr<DeviceChain>> g_chains;
+
+struct PresetImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    uint32_t w = 0, h = 0;
+};
+
+// A swapchain's part: the input resize, the chain's input and output, and the pass that shows the output.
+struct PresetPass {
+    VkRenderPass srcPass = VK_NULL_HANDLE;
+    VkPipeline resize = VK_NULL_HANDLE, show = VK_NULL_HANDLE;
+    PresetImage src, dst;
+    // The newest chain frame recorded with each swapchain image.
+    std::vector<uint64_t> imageFrame;
+#ifdef CG_TEST
+    VkBuffer staging = VK_NULL_HANDLE;
+    VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+    bool uploaded = false;
+#endif
+};
 
 } // namespace
 
@@ -105,6 +178,8 @@ struct Swap {
     double period = 1.0;
     std::vector<uint8_t> timed;
     uint32_t armed = UINT32_MAX;
+
+    std::unique_ptr<PresetPass> preset;
 };
 
 namespace {
@@ -300,7 +375,8 @@ VkPipeline MakePipeline(Swap& s, const uint32_t* frag, size_t fragSize, VkRender
     return out;
 }
 
-bool NewSet(Swap& s, VkImageView gridView, VkDescriptorSet* out)
+// first: the view the first binding shows, else the copy.
+bool NewSet(Swap& s, VkImageView gridView, VkDescriptorSet* out, VkImageView first = VK_NULL_HANDLE)
 {
     const Fns& f = s.f;
     if (s.setsUsed == kSets)
@@ -313,7 +389,7 @@ bool NewSet(Swap& s, VkImageView gridView, VkDescriptorSet* out)
     if (f.AllocateDescriptorSets(s.device, &ai, &set) != VK_SUCCESS)
         return false;
     s.setsUsed++;
-    VkDescriptorImageInfo img[2] = {{VK_NULL_HANDLE, s.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+    VkDescriptorImageInfo img[2] = {{VK_NULL_HANDLE, first ? first : s.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                     {VK_NULL_HANDLE, gridView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet w[2]{};
     for (uint32_t i = 0; i < 2; i++) {
@@ -329,15 +405,19 @@ bool NewSet(Swap& s, VkImageView gridView, VkDescriptorSet* out)
     return true;
 }
 
-bool MakeGridPass(Swap& s)
+// An offscreen pass whose image a later pass samples. preset: librashader also filters it linearly and copies it for
+// its history.
+bool MakeTargetPass(Swap& s, VkFormat format, bool preset, VkRenderPass* out)
 {
     VkFormatProperties fp{};
-    s.f.GetPhysicalDeviceFormatProperties(s.physical, kGridFormat, &fp);
-    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    s.f.GetPhysicalDeviceFormatProperties(s.physical, format, &fp);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                      (preset ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
     if ((fp.optimalTilingFeatures & need) != need)
         return false;
+    const VkPipelineStageFlags readers = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | (preset ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0);
     VkAttachmentDescription a{};
-    a.format = kGridFormat;
+    a.format = format;
     a.samples = VK_SAMPLE_COUNT_1_BIT;
     a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -350,19 +430,19 @@ bool MakeGridPass(Swap& s)
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     sp.colorAttachmentCount = 1;
     sp.pColorAttachments = &ref;
-    // In: an earlier frame's Lottes pass read the grid. Out: this frame's Lottes pass reads it.
+    // In: an earlier frame read the image. Out: this frame reads it.
     VkSubpassDependency dep[2]{};
     dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     dep[0].dstSubpass = 0;
-    dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[0].srcStageMask = readers;
     dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     dep[1].srcSubpass = 0;
     dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
     dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep[1].dstStageMask = readers;
     dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | (preset ? VK_ACCESS_TRANSFER_READ_BIT : 0);
     VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     ri.attachmentCount = 1;
     ri.pAttachments = &a;
@@ -370,8 +450,8 @@ bool MakeGridPass(Swap& s)
     ri.pSubpasses = &sp;
     ri.dependencyCount = 2;
     ri.pDependencies = dep;
-    if (s.f.CreateRenderPass(s.device, &ri, nullptr, &s.gridPass) != VK_SUCCESS) {
-        s.gridPass = VK_NULL_HANDLE;
+    if (s.f.CreateRenderPass(s.device, &ri, nullptr, out) != VK_SUCCESS) {
+        *out = VK_NULL_HANDLE;
         return false;
     }
     return true;
@@ -525,7 +605,7 @@ bool MakePipelines(Swap& s)
         s.layout = VK_NULL_HANDLE;
         return false;
     }
-    if (!MakeGridPass(s))
+    if (!MakeTargetPass(s, kGridFormat, false, &s.gridPass))
         return false;
     s.scanlines = MakePipeline(s, kPostScanlinesFrag, sizeof(kPostScanlinesFrag), s.mainPass);
     s.lottes = MakePipeline(s, kPostLottesFrag, sizeof(kPostLottesFrag), s.mainPass);
@@ -684,6 +764,510 @@ bool CopyPicture(Swap& s, VkCommandBuffer cmd, VkImage image, const Plan& plan)
     return true;
 }
 
+// ---------------------------------------------------------------- presets (post_preset.h)
+
+void RunJob(PresetJob* j)
+{
+    std::string why;
+    j->lib = preset::Load(j->library, &why);
+    libra_shader_preset_t pre = nullptr;
+    if (j->lib && preset::Parse(*j->lib, j->path, &pre, &why)) {
+        const Fns& f = j->f;
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        pi.queueFamilyIndex = j->family;
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        bool ok = f.CreateCommandPool(j->device, &pi, nullptr, &j->pool) == VK_SUCCESS;
+        if (!ok)
+            j->pool = VK_NULL_HANDLE;
+        ai.commandPool = j->pool;
+        // AllocateCommandBuffers comes from the overlay's loader, which sets the dispatch pointer.
+        ok = ok && f.AllocateCommandBuffers(j->device, &ai, &j->cb) == VK_SUCCESS && f.BeginCommandBuffer(j->cb, &bi) == VK_SUCCESS;
+        if (!ok) {
+            why = "A command buffer for the preset could not be made.";
+        } else {
+            libra_device_vk_t d{j->physical, j->instance, j->device, j->queue, &overlay::PresetInstanceProc};
+            filter_chain_vk_opt_t o{};
+            o.version = j->lib->api;
+            o.frames_in_flight = kChainFrames;
+            const ULONGLONG t0 = GetTickCount64();
+            if (preset::Ok(*j->lib, j->lib->vkCreate(&pre, d, j->cb, &o, &j->chain), &why)) {
+                if (f.EndCommandBuffer(j->cb) != VK_SUCCESS) {
+                    j->lib->vkFree(&j->chain);
+                    why = "The preset's command buffer could not be closed.";
+                } else
+                    Log("post filter: preset compiled for Vulkan in %llu ms", GetTickCount64() - t0);
+            }
+        }
+        if (pre)
+            j->lib->presetFree(&pre);
+    }
+    if (!j->chain)
+        j->why = why;
+    j->done.store(true, std::memory_order_release);
+}
+
+// The job's chain is never used: its upload was not submitted.
+void DiscardJob(const Fns& f, VkDevice device, PresetJob& j)
+{
+    if (j.chain)
+        j.lib->vkFree(&j.chain);
+    if (j.pool)
+        f.DestroyCommandPool(device, j.pool, nullptr);
+    j.pool = VK_NULL_HANDLE;
+}
+
+// The GPU is done with the chain.
+void DropChain(DeviceChain& c)
+{
+    if (c.fence) {
+        c.f.WaitForFences(c.device, 1, &c.fence, VK_TRUE, 2000000000ull);
+        c.f.DestroyFence(c.device, c.fence, nullptr);
+    }
+    if (c.pool)
+        c.f.DestroyCommandPool(c.device, c.pool, nullptr);
+    if (c.chain)
+        c.lib->vkFree(&c.chain);
+    c.fence = VK_NULL_HANDLE;
+    c.pool = VK_NULL_HANDLE;
+    c.cb = VK_NULL_HANDLE;
+    c.chain = nullptr;
+    c.inW = c.inH = c.outW = c.outH = 0;
+}
+
+DeviceChain* FindChain(void* deviceKey)
+{
+    for (auto& c : g_chains)
+        if (c->deviceKey == deviceKey)
+            return c.get();
+    return nullptr;
+}
+
+void DestroyImage(Swap& s, PresetImage& img)
+{
+    const Fns& f = s.f;
+    if (img.fb) f.DestroyFramebuffer(s.device, img.fb, nullptr);
+    if (img.view) f.DestroyImageView(s.device, img.view, nullptr);
+    if (img.image) f.DestroyImage(s.device, img.image, nullptr);
+    if (img.memory) f.FreeMemory(s.device, img.memory, nullptr);
+    if (img.set && f.FreeDescriptorSets(s.device, s.pool, 1, &img.set) == VK_SUCCESS)
+        s.setsUsed--;
+    img = PresetImage{};
+}
+
+void DropImages(Swap& s, PresetPass& p)
+{
+    DestroyImage(s, p.src);
+    DestroyImage(s, p.dst);
+#ifdef CG_TEST
+    if (p.staging) s.f.DestroyBuffer(s.device, p.staging, nullptr);
+    if (p.stagingMemory) s.f.FreeMemory(s.device, p.stagingMemory, nullptr);
+    p.staging = VK_NULL_HANDLE;
+    p.stagingMemory = VK_NULL_HANDLE;
+    p.uploaded = false;
+#endif
+}
+
+// The swapchain's fences are signalled, so every chain frame recorded so far has finished.
+void DestroyPresetPass(Swap& s)
+{
+    if (!s.preset)
+        return;
+    PresetPass& p = *s.preset;
+    DropImages(s, p);
+    if (p.resize) s.f.DestroyPipeline(s.device, p.resize, nullptr);
+    if (p.show) s.f.DestroyPipeline(s.device, p.show, nullptr);
+    if (p.srcPass) s.f.DestroyRenderPass(s.device, p.srcPass, nullptr);
+    s.preset.reset();
+    if (DeviceChain* c = FindChain(s.deviceKey))
+        c->completed = c->frames;
+}
+
+// The filter is off or another kind: the chain and images go once earlier frames are done; a finished compile is dropped.
+void ReleasePreset(Swap& s, const Target& t, uint32_t index)
+{
+    DeviceChain* c = FindChain(t.deviceKey);
+    if (c && c->job && c->job->done.load(std::memory_order_acquire)) {
+        c->job->thread.join();
+        DiscardJob(c->f, c->device, *c->job);
+        c->job.reset();
+    }
+    PresetPass& p = *s.preset;
+    if (!(c && c->chain) && !p.src.image && !p.dst.image)
+        return;
+    if (!WaitOthers(s, t, index))
+        return;
+    if (c && c->chain) {
+        DropChain(*c);
+        c->completed = c->frames;
+    }
+    DropImages(s, p);
+}
+
+void Start(DeviceChain& c, const Target& t, const preset::Request& req)
+{
+    auto j = std::make_unique<PresetJob>();
+    j->gen = req.gen;
+    j->path = req.path;
+    j->library = req.library;
+    j->f = c.f;
+    j->instance = t.instance;
+    j->physical = t.physical;
+    j->device = t.device;
+    j->queue = t.queue;
+    j->family = t.family;
+    preset::Report(req.gen, preset::kLoading, "Loading the preset.");
+    try {
+        j->thread = std::thread(RunJob, j.get());
+    } catch (...) {
+        preset::Report(req.gen, preset::kFailed, "No thread for the preset compile.");
+        return;
+    }
+    c.job = std::move(j);
+}
+
+// The device's chain for the current request once its uploads have finished, else nullptr (building or failed).
+DeviceChain* ReadyChain(Swap& s, const Target& t, uint32_t index)
+{
+    DeviceChain* c = FindChain(t.deviceKey);
+    if (!c) {
+        g_chains.push_back(std::make_unique<DeviceChain>());
+        c = g_chains.back().get();
+        c->deviceKey = t.deviceKey;
+        c->device = t.device;
+        c->f = s.f;
+    }
+    const preset::Request& req = preset::Current();
+    if (c->job && c->job->done.load(std::memory_order_acquire)) {
+        PresetJob& j = *c->job;
+        j.thread.join();
+        if (j.chain && j.gen == req.gen && !c->chain) {
+            c->chain = j.chain;
+            c->lib = j.lib;
+            c->gen = j.gen;
+            c->paramGen = req.paramGen - 1;
+            c->pool = j.pool;
+            c->cb = j.cb;
+            j.chain = nullptr;
+            j.pool = VK_NULL_HANDLE;
+        } else if (!j.chain)
+            preset::Report(j.gen, preset::kFailed, j.why.c_str());
+        DiscardJob(c->f, c->device, j);
+        c->job.reset();
+    }
+    if (c->chain && c->gen != req.gen) {
+        if (!WaitOthers(s, t, index))
+            return nullptr;
+        DropChain(*c);
+        c->completed = c->frames;
+    }
+    if (!c->chain) {
+        if (!c->job && preset::State() != preset::kFailed)
+            Start(*c, t, req);
+        return nullptr;
+    }
+    if (c->cb) {
+        const Fns& f = c->f;
+        if (!c->fence) {
+            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &c->cb;
+            // The present call that records this frame holds the queue.
+            if (f.CreateFence(c->device, &fi, nullptr, &c->fence) != VK_SUCCESS) {
+                c->fence = VK_NULL_HANDLE;
+                preset::Report(c->gen, preset::kFailed, "The preset's textures could not be uploaded.");
+                DropChain(*c);
+            } else if (f.QueueSubmit(t.queue, 1, &si, c->fence) != VK_SUCCESS) {
+                f.DestroyFence(c->device, c->fence, nullptr);
+                c->fence = VK_NULL_HANDLE;
+                preset::Report(c->gen, preset::kFailed, "The preset's textures could not be uploaded.");
+                DropChain(*c);
+            }
+            return nullptr;
+        }
+        if (f.GetFenceStatus(c->device, c->fence) != VK_SUCCESS)
+            return nullptr;
+        f.DestroyFence(c->device, c->fence, nullptr);
+        f.DestroyCommandPool(c->device, c->pool, nullptr);
+        c->fence = VK_NULL_HANDLE;
+        c->pool = VK_NULL_HANDLE;
+        c->cb = VK_NULL_HANDLE;
+        preset::Report(c->gen, preset::kReady, nullptr);
+    }
+    if (c->paramGen != req.paramGen) {
+        c->paramGen = req.paramGen;
+        preset::ApplyParams(*c->lib, &c->chain, c->lib->vkSetParam, req);
+    }
+    return c;
+}
+
+bool MakePresetObjects(Swap& s, PresetPass& p)
+{
+    if (!MakeTargetPass(s, kPresetFormat, true, &p.srcPass))
+        return false;
+    p.resize = MakePipeline(s, kPostResizeFrag, sizeof(kPostResizeFrag), p.srcPass);
+    p.show = MakePipeline(s, kPostShowFrag, sizeof(kPostShowFrag), s.mainPass);
+    p.imageFrame.assign(s.images, 0);
+    return p.resize && p.show;
+}
+
+// pass: the image is drawn to through it. set: the show pass reads it.
+bool EnsureImage(Swap& s, const Target& t, uint32_t index, PresetImage& img, uint32_t w, uint32_t h, VkImageUsageFlags usage,
+                 VkRenderPass pass, bool set)
+{
+    if (img.image && img.w == w && img.h == h)
+        return true;
+    if (img.image) {
+        if (!WaitOthers(s, t, index))
+            return false;
+        DestroyImage(s, img);
+    }
+    const Fns& f = s.f;
+    img.w = w;
+    img.h = h;
+    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = kPresetFormat;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ii.usage = usage;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool ok = f.CreateImage(s.device, &ii, nullptr, &img.image) == VK_SUCCESS;
+    if (!ok)
+        img.image = VK_NULL_HANDLE;
+    ok = ok && BindMemory(s, s.physical, img.image, &img.memory);
+    if (ok) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = kPresetFormat;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ok = f.CreateImageView(s.device, &vi, nullptr, &img.view) == VK_SUCCESS;
+        if (!ok)
+            img.view = VK_NULL_HANDLE;
+    }
+    if (ok && pass) {
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = pass;
+        fi.attachmentCount = 1;
+        fi.pAttachments = &img.view;
+        fi.width = w;
+        fi.height = h;
+        fi.layers = 1;
+        ok = f.CreateFramebuffer(s.device, &fi, nullptr, &img.fb) == VK_SUCCESS;
+        if (!ok)
+            img.fb = VK_NULL_HANDLE;
+    }
+    if (ok && set)
+        ok = NewSet(s, img.view, &img.set, img.view);
+    if (!ok)
+        DestroyImage(s, img);
+    return ok;
+}
+
+#ifdef CG_TEST
+// The test picture goes into the chain's input once per input image.
+bool UploadTestPicture(Swap& s, VkCommandBuffer cmd, PresetPass& p)
+{
+    const preset::TestInput& in = preset::TestPicture();
+    if (in.rgba.empty() || in.w != p.src.w || in.h != p.src.h)
+        return false;
+    if (p.uploaded)
+        return true;
+    const Fns& f = s.f;
+    if (!p.staging) {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = in.rgba.size();
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (f.CreateBuffer(s.device, &bi, nullptr, &p.staging) != VK_SUCCESS)
+            return p.staging = VK_NULL_HANDLE, false;
+        VkMemoryRequirements req{};
+        f.GetBufferMemoryRequirements(s.device, p.staging, &req);
+        VkPhysicalDeviceMemoryProperties mp{};
+        f.GetPhysicalDeviceMemoryProperties(s.physical, &mp);
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        uint32_t type = UINT32_MAX;
+        for (uint32_t i = 0; i < mp.memoryTypeCount && type == UINT32_MAX; i++)
+            if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
+                type = i;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        void* map = nullptr;
+        if (type == UINT32_MAX || f.AllocateMemory(s.device, &ai, nullptr, &p.stagingMemory) != VK_SUCCESS ||
+            f.BindBufferMemory(s.device, p.staging, p.stagingMemory, 0) != VK_SUCCESS ||
+            f.MapMemory(s.device, p.stagingMemory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS)
+            return false;
+        memcpy(map, in.rgba.data(), in.rgba.size());
+        f.UnmapMemory(s.device, p.stagingMemory);
+    }
+    VkImageMemoryBarrier b = ImageBarrier(p.src.image, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {in.w, in.h, 1};
+    f.CmdCopyBufferToImage(cmd, p.staging, p.src.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    b = ImageBarrier(p.src.image, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                         nullptr, 0, nullptr, 1, &b);
+    p.uploaded = true;
+    return true;
+}
+#endif
+
+// Resize the picture into the chain's input, run the chain into its output, and draw that over the output area.
+void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer,
+                  const Plan& plan)
+{
+    if (!s.preset)
+        s.preset = std::make_unique<PresetPass>();
+    PresetPass& p = *s.preset;
+    DeviceChain* c = ReadyChain(s, t, index);
+    if (!c)
+        return;
+    const Fns& f = s.f;
+    if (!p.srcPass && !MakePresetObjects(s, p)) {
+        Fail(s, "its preset objects could not be made");
+        return;
+    }
+    if (index < p.imageFrame.size())
+        c->completed = std::max(c->completed, p.imageFrame[index]);
+    const uint32_t outW = (uint32_t)plan.pw, outH = (uint32_t)plan.ph;
+    // The chain remakes its own targets when a size changes; earlier frames finish with them first.
+    if (plan.gridW != c->inW || plan.gridH != c->inH || outW != c->outW || outH != c->outH) {
+        if (c->frames > c->completed && !WaitOthers(s, t, index))
+            return;
+        c->completed = c->frames;
+    }
+    if (!EnsureImage(s, t, index, p.src, plan.gridW, plan.gridH,
+                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                     p.srcPass, false) ||
+        !EnsureImage(s, t, index, p.dst, outW, outH, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_NULL_HANDLE, true)) {
+        Fail(s, "its preset images could not be made");
+        return;
+    }
+#ifdef CG_TEST
+    if (p.src.w != c->inW || p.src.h != c->inH)
+        p.uploaded = false;
+#endif
+    c->inW = plan.gridW;
+    c->inH = plan.gridH;
+    c->outW = outW;
+    c->outH = outH;
+    // librashader frees what it made for a frame kChainFrames frames later, when it records that one.
+    const uint64_t next = c->frames + 1;
+    if (next > kChainFrames && c->completed + kChainFrames < next) {
+        if (!WaitOthers(s, t, index))
+            return;
+        c->completed = c->frames;
+    }
+
+    const bool timing = s.queries != VK_NULL_HANDLE;
+    if (timing) {
+        f.CmdResetQueryPool(cmd, s.queries, index * kQueries, kQueries);
+        Stamp(s, cmd, index, 0);
+        s.timed[index] = 1;
+        s.armed = index;
+    }
+    Constants push;
+    Fill(push, plan, s.extent.width, s.extent.height);
+    bool fed = false;
+#ifdef CG_TEST
+    fed = UploadTestPicture(s, cmd, p);
+#endif
+    if (!fed) {
+        const bool direct = !s.sourceSets.empty();
+        if (!direct && !CopyPicture(s, cmd, image, plan)) {
+            if (timing)
+                s.timed[index] = 0;
+            return;
+        }
+        push.warp[2] = direct && s.srgb ? 1.0f : 0.0f;
+        if (direct) {
+            VkImageMemoryBarrier toRead = ImageBarrier(image, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                                       VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &toRead);
+        }
+        VkRenderPassBeginInfo gbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        gbi.renderPass = p.srcPass;
+        gbi.framebuffer = p.src.fb;
+        gbi.renderArea.extent = {p.src.w, p.src.h};
+        f.CmdBeginRenderPass(cmd, &gbi, VK_SUBPASS_CONTENTS_INLINE);
+        f.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.resize);
+        f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, 1, direct ? &s.sourceSets[index] : &s.set, 0, nullptr);
+        f.CmdPushConstants(cmd, s.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants), &push);
+        VkViewport gvp{0.0f, 0.0f, (float)p.src.w, (float)p.src.h, 0.0f, 1.0f};
+        f.CmdSetViewport(cmd, 0, 1, &gvp);
+        VkRect2D gsc{{0, 0}, {p.src.w, p.src.h}};
+        f.CmdSetScissor(cmd, 0, 1, &gsc);
+        f.CmdDraw(cmd, 3, 1, 0, 0);
+        f.CmdEndRenderPass(cmd);
+        if (direct) {
+            VkImageMemoryBarrier toPresent = ImageBarrier(image, 0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &toPresent);
+        }
+    }
+    if (timing)
+        Stamp(s, cmd, index, 1);
+
+    // The previous show pass read the output; this frame overwrites all of it.
+    VkImageMemoryBarrier toChain = ImageBarrier(p.dst.image, 0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                                                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &toChain);
+    const libra_image_vk_t in{p.src.image, kPresetFormat, p.src.w, p.src.h};
+    const libra_image_vk_t out{p.dst.image, kPresetFormat, p.dst.w, p.dst.h};
+    const frame_vk_opt_t opt = preset::VkFrameOptions(*c->lib, plan.sh > 0 ? plan.sw / plan.sh : 0.0f);
+    std::string why;
+    if (!preset::Ok(*c->lib, c->lib->vkFrame(&c->chain, cmd, (size_t)c->frames, in, out, nullptr, nullptr, &opt), &why)) {
+        preset::Report(c->gen, preset::kFailed, why.c_str());
+        if (timing)
+            s.timed[index] = 0;
+        return;
+    }
+    c->frames = next;
+    if (index < p.imageFrame.size())
+        p.imageFrame[index] = next;
+    VkImageMemoryBarrier toShow = ImageBarrier(p.dst.image, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &toShow);
+
+    const int32_t W = (int32_t)s.extent.width, H = (int32_t)s.extent.height;
+    VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rbi.renderPass = s.mainPass;
+    rbi.framebuffer = framebuffer;
+    rbi.renderArea.extent = s.extent;
+    f.CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    f.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.show);
+    f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, 1, &p.dst.set, 0, nullptr);
+    f.CmdPushConstants(cmd, s.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants), &push);
+    const int32_t x0 = std::clamp((int32_t)plan.px, 0, W), y0 = std::clamp((int32_t)plan.py, 0, H);
+    const int32_t x1 = std::clamp((int32_t)(plan.px + plan.pw), 0, W), y1 = std::clamp((int32_t)(plan.py + plan.ph), 0, H);
+    VkRect2D sc{{x0, y0}, {(uint32_t)std::max(0, x1 - x0), (uint32_t)std::max(0, y1 - y0)}};
+    VkViewport vp{(float)x0, (float)y0, (float)sc.extent.width, (float)sc.extent.height, 0.0f, 1.0f};
+    f.CmdSetViewport(cmd, 0, 1, &vp);
+    f.CmdSetScissor(cmd, 0, 1, &sc);
+    f.CmdDraw(cmd, 3, 1, 0, 0);
+    f.CmdEndRenderPass(cmd);
+    if (timing)
+        Stamp(s, cmd, index, 2);
+}
+
 } // namespace
 
 void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer)
@@ -691,6 +1275,8 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     if (slot)
         slot->armed = UINT32_MAX;
     const Plan& plan = post::Current();
+    if (slot && slot->preset && !(plan.active && plan.kind == kPreset))
+        ReleasePreset(*slot, t, index);
     if (!plan.active)
         return;
     if (slot && slot->failed && slot->gen != post::Generation()) {
@@ -705,6 +1291,10 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     if (!s->timingTried)
         MakeQueries(*s, t.physical, t.family);
     ReadTimes(*s, index);
+    if (plan.kind == kPreset) {
+        RecordPreset(*s, t, cmd, index, image, framebuffer, plan);
+        return;
+    }
     const bool timing = s->queries != VK_NULL_HANDLE;
     const Fns& f = s->f;
     if (timing) {
@@ -801,9 +1391,29 @@ void Destroy(Swap*& s)
 {
     if (!s)
         return;
+    DestroyPresetPass(*s);
     DestroyObjects(*s);
     delete s;
     s = nullptr;
+}
+
+void DeviceGone(void* deviceKey)
+{
+    for (auto it = g_chains.begin(); it != g_chains.end(); ++it) {
+        DeviceChain& c = **it;
+        if (c.deviceKey != deviceKey)
+            continue;
+        if (c.job) {
+            if (!c.job->done.load(std::memory_order_acquire))
+                Log("post filter: waiting for the preset compile before its device goes");
+            c.job->thread.join();
+            DiscardJob(c.f, c.device, *c.job);
+            c.job.reset();
+        }
+        DropChain(c);
+        g_chains.erase(it);
+        return;
+    }
 }
 
 } // namespace cg::post::vk

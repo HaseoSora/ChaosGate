@@ -18,6 +18,9 @@ struct Target {
     VkImageUsageFlags usage;
     const VkImageView* views; // the overlay's views of the swapchain images, one per image
     const VkFence* fences;    // the overlay's per-image fences
+    // For presets: librashader's instance, and the present queue its uploads go to.
+    VkInstance instance;
+    VkQueue queue;
 };
 
 // After the overlay's pass, in the same command buffer, with the image back in the present layout. Copies the
@@ -28,5 +31,7 @@ void Record(Swap*& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkIm
 void Disarm(Swap* s, uint32_t index);
 // The swapchain's fences are signalled.
 void Destroy(Swap*& s);
+// The device is idle and about to go: its preset chain goes, after a compile still running.
+void DeviceGone(void* deviceKey);
 
 } // namespace cg::post::vk

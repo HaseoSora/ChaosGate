@@ -6,32 +6,38 @@ namespace cg::post {
 // Full-frame filter over the finished frame (game picture and all overlay UI), drawn after the overlay's own pass.
 // It never runs while the game's own CRT filter is on. Render thread only.
 
-enum : uint32_t { kOff = 0, kScanlines = 1, kLottes = 2 };
+// kPreset: a RetroArch .slangp preset through librashader (post_preset.h).
+enum : uint32_t { kOff = 0, kScanlines = 1, kLottes = 2, kPreset = 3 };
 enum : uint8_t {
     kStatusOff = 0, kStatusRunning = 1, kStatusGameFilter = 2, kStatusUnsupported = 3, kStatusFailed = 4,
     kStatusGameUnknown = 5, // the game's CRT setting has not been readable this session
+    kStatusPreparing = 6,   // the preset is being compiled
 };
 
 // Mirrors api::PostFilterParams.
 struct Params {
     uint32_t kind;
-    uint32_t resolution; // Lottes input grid: 0 512x448, 1 1024x896, 2 the picture's own size
+    uint32_t resolution; // Lottes and preset input grid: 0 512x448, 1 1024x896, 2 the picture's own size
     float thickness;     // Scanlines
     float scanline, mask, curvature, sharpness, corners; // Lottes
     float gain, saturation;
+    uint32_t area; // preset output: 0 the picture, 1 the whole window
 };
 
-// Clamps and stores the request; kind kOff turns the filter off.
-void Set(const Params& p);
+// Clamps and stores the request; kind kOff turns the filter off. preset, library and params (UTF-8) only count for
+// kPreset; params are "name=value" pairs separated by ';'.
+void Set(const Params& p, const char* preset = nullptr, const char* library = nullptr, const char* params = nullptr);
 Params Requested();
 uint8_t Status();
+// The preset's state (post_preset.h) and its status line.
+uint8_t PresetMessage(char* out, uint32_t size);
 
 struct Plan {
     bool active = false;
     uint32_t kind = kOff;
     bool srgb = false;
-    // Framebuffer pixels. p* is where the filter writes (the game's fitted picture, whole pixels for Lottes); s* is the
-    // picture it reads.
+    // Framebuffer pixels. p* is where the filter writes (the game's fitted picture, whole pixels for Lottes and presets,
+    // or the whole frame for a preset over the window); s* is the picture it reads.
     float px = 0, py = 0, pw = 0, ph = 0;
     float sx = 0, sy = 0, sw = 0, sh = 0;
     uint32_t gridW = 0, gridH = 0;
