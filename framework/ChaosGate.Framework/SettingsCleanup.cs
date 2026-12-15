@@ -1,18 +1,22 @@
 using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
 namespace ChaosGate;
 
 /// <summary>Deletes plugin settings folders on a worker. Folders still in use are retried at the next start.</summary>
+public enum SettingsOutcome { Deleted, InUse, Failed, Kept }
+
+/// <summary>Deletes plugin settings folders on a worker. Folders still in use are retried at the next start.</summary>
 internal static partial class SettingsCleanup
 {
     private static readonly object Gate = new();
-    private static HashSet<string>? _pending;
     private static Task _work = Task.CompletedTask;
 
-    /// <summary>Names whose folder could not be deleted this session; drained on the render thread.</summary>
-    public static readonly ConcurrentQueue<string> Deferred = new();
+    /// <summary>What became of each queued delete or forget, drained on the render thread.</summary>
+    public static readonly ConcurrentQueue<(string Name, string Shown, SettingsOutcome Outcome)> Results = new();
 
     private static string Root => Path.GetFullPath(Path.Combine(Host.HomeDir, "pluginConfigs"));
     private static string PendingPath => Path.Combine(Host.HomeDir, "pluginConfigs-delete.json");
@@ -22,13 +26,33 @@ internal static partial class SettingsCleanup
 
     internal static Task Work => _work;
 
-    /// <summary>Render thread. Queues the delete of pluginConfigs/name; false when name is not a direct child of it.</summary>
-    public static bool Queue(string internalName)
+    /// <summary>Render thread. Queues the delete of pluginConfigs/name; false when name is not a plugin name.</summary>
+    public static bool Queue(string internalName, string shown)
     {
-        if (!DirectChild(internalName))
+        if (!PluginSignature.ValidName(internalName) || !DirectChild(internalName))
             return false;
-        _work = _work.ContinueWith(_ => Delete(internalName), TaskScheduler.Default);
+        _work = _work.ContinueWith(_ => Results.Enqueue((internalName, shown, Delete(internalName))), TaskScheduler.Default);
         return true;
+    }
+
+    /// <summary>Render thread. Drops a pending delete of name: its plugin was installed or loaded again, or kept its settings.</summary>
+    public static void Forget(string internalName)
+    {
+        if (!PluginSignature.ValidName(internalName))
+            return;
+        _work = _work.ContinueWith(_ =>
+        {
+            try
+            {
+                lock (Gate)
+                    Update(p => p.Remove(internalName));
+            }
+            catch (Exception ex)
+            {
+                Host.Log($"{internalName}: pending settings delete not dropped: {ex.Message}");
+            }
+            Results.Enqueue((internalName, "", SettingsOutcome.Kept));
+        }, TaskScheduler.Default);
     }
 
     /// <summary>Start worker, before any plugin loads. Folders of plugins installed again are kept.</summary>
@@ -38,22 +62,20 @@ internal static partial class SettingsCleanup
         {
             lock (Gate)
             {
-                var pending = Load();
-                if (pending.Count == 0)
+                if (Load() is not { Count: > 0 } pending)
                     return;
-                foreach (var folder in pending.ToArray())
+                foreach (var folder in pending)
                 {
                     if (installed(folder))
-                        pending.Remove(folder);
+                        Update(p => p.Remove(folder));
                     else if (AsidePattern().IsMatch(folder))
                     {
                         if (TryDeleteTree(folder))
-                            pending.Remove(folder);
+                            Update(p => p.Remove(folder));
                     }
                     else
-                        MoveAndDelete(folder, pending);
+                        MoveAndDelete(folder);
                 }
-                Save(pending);
             }
         }
         catch (Exception ex)
@@ -62,37 +84,35 @@ internal static partial class SettingsCleanup
         }
     }
 
-    private static void Delete(string name)
+    private static SettingsOutcome Delete(string name)
     {
         try
         {
             lock (Gate)
-            {
-                var pending = Load();
-                if (!MoveAndDelete(name, pending))
-                    Deferred.Enqueue(name);
-                Save(pending);
-            }
+                return MoveAndDelete(name);
         }
         catch (Exception ex)
         {
             Host.Log($"{name}: settings folder not deleted: {ex.Message}");
+            return SettingsOutcome.Failed;
         }
     }
 
-    // Renaming first makes an in-use folder fail before anything inside it is deleted.
-    private static bool MoveAndDelete(string name, HashSet<string> pending)
+    // An open file blocks the rename; a loaded DLL does not, it only fails the delete, so the aside is retried at the next start.
+    private static SettingsOutcome MoveAndDelete(string name)
     {
         var dir = Path.Combine(Root, name);
         if (!Present(dir))
         {
-            pending.Remove(name);
-            return true;
+            Update(p => p.Remove(name));
+            return SettingsOutcome.Deleted;
         }
         var aside = $"{name}.del-{Guid.NewGuid():N}";
-        pending.Add(name);
-        pending.Add(aside);
-        Save(pending);
+        if (!Update(p => p.Add(name) | p.Add(aside)))
+        {
+            Host.Log($"{name}: settings folder not deleted, the pending list could not be saved");
+            return SettingsOutcome.Failed;
+        }
         try
         {
             if ((File.GetAttributes(dir) & FileAttributes.Directory) == 0)
@@ -102,14 +122,14 @@ internal static partial class SettingsCleanup
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            pending.Remove(aside);
+            Update(p => p.Remove(aside));
             Host.Log($"{name}: settings folder is in use, deleted at the next start ({ex.Message})");
-            return false;
+            return SettingsOutcome.InUse;
         }
-        pending.Remove(name);
+        Update(p => p.Remove(name));
         if (TryDeleteTree(aside))
-            pending.Remove(aside);
-        return true;
+            Update(p => p.Remove(aside));
+        return SettingsOutcome.Deleted;
     }
 
     private static bool TryDeleteTree(string folder)
@@ -132,10 +152,10 @@ internal static partial class SettingsCleanup
         }
     }
 
-    // A junction or link is removed as itself; its target is never entered.
+    // A junction or link is removed as itself; its target is never entered. Other reparse points, such as OneDrive folders, are emptied.
     private static void DeleteTree(DirectoryInfo d)
     {
-        if ((d.Attributes & FileAttributes.ReparsePoint) == 0)
+        if (d.LinkTarget == null)
         {
             foreach (var i in d.GetFileSystemInfos())
             {
@@ -144,7 +164,7 @@ internal static partial class SettingsCleanup
                     DeleteTree(sub);
                     continue;
                 }
-                if ((i.Attributes & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) == FileAttributes.ReadOnly)
+                if ((i.Attributes & FileAttributes.ReadOnly) != 0 && i.LinkTarget == null)
                     i.Attributes &= ~FileAttributes.ReadOnly;
                 i.Delete();
             }
@@ -180,41 +200,81 @@ internal static partial class SettingsCleanup
         }
     }
 
-    private static HashSet<string> Load()
+    // Plugin names and their asides only, so a crafted record cannot name an 8.3 alias such as TEXTUR~1.
+    private static bool Recorded(string n)
     {
-        if (_pending != null)
-            return _pending;
-        _pending = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var m = AsidePattern().Match(n);
+        return PluginSignature.ValidName(m.Success ? n[..m.Index] : n) && DirectChild(n);
+    }
+
+    // Read fresh each time so another client on the same HomeDir keeps its entries; null when it cannot be read.
+    private static HashSet<string>? Load()
+    {
+        var pending = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             if (File.Exists(PendingPath))
                 foreach (var n in JsonSerializer.Deserialize<string[]>(File.ReadAllText(PendingPath)) ?? Array.Empty<string>())
-                    if (n != null && DirectChild(n))
-                        _pending.Add(n);
+                    if (n != null && Recorded(n))
+                        pending.Add(n);
+            return pending;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        catch (JsonException ex)
         {
             Host.Log("pending settings deletes not read: " + ex.Message);
+            return pending;
         }
-        return _pending;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Host.Log("pending settings deletes not read: " + ex.Message);
+            return null;
+        }
     }
 
-    private static void Save(HashSet<string> pending)
+    // Caller holds Gate; the mutex serialises the read and write with other processes on the same HomeDir.
+    private static bool Update(Func<HashSet<string>, bool> change)
+    {
+        var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(Host.HomeDir).ToUpperInvariant())))[..32];
+        using var other = new Mutex(false, @"Local\ChaosGate.SettingsCleanup." + id);
+        try
+        {
+            if (!other.WaitOne(5000))
+            {
+                Host.Log("pending settings deletes not saved: another client holds the list");
+                return false;
+            }
+        }
+        catch (AbandonedMutexException)
+        {
+        }
+        try
+        {
+            return Load() is { } pending && (!change(pending) || Save(pending));
+        }
+        finally
+        {
+            other.ReleaseMutex();
+        }
+    }
+
+    private static bool Save(HashSet<string> pending)
     {
         try
         {
             if (pending.Count == 0)
             {
                 File.Delete(PendingPath);
-                return;
+                return true;
             }
             var tmp = PendingPath + ".tmp";
             File.WriteAllText(tmp, JsonSerializer.Serialize(pending.Order(StringComparer.OrdinalIgnoreCase).ToArray()));
             File.Move(tmp, PendingPath, true);
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Host.Log("pending settings deletes not saved: " + ex.Message);
+            return false;
         }
     }
 }
