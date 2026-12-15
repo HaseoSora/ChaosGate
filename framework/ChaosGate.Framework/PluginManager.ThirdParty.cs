@@ -10,6 +10,7 @@ internal sealed class ThirdPartyOffer
         Entry = entry;
         RepoUrl = repoUrl;
         RepoName = PluginManager.RepoName(repoUrl);
+        Host = ThirdParty.HostOf(repoUrl);
         Label = ThirdParty.LabelPrefix + RepoName;
         Manifest = RemotePlugin.ManifestOf(entry);
     }
@@ -17,6 +18,7 @@ internal sealed class ThirdPartyOffer
     public SignedPlugin Entry { get; }
     public string RepoUrl { get; }
     public string RepoName { get; }
+    public string Host { get; }
     public string Label { get; }
     public PluginManifest Manifest { get; }
     public string Key => RepoUrl + " " + Entry.InternalName + " " + Entry.Version + " " + Entry.Sha256;
@@ -34,15 +36,13 @@ internal static partial class PluginManager
 
     private static string ThirdOriginsDir => Path.Combine(Host.HomeDir, "plugin-origins-third-party");
 
-    public static bool ThirdPartyChecking => ThirdPartyFetching.Count > 0;
-
     /// <summary>Third-party lists are loaded but nothing is offered until an official list says which names are taken.</summary>
     public static bool ThirdPartyWaiting { get; private set; }
 
     /// <summary>True while third-party offers wait for an official list check that is still to come.</summary>
     public static bool OfficialListPending => OfficialCheckRunning || RemoteActive && !_remoteChecked && !_officialFailed;
 
-    private static bool OfficialCheckRunning => RemoteActive && _mainPending && Checking;
+    private static bool OfficialCheckRunning => RemoteActive && _mainPending;
 
     public static string RepoStatus(string url) => ThirdPartyStatus.GetValueOrDefault(url, "");
 
@@ -171,7 +171,7 @@ internal static partial class PluginManager
             if (e?.Installed is { } m && ThirdOriginOf(m) == null)
                 continue;
             var url = ThirdParty.PickRepo(name, e?.Installed != null, ThirdOrigins.GetValueOrDefault(name)?.RepoUrl, State.Repos,
-                (u, n) => ThirdPartyLists.TryGetValue(u, out var l) && l.TryGetValue(n, out var o) && !official.Display.Contains(ThirdParty.DisplayName(o.Entry)),
+                (u, n) => ThirdPartyLists.TryGetValue(u, out var l) && l.TryGetValue(n, out var o) && !official.IsDisplay(ThirdParty.DisplayName(o.Entry)),
                 official.Names.Contains);
             if (url != null)
                 (e ?? Get(name)).ThirdParty = ThirdPartyLists[url][name];
@@ -182,19 +182,23 @@ internal static partial class PluginManager
     private static bool OfficialNamesKnown =>
         !OfficialCheckRunning && (_remoteChecked || Lists.Repo != null && (!RemoteActive || _officialFailed));
 
-    private sealed record OfficialNameSets(HashSet<string> Names, HashSet<string> Display);
+    // Display holds ThirdParty.Fold forms.
+    private sealed record OfficialNameSets(HashSet<string> Names, HashSet<string> Display)
+    {
+        public bool IsDisplay(string name) => Display.Contains(ThirdParty.Fold(name));
+    }
 
     // Internal and display names of every official plugin this session knows, read or cached.
     private static OfficialNameSets OfficialNames()
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var display = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var display = new HashSet<string>(StringComparer.Ordinal);
         void Add(SignedPlugin p)
         {
             names.Add(p.InternalName);
-            display.Add(p.InternalName);
+            display.Add(ThirdParty.Fold(p.InternalName));
             if (p.Name.Length > 0)
-                display.Add(p.Name);
+                display.Add(ThirdParty.Fold(p.Name));
         }
         foreach (var p in RemoteList.Values.Concat(TestingList.Values))
             Add(p.Entry);
@@ -203,17 +207,19 @@ internal static partial class PluginManager
         foreach (var p in (Lists.Repo?.Plugins ?? new()).Concat(TestingLists.Repo?.Plugins ?? new()))
             Add(p);
         names.UnionWith(StableNames);
-        display.UnionWith(StableNames);
+        display.UnionWith(StableNames.Select(ThirdParty.Fold));
         return new OfficialNameSets(names, display);
     }
 
-    private static string? ThirdPartyRefusal(SignedPlugin p)
+    // shownName is the unpacked plugin.json Name, once there is one.
+    private static string? ThirdPartyRefusal(SignedPlugin p, string? shownName = null)
     {
         if (!OfficialNamesKnown)
             return "the official plugin list is not loaded yet";
         var official = OfficialNames();
-        return ThirdParty.Refusal(p, official.Names.Contains, official.Display.Contains,
-            (n, v) => SignedLists.RevokedFor(n, v, Lists.Header, SignedLists.ReleasedIn(Lists.Repo, n), TestingLists.Header));
+        return ThirdParty.Refusal(p, official.Names.Contains, official.IsDisplay,
+            (n, v) => SignedLists.RevokedFor(n, v, Lists.Header, SignedLists.ReleasedIn(Lists.Repo, n), TestingLists.Header))
+            ?? (shownName != null && official.IsDisplay(shownName) ? "an official plugin has this display name" : null);
     }
 
     private static string? OriginRefusal(PluginEntry e, ThirdPartyOffer t) =>
@@ -234,9 +240,9 @@ internal static partial class PluginManager
     }
 
     // Checked before the download, after it and again before the copy replaces anything. Null when it may be installed.
-    private static string? ThirdPartyInstallRefusal(PluginEntry e, ThirdPartyOffer t) =>
+    private static string? ThirdPartyInstallRefusal(PluginEntry e, ThirdPartyOffer t, string? shownName = null) =>
         !State.Repos.Contains(t.RepoUrl, StringComparer.Ordinal) ? "the repository was removed"
-        : ThirdPartyRefusal(t.Entry) ?? OriginRefusal(e, t);
+        : ThirdPartyRefusal(t.Entry, shownName) ?? OriginRefusal(e, t);
 
     private static ThirdPartyOrigin ThirdOriginFor(PluginManifest m, ThirdPartyOffer t, string tree) =>
         new() { InternalName = m.InternalName, Version = m.Version, RepoUrl = t.RepoUrl, TreeSha256 = tree };
@@ -248,8 +254,8 @@ internal static partial class PluginManager
     private static void UpdateThirdParty(PluginEntry e)
     {
         var o = e.Installed is { } m && !e.InstalledOfficial ? ThirdOriginOf(m) : null;
-        e.InstalledThirdPartyRepo = o != null ? RepoName(o.RepoUrl) : null;
-        e.InstalledThirdParty = o != null ? ThirdParty.LabelPrefix + e.InstalledThirdPartyRepo : null;
+        e.InstalledThirdPartyRepo = o != null ? ThirdParty.HostOf(o.RepoUrl) : null;
+        e.InstalledThirdParty = o != null ? ThirdParty.LabelPrefix + RepoName(o.RepoUrl) : null;
     }
 
     private static string ClipError(string s) => new(s.Where(c => !char.IsControl(c)).Take(120).ToArray());

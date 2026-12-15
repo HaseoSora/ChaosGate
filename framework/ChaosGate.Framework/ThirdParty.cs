@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text;
 using System.Text.Json;
 
 namespace ChaosGate;
@@ -31,6 +33,8 @@ internal static class ThirdParty
             problem = "Not a valid address.";
         else if (u.Scheme != Uri.UriSchemeHttps)
             problem = "Only https:// addresses can be added.";
+        else if (u.IdnHost.EndsWith('.'))
+            problem = "Remove the dot at the end of the host name.";
         else if (!PluginSignature.ThirdPartyUrl(u))
             problem = "Use an https:// address without a port or user name.";
         else if (OfficialLooking(u))
@@ -48,8 +52,9 @@ internal static class ThirdParty
             return true;
         if (host is not ("github.com" or "www.github.com" or "raw.githubusercontent.com"))
             return false;
+        // GitHub names never hold an escape, so any one is treated as hiding the organisation.
         var first = u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
-        return Uri.UnescapeDataString(first).Equals("dotChaosGate", StringComparison.OrdinalIgnoreCase);
+        return first.Contains('%') || Clip(Uri.UnescapeDataString(first), MaxUrl, lines: false).Equals("dotChaosGate", StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool SameUrl(string? a, string? b) => a != null && b != null && string.Equals(a, b, StringComparison.Ordinal);
@@ -63,7 +68,7 @@ internal static class ThirdParty
         return Clip(parts.Length >= 2 ? u.IdnHost + "/" + Uri.UnescapeDataString(parts[0]) : u.IdnHost, 48, lines: false);
     }
 
-    public static string Label(string url) => LabelPrefix + RepoName(url);
+    public static string HostOf(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.IdnHost : "unknown";
 
     /// <summary>Null when the entry can be listed: valid name and version, a https download, its size and SHA-256.</summary>
     public static string? CheckEntry(SignedPlugin p) =>
@@ -84,6 +89,36 @@ internal static class ThirdParty
         ?? (revoked(p.InternalName, p.Version) != null ? $"version {p.Version} was revoked" : null);
 
     public static string DisplayName(SignedPlugin p) => p.Name.Length > 0 ? p.Name : p.InternalName;
+
+    // Cyrillic and Greek letters that read as the Latin letter below them, after lower-casing.
+    private const string Lookalike = "аеорсухіјѕԁһкмнтвαβεζηικμνορτυχ";
+    private const string LookalikeLatin = "aeopcyxijsdhkmhtbabezhikmnoptyx";
+
+    /// <summary>The form two display names are compared in: NFKC, no marks, format characters or blank letters, single spaces, lower case, common lookalikes as Latin.</summary>
+    public static string Fold(string s)
+    {
+        var sb = new StringBuilder(s.Length);
+        var space = false;
+        foreach (var c in s.Normalize(NormalizationForm.FormKC))
+        {
+            var cat = char.GetUnicodeCategory(c);
+            if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format || char.IsControl(c)
+                || c is '\u115F' or '\u1160' or '\u3164' or '\uFFA0' or '\u2800')
+                continue;
+            if (cat == UnicodeCategory.SpaceSeparator || char.IsWhiteSpace(c))
+            {
+                space = sb.Length > 0;
+                continue;
+            }
+            if (space)
+                sb.Append(' ');
+            space = false;
+            var l = char.ToLowerInvariant(c);
+            var k = Lookalike.IndexOf(l);
+            sb.Append(k >= 0 ? LookalikeLatin[k] : l);
+        }
+        return sb.ToString();
+    }
 
     /// <summary>The repository that may offer the plugin: for an installed copy only the one it came from, else the first that lists it.</summary>
     public static string? PickRepo(string name, bool installed, string? originUrl, IEnumerable<string> repoUrls,
@@ -143,8 +178,13 @@ internal static class ThirdParty
             return bad.Replace("the signed ", "the listed ");
         try
         {
-            if (PluginSignature.CheckManifest(dest, p) is { } wrong)
+            if (PluginSignature.CheckManifest(dest, p, a => Clip(a, 64, lines: false)) is { } wrong)
                 return PluginSignature.Fail(dest, wrong.Replace("signed entry", "list entry"));
+            if (PluginSignature.ManifestName(dest) is not { } name)
+                return PluginSignature.Fail(dest, "plugin.json has a repeated key or an invalid name");
+            var shown = Clip(name, 64, lines: false);
+            if ((shown.Length > 0 ? shown : p.InternalName) != DisplayName(p))
+                return PluginSignature.Fail(dest, "the plugin name in plugin.json does not match the list entry");
             tree = PluginSignature.TreeHash(dest);
             if (IsHash(p.TreeSha256) && tree != p.TreeSha256)
                 return PluginSignature.Fail(dest, "unpacked files do not match the listed file hash");
