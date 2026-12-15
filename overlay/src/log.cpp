@@ -151,6 +151,7 @@ void MinuteTick()
     const Snap hc = Take(hashCopy), hf = Take(hashFnv);
     const uint64_t rejects = Take(prefixRejects);
     const Snap pc = Take(postCopyNs), pf = Take(postFilterNs), pt = Take(postTotalNs);
+    const Snap sw = Take(submitWait), pr = Take(presetRecord), cf = Take(chainFrame);
     if (due == 0)
         return;
     if (dp)
@@ -179,6 +180,11 @@ void MinuteTick()
             "filter %.1f/%.1f, total %.1f/%.1f",
             (unsigned long long)pt.n, pc.Avg() / 1000.0, pc.max / 1000.0, pf.Avg() / 1000.0, pf.max / 1000.0, pt.Avg() / 1000.0,
             pt.max / 1000.0);
+    if (pr.n || sw.max >= 1000)
+        Log("perf: submit parts in the last minute, avg/max us: slot wait %llu/%llu, preset record %llu/%llu (%llu frames), "
+            "librashader frame %llu/%llu",
+            sw.Avg(), (unsigned long long)sw.max, pr.Avg(), (unsigned long long)pr.max, (unsigned long long)pr.n, cf.Avg(),
+            (unsigned long long)cf.max);
 }
 
 } // namespace perf

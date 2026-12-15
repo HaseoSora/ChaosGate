@@ -665,7 +665,10 @@ bool EnsureBackend(DXGI_FORMAT fmt)
 bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
 {
     const int slot = (int)(g_gpu.draws % kRing);
-    if (!WaitSlot(slot)) {
+    const int64_t waitStart = perf::Now();
+    const bool waited = WaitSlot(slot);
+    perf::submitWait.Add(perf::Since(waitStart));
+    if (!waited) {
         g_checkRemoved = true;
         return false;
     }
