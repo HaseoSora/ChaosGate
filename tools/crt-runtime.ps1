@@ -4,7 +4,11 @@ param(
     [string]$Stub = '',
     [ValidateSet('Full', 'Std')][string]$MegaBezel = 'Full',
     # Words that must not appear in any staged file; publish.ps1 passes its Get-PrivateNeedles.
-    [string[]]$Needles = @(@([Environment]::UserName) + ("$env:CHAOSGATE_PRIVATE_WORDS" -split ',' | ForEach-Object { $_.Trim() }) | Where-Object { $_.Length -ge 3 })
+    [string[]]$Needles = @(@([Environment]::UserName) + ("$env:CHAOSGATE_PRIVATE_WORDS" -split ',' | ForEach-Object { $_.Trim() }) | Where-Object { $_.Length -ge 3 }),
+    # The committed pin the archive must match; publish.ps1 passes plugins HEAD:Crt/runtime/crt-runtime.zip.sha256.
+    [string]$ExpectedSha256 = '',
+    # Accept whatever hash results, for a deliberate runtime change.
+    [switch]$Repin
 )
 # Writes the CRT plugin's runtime into $Out: crt-runtime.zip (librashader, dxcompiler, the D3DX9 stub and the shaders),
 # crt-runtime.zip.sha256 and crt-runtime.dlls.sha256 (rel=sha per DLL) for the plugin build, and the licence notices
@@ -28,9 +32,10 @@ $mbPin = @{
         'shaders/base/common/royale-geometry-functions.inc' = @('5a2ebb51ac988bd325df0d0300d9248186b8ded7ae40078bb48fdc3874eeaa17', 'b53451aedaa9a34956c673a167fd103bd3e2774d1158b2b9b029f5210b6f0ecb')
     }
 }
-# Changed files in third_party\shaders\slang-shaders: SHA-256 of the upstream file at the UPSTREAM.txt commit, then of ours.
+# Changed files in third_party\shaders\slang-shaders: SHA-256 of the upstream file at the UPSTREAM.txt commit, of the
+# unmodified in-repo copy (some files are kept with CRLF line endings, otherwise identical to upstream), then of ours.
 $slangModified = @{
-    'crt/shaders/crt-royale/src/geometry-functions.h' = @('8a6551d97c4a352b080681f665fed4a8ff82d717b75320f3b44c22d888052bae', '56c01911671f40b84c6c1d0d108ad49ba9dd5adbac1b49b79831e05148619905')
+    'crt/shaders/crt-royale/src/geometry-functions.h' = @('0a4e93cc2f6bf524d7b83b777817fde65c83d7c5a7e390eda640e966bb5ad53d', '8a6551d97c4a352b080681f665fed4a8ff82d717b75320f3b44c22d888052bae', '56c01911671f40b84c6c1d0d108ad49ba9dd5adbac1b49b79831e05148619905')
 }
 $dxcPin = @{
     Url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip'
@@ -121,8 +126,25 @@ function Test-Pinned([string]$path, [string]$sha) {
     if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $sha.ToUpper()) { throw "$(Split-Path $path -Leaf) does not match its pinned SHA-256." }
 }
 
+# git status misses a -text file left CRLF by an older checkout (its stat data is unchanged); ls-files --eol shows it.
+function Assert-CleanSources {
+    $paths = @('third_party/shaders', 'third_party/librashader', 'third_party/dxc', 'overlay/compat/d3dx9_43.c')
+    $dirty = @(git -C $root status --porcelain --untracked-files=all -- @paths)
+    if ($LASTEXITCODE) { throw 'git status failed; the runtime is built only from a git checkout.' }
+    if ($dirty.Count) { throw "Packed sources are modified or untracked ($($dirty.Count), first: $($dirty[0].Trim())); nothing written." }
+    $eol = @(git -C $root ls-files --eol -- @paths)
+    if ($LASTEXITCODE -or -not $eol.Count) { throw 'git ls-files failed; the runtime is built only from a git checkout.' }
+    $stale = @($eol | Where-Object { $_ -match '^i/(\S*)\s+w/(\S*)\s+attr/-text\s' -and $Matches[1] -ne $Matches[2] })
+    if ($stale.Count) { throw "Packed sources differ from the index in line endings ($($stale.Count), first: $(($stale[0] -split "`t")[-1])); re-check them out. Nothing written." }
+}
+
+if (-not $Repin -and $ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') { throw 'Pass -ExpectedSha256 with the committed pin, or -Repin for a deliberate runtime change.' }
+Assert-CleanSources
+
 $work = Join-Path ([IO.Path]::GetTempPath()) "chaosgate-crt-runtime-$PID"
+$staged = "$work-out"
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+if (Test-Path $staged) { Remove-Item -Recurse -Force $staged }
 New-Item -ItemType Directory -Force $work | Out-Null
 try {
     # librashader
@@ -167,7 +189,7 @@ try {
     $slang = Join-Path $work 'shaders\slang-shaders'
     New-Item -ItemType Directory -Force $slang | Out-Null
     Copy-Item (Join-Path $root 'third_party\shaders\slang-shaders\*') $slang -Recurse
-    foreach ($rel in $slangModified.Keys) { Test-Pinned (Join-Path $slang ($rel -replace '/', '\')) $slangModified[$rel][1] }
+    foreach ($rel in $slangModified.Keys) { Test-Pinned (Join-Path $slang ($rel -replace '/', '\')) $slangModified[$rel][2] }
     $mb = Join-Path $slang 'bezel\Mega_Bezel'
     $zip = [IO.Compression.ZipFile]::OpenRead((Get-Pinned $mbPin))
     try {
@@ -201,9 +223,8 @@ try {
     $sorted = [Collections.Generic.List[object]]::new()
     foreach ($f in Get-ChildItem $work -Recurse -File) { $sorted.Add([pscustomobject]@{ Rel = $f.FullName.Substring($work.Length + 1).Replace('\', '/'); Full = $f.FullName; Size = $f.Length }) }
     $sorted.Sort([Comparison[object]] { param($a, $b) [string]::CompareOrdinal($a.Rel, $b.Rel) })
-    if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
-    New-Item -ItemType Directory -Force $Out | Out-Null
-    $archive = Join-Path $Out 'crt-runtime.zip'
+    New-Item -ItemType Directory -Force $staged | Out-Null
+    $archive = Join-Path $staged 'crt-runtime.zip'
     $z = [IO.Compression.ZipFile]::Open($archive, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($f in $sorted) {
@@ -217,20 +238,24 @@ try {
     foreach ($n in $notices) {
         $from = Join-Path $work ($n -replace '/', '\')
         if (-not (Test-Path $from)) { throw "notice $n is missing." }
-        $to = Join-Path $Out ($n -replace '/', '\')
+        $to = Join-Path $staged ($n -replace '/', '\')
         New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
         Copy-Item $from $to
     }
     $bytes = (Get-Item $archive).Length
-    if ($bytes -gt $maxBytes) { Remove-Item -Recurse -Force $Out; throw "crt-runtime.zip is $bytes bytes, over the $maxBytes limit." }
+    if ($bytes -gt $maxBytes) { throw "crt-runtime.zip is $bytes bytes, over the $maxBytes limit." }
     if ($bytes -gt $warnBytes) { Write-Warning "crt-runtime.zip is $bytes bytes, close to the 32 MB plugin limit." }
     $sha = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+    if (-not $Repin -and $sha -ne $ExpectedSha256.ToLower()) { throw "crt-runtime.zip has SHA-256 $sha, not the committed pin $($ExpectedSha256.ToLower()); nothing written. Use -Repin only for a deliberate runtime change." }
     [IO.File]::WriteAllText("$archive.sha256", $sha)
     $dlls = $sorted | Where-Object { $_.Rel -like '*.dll' } | ForEach-Object { "$($_.Rel)=$((Get-FileHash $_.Full -Algorithm SHA256).Hash.ToLower())" }
-    [IO.File]::WriteAllText((Join-Path $Out 'crt-runtime.dlls.sha256'), ($dlls -join "`n"))
+    [IO.File]::WriteAllText((Join-Path $staged 'crt-runtime.dlls.sha256'), ($dlls -join "`n"))
+    if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
+    New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
+    Copy-Item $staged $Out -Recurse
     $size = ($sorted | Measure-Object Size -Sum).Sum
-    "crt-runtime.zip ($MegaBezel Mega Bezel): $($sorted.Count) files, $([Math]::Round($size / 1MB, 1)) MB unpacked, $([Math]::Round((Get-Item $archive).Length / 1MB, 1)) MB, SHA-256 $sha"
+    "crt-runtime.zip ($MegaBezel Mega Bezel): $($sorted.Count) files, $([Math]::Round($size / 1MB, 1)) MB unpacked, $([Math]::Round($bytes / 1MB, 1)) MB, SHA-256 $sha"
 }
 finally {
-    Remove-Item -Recurse -Force $work, "$work-stub" -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $work, "$work-stub", $staged -ErrorAction SilentlyContinue
 }
