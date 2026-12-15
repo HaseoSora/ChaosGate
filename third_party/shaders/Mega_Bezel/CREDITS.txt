@@ -1,0 +1,6 @@
+Mega Bezel by HyperspaceMadness.
+
+It uses shaders by Guest.r (Guest-Advanced), EasyMode, CGCW (LCD Grid), DariusG (GDV Mini), Dogway (Grade),
+Hyllian (SGENDPT), Aliaspider (GTU), Sp00kyFox (MDAPT, ScaleFX), Trogglemonkey (Royale 3D curvature) and
+Flyguy (text), with ports and help by Hunterk; graphics feedback by Duimon, TheNamec and Soqueroeu.
+The full acknowledgements are in Mega_Bezel/README.md.

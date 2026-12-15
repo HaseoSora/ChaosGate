@@ -1,0 +1,10 @@
+Unmodified shader sources from https://github.com/libretro/slang-shaders
+Commit 5abc83746610d90cced73d6fbe66538a2335fee1
+
+These are the files the game's own CRT Lottes Fast and CRT Royale (High) filters use, plus
+blurs/shaders/royale/blur9x9.slang and vertex-shader-blur-one-pass.h, which Mega Bezel (bezel/Mega_Bezel) reads from
+here. ChaosGate loads them at run time through librashader; they are not compiled into ChaosGate.
+
+crt/crt-lottes-fast.slangp, crt/shaders/crt-lottes-fast.slang: Unlicense (public domain), see the file header.
+crt/crt-royale.slangp, crt/shaders/crt-royale/: GNU GPL version 2 or later, see crt/shaders/crt-royale/LICENSE.TXT.
+blurs/shaders/royale/, include/: MIT, in each file header; include/compat_macros.inc has no header and ships with the same repository.
