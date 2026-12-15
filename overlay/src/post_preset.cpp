@@ -186,9 +186,10 @@ const Lib* Load(const std::string& library, std::string* why)
         if (Exists(stub) && LoadQuiet(stub, kSearch))
             Log("post filter: no DirectX 9 runtime, librashader uses its stub");
     }
-    // Only the DirectX Shader Compiler beside librashader.dll: librashader delay-loads it by name, which finds this one.
+    // The DirectX Shader Compiler beside librashader.dll, loaded first so the by-name delay load normally binds to it;
+    // not guaranteed if the game has loaded another dxcompiler.dll.
     const std::wstring dxc = folder + L"\\dxcompiler.dll";
-    const bool dxil = Exists(dxc) && LoadQuiet(dxc, kSearch);
+    const HMODULE dxcModule = Exists(dxc) ? LoadQuiet(dxc, kSearch) : nullptr;
     HMODULE m = LoadQuiet(path, kSearch);
     const DWORD err = m ? 0 : GetLastError();
     if (!m) {
@@ -197,6 +198,8 @@ const Lib* Load(const std::string& library, std::string* why)
         else
             *why = "librashader.dll could not be loaded (error " + std::to_string(err) + ").";
         Log("post filter: %s", why->c_str());
+        if (dxcModule)
+            FreeLibrary(dxcModule);
         return nullptr;
     }
     PFN_libra_instance_abi_version abi = nullptr;
@@ -216,11 +219,13 @@ const Lib* Load(const std::string& library, std::string* why)
     if (!all || abiV != LIBRASHADER_CURRENT_ABI || apiV < 2) {
         *why = "this librashader.dll does not fit (ABI " + std::to_string(abiV) + ", API " + std::to_string(apiV) + "; 0.6 or later is needed).";
         Log("post filter: %s", why->c_str());
+        if (dxcModule)
+            FreeLibrary(dxcModule);
         return nullptr;
     }
     l.api = std::min<size_t>(apiV, LIBRASHADER_CURRENT_VERSION);
     l.folder = folder;
-    l.dxil = dxil;
+    l.dxil = dxcModule != nullptr;
     g_lib = l;
     g_libLoaded = true;
     Log("post filter: librashader loaded from %s (API %zu, DX12 %s)", ToUtf8(folder).c_str(), apiV, l.dxil ? "DXIL" : "off, no dxcompiler.dll");
