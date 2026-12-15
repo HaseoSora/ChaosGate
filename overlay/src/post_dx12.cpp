@@ -913,8 +913,6 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     const libra_error_t framed = p.lib->dxFrame(&p.chain, list, (size_t)p.frames, in, out, nullptr, nullptr, &opt);
     const uint64_t frameUs = perf::Since(frameStart);
     perf::chainFrame.Add(frameUs);
-    if (p.frames == 0)
-        Log("post filter: first preset frame recorded in %llu us", (unsigned long long)frameUs);
     const bool ran = preset::Ok(*p.lib, framed, &why);
     // The chain binds its own heaps and root signature.
     Bind(t, list);
@@ -926,6 +924,8 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
             list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, g.readback, (UINT64)q * sizeof(uint64_t));
         return;
     }
+    if (p.frames == 0)
+        Log("post filter: first preset frame recorded in %llu us", (unsigned long long)frameUs);
     p.frames++;
     Move(list, p.dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
