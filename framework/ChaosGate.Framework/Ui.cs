@@ -357,8 +357,8 @@ public static unsafe class Ui
             _inputWas = new byte[size];
         }
         var buf = _inputBuf.AsSpan(0, size);
-        var n = Encoding.UTF8.GetBytes((value ?? "").AsSpan(0, Math.Min((value ?? "").Length, maxBytes)), buf);
-        n = Math.Min(n, maxBytes);
+        // Stops at a whole character when the text does not fit.
+        System.Text.Unicode.Utf8.FromUtf16(value ?? "", buf[..^1], out var read, out var n);
         buf[n] = 0;
         buf[..n].CopyTo(_inputWas);
         bool r;
@@ -373,7 +373,7 @@ public static unsafe class Ui
         if (len < 0)
             len = size;
         // Unchanged bytes decode to the string already held; skip the new string.
-        if (len == n && buf[..len].SequenceEqual(_inputWas.AsSpan(0, n)) && value != null && n == Encoding.UTF8.GetByteCount(value))
+        if (len == n && buf[..len].SequenceEqual(_inputWas.AsSpan(0, n)) && value != null && read == value.Length)
             return r;
         var text = Encoding.UTF8.GetString(buf[..len]);
         if (text != value)
