@@ -153,8 +153,6 @@ const char* RowProblem(const StreamTexture& row, uint64_t length)
         return fit;
     if (uint64_t(row.width) * row.artHeight != uint64_t(row.height) * row.artWidth)
         return fit;
-    if (row.artWidth > uint64_t(row.width) * kMaxScale || row.artHeight > uint64_t(row.height) * kMaxScale)
-        return "art is over 8 times the texture size";
     const uint64_t bytes = bc::ArtBytes(row.format, row.artWidth, row.artHeight);
     const uint32_t block = bc::BlockBytes(row.format);
     if (!bytes || (block && row.offset % block))
@@ -695,13 +693,17 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
             return Refuse("file is over 32 GiB");
         pack->rows.reserve(count);
         pack->byHash.reserve(count);
-        uint32_t skipped = 0, blockRows = 0;
+        uint32_t skipped = 0, overScale = 0, blockRows = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const StreamTexture& row = rows[i];
             char why[112];
             if (const char* problem = RowProblem(row, uint64_t(bytes.QuadPart))) {
                 snprintf(why, sizeof why, "texture %u: %s", i, problem);
                 return Refuse(why);
+            }
+            if (row.artWidth > uint64_t(row.width) * kMaxScale || row.artHeight > uint64_t(row.height) * kMaxScale) {
+                overScale++;
+                continue;
             }
             const auto range = pack->byHash.equal_range(row.hash);
             if (std::any_of(range.first, range.second, [&](const auto& kv) {
@@ -730,7 +732,7 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
             pack->rows.push_back(std::move(r));
         }
         if (pack->rows.empty())
-            return Refuse("no texture is 1024 or smaller on both sides");
+            return Refuse("no texture is 1024 or smaller with art up to 8x");
         pack->lowDrops.reset(new std::atomic<uint8_t>[pack->rows.size()]());
         std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
         if (!LockRegistry(lk))
@@ -757,11 +759,13 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
         g_packCount = uint32_t(g_packs.size());
         g_regGen++;
         lk.unlock();
-        char blockNote[48] = "";
+        char blockNote[48] = "", overNote[48] = "";
         if (blockRows)
             snprintf(blockNote, sizeof blockNote, ", %u as BC blocks", blockRows);
-        Log("texswap: texture pack %u opened: %zu textures in %zu sizes, up to %ux, %llu MB of art%s%s", handle, usable, sizes,
-            maxScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), blockNote, skipped ? "; textures over 1024 skipped" : "");
+        if (overScale)
+            snprintf(overNote, sizeof overNote, "; %u textures with art over 8x skipped", overScale);
+        Log("texswap: texture pack %u opened: %zu textures in %zu sizes, up to %ux, %llu MB of art%s%s%s", handle, usable, sizes,
+            maxScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), blockNote, skipped ? "; textures over 1024 skipped" : "", overNote);
         return handle;
     } catch (...) {
         return Refuse("out of memory");
