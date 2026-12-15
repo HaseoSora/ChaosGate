@@ -13,6 +13,7 @@ internal static partial class PluginManager
     private static string OverlayIniPath => Path.Combine(Host.HomeDir, "overlay.ini");
 
     private const int MaxPromoteKeys = 16;
+    private static int _overCapLogged;
 
     internal static bool IsRenderThread => _renderThread != 0 && Environment.CurrentManagedThreadId == _renderThread;
 
@@ -108,6 +109,11 @@ internal static partial class PluginManager
         }
         if (best.Count == 0)
             return null;
+        if (withDefaults && best.Count > MaxPromoteKeys && best.Count != _overCapLogged)
+        {
+            _overCapLogged = best.Count;
+            Host.Log($"{best.Count} textures asked to be held from game start; only {MaxPromoteKeys} are held, the others change at their next upload or by a late search");
+        }
         return string.Join(";", best.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).Take(MaxPromoteKeys).Select(kv => $"{kv.Key} x{kv.Value}"));
     }
 
