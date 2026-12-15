@@ -94,8 +94,9 @@ function Publish-Plugins([string]$target, [string[]]$only) {
         if ($env:CHAOSGATE_PUBLIC -and (Test-LocalOnly $name)) { throw "plugin $name is local-only and is never built public" }
         $staging = Join-Path $env:TEMP "chaosgate-plugin-$name"
         if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
-        # The CRT runtime (librashader, dxcompiler, shaders) ships in the Crt plugin; public builds always repack it.
-        if ($name -eq 'Crt' -and ($env:CHAOSGATE_PUBLIC -or -not (Test-Path (Join-Path $_.DirectoryName 'runtime\crt-runtime.zip.sha256')))) {
+        # The CRT runtime (librashader, dxcompiler, shaders) ships in the Crt plugin; public builds always repack it, and a
+        # fresh clone has only the tracked pins.
+        if ($name -eq 'Crt' -and ($env:CHAOSGATE_PUBLIC -or -not (Test-Path (Join-Path $_.DirectoryName 'runtime\crt-runtime.zip')))) {
             $scan = if ($env:CHAOSGATE_PUBLIC) { @{ Needles = Get-PrivateNeedles } } else { @{} }
             $pin = "$(git -C (Join-Path $root 'plugins') show HEAD:Crt/runtime/crt-runtime.zip.sha256 2>$null)".Trim()
             if ($LASTEXITCODE -or $pin -notmatch '^[0-9a-f]{64}$') { throw 'No committed CRT runtime pin at plugins HEAD:Crt/runtime/crt-runtime.zip.sha256.' }
