@@ -16,7 +16,7 @@ struct Target {
     ID3D12DescriptorHeap* srvHeap; // the overlay's, bound again after a preset chain bound its own
 };
 
-// Once per overlay list, at its start: the overlay's SRV heap, plus our sampler heap while a preset chain is alive and
+// Once per overlay list, at its start: the overlay's SRV heap, plus the overlay's own sampler heap while a preset chain is alive and
 // for a few frames after.
 void BindHeaps(const Target& t, ID3D12GraphicsCommandList* list);
 // Before or after the overlay's draws: back buffer in RENDER_TARGET, bound as rtv, the overlay's SRV heap set. Leaves both so.
