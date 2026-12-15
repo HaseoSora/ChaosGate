@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 22;
+constexpr uint32_t kApiVersion = 24;
 #else
-constexpr uint32_t kApiVersion = 21;
+constexpr uint32_t kApiVersion = 23;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -264,10 +264,17 @@ struct NativeApi {
 
     // v21: the game's CRT filter (crt.h), read only; 1 when available. The post filter over the whole finished frame
     // (post.h): set replaces the request (kind 0 turns it off); status 0 off, 1 running, 2 waiting while the game's CRT
-    // filter is on, 3 not available on this renderer, 4 off after a renderer error.
+    // filter is on, 3 not available on this renderer, 4 off after a renderer error, 5 the game's CRT setting not readable.
     uint8_t (*crtState)(CrtState* out, uint32_t size);
     void (*postFilterSet)(const PostFilterParams* p, uint32_t size);
     uint8_t (*postFilterStatus)();
+
+    // v23: code caves (codewrite.h), executable blocks near the client image reached by a jmp from a code patch. caveAt
+    // gives the address to build for, or 0 with *reason 1 bad key or capacity, 2 no memory near the image, 3 arena full,
+    // 4 too many blocks. caveWrite writes the block once: 0 done or already the same bytes, 1 other bytes there,
+    // 2 VirtualProtect failed, 3 refused, 4 written but the page stayed writable (do not use). Blocks are never freed.
+    uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason);
+    uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
 };
 
 // Filled in by the framework's Initialize.

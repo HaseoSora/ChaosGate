@@ -2,7 +2,9 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -15,6 +17,7 @@ namespace {
 
 std::mutex g_codeWrite;
 #ifdef CG_TEST
+std::atomic<bool> g_failCaveRestore{false};
 std::mutex g_trapOnly;
 std::atomic<bool> g_split{false};
 #endif
@@ -117,6 +120,106 @@ uint8_t SwapQword(uint64_t block, uint32_t shift, uint32_t len, const uint8_t* f
         current = seen;
     }
     return kMismatch;
+}
+
+struct Cave {
+    char key[kCaveKeyMax + 1];
+    uint32_t offset, capacity;
+    bool current, writable;
+};
+constexpr uint32_t kMaxCaves = 256;
+Cave g_caves[kMaxCaves];
+uint32_t g_caveCount = 0;
+uint8_t* g_arena = nullptr;
+uint32_t g_arenaUsed = 0;
+bool g_arenaFailed = false;
+// Below 2 GB with room for the instruction holding the rel32.
+constexpr uint64_t kReach = 0x7FFF0000ull;
+
+uint64_t AlignDown(uint64_t v, uint64_t a) { return v & ~(a - 1); }
+uint64_t AlignUp(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+
+uint8_t* TryArena(uint64_t at, uint64_t imageBase, uint64_t imageEnd)
+{
+    if (at + kCaveArena > imageBase + kReach || imageEnd > at + kReach)
+        return nullptr;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery((void*)at, &mbi, sizeof(mbi)) || mbi.State != MEM_FREE || (uint64_t)mbi.BaseAddress + mbi.RegionSize < at + kCaveArena)
+        return nullptr;
+    return (uint8_t*)VirtualAlloc((void*)at, kCaveArena, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+// Free 64 KB within reach of every byte of the image: below it first, then above.
+uint8_t* AllocNear(uint64_t base, uint64_t size)
+{
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uint64_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 0x10000;
+    const uint64_t minApp = AlignUp((uint64_t)si.lpMinimumApplicationAddress, gran), maxApp = (uint64_t)si.lpMaximumApplicationAddress;
+    const uint64_t end = base + size;
+    const uint64_t lo = std::max(minApp, end > kReach ? AlignUp(end - kReach, gran) : 0);
+    for (uint64_t a = base >= kCaveArena ? AlignDown(base - kCaveArena, gran) : 0; a >= lo && a + kCaveArena <= base;) {
+        if (uint8_t* p = TryArena(a, base, end))
+            return p;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery((void*)a, &mbi, sizeof(mbi)))
+            break;
+        const uint64_t start = mbi.State == MEM_FREE ? a : (uint64_t)mbi.AllocationBase;
+        uint64_t next = start >= kCaveArena + lo ? AlignDown(start - kCaveArena, gran) : 0;
+        if (next >= a)
+            next = a >= gran ? a - gran : 0;
+        if (next < lo)
+            break;
+        a = next;
+    }
+    for (uint64_t a = AlignUp(end, gran); a + kCaveArena - base <= kReach && a + kCaveArena <= maxApp;) {
+        if (uint8_t* p = TryArena(a, base, end))
+            return p;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery((void*)a, &mbi, sizeof(mbi)))
+            break;
+        uint64_t next = AlignUp((uint64_t)mbi.BaseAddress + mbi.RegionSize, gran);
+        if (next <= a)
+            next = a + gran;
+        a = next;
+    }
+    return nullptr;
+}
+
+// Caller holds the write lock; base and size are read before it. Writes a log line into note on the first call.
+bool EnsureArena(uint64_t base, uint64_t size, char* note, size_t noteSize)
+{
+    if (g_arena || g_arenaFailed)
+        return g_arena != nullptr;
+    uint8_t* p = size ? AllocNear(base, size) : nullptr;
+    if (p) {
+        memset(p, 0xCC, kCaveArena);
+        DWORD old = 0;
+        if (!VirtualProtect(p, kCaveArena, PAGE_EXECUTE_READ, &old)) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            p = nullptr;
+        }
+    }
+    if (!p) {
+        g_arenaFailed = true;
+        snprintf(note, noteSize, "code caves: no free memory within 2 GB of the client image");
+        return false;
+    }
+    g_arena = p;
+    snprintf(note, noteSize, "code caves: arena at 0x%llX, %u bytes", (unsigned long long)(uint64_t)p, kCaveArena);
+    return true;
+}
+
+bool CaveKeyOk(const char* key) { return key && key[0] && strnlen(key, kCaveKeyMax + 1) <= kCaveKeyMax; }
+
+uint32_t CaveCapacity(uint32_t capacity) { return capacity < 1 || capacity > kCaveMax ? 0 : (uint32_t)AlignUp(capacity, 16); }
+
+Cave* CurrentCave(const char* key)
+{
+    for (uint32_t i = 0; i < g_caveCount; i++)
+        if (g_caves[i].current && strcmp(g_caves[i].key, key) == 0)
+            return &g_caves[i];
+    return nullptr;
 }
 
 std::mutex& TrapLock()
@@ -255,8 +358,109 @@ bool WritePointer(void** slot, void* value)
     return true;
 }
 
+uint64_t CaveAt(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason)
+{
+    uint32_t why = kCaveBadArgs;
+    if (reason)
+        *reason = why;
+    const uint32_t cap = CaveCapacity(capacity);
+    if (!CaveKeyOk(key) || !cap)
+        return 0;
+    uint64_t base = 0, size = 0;
+    if (!memory::ClientImage(&base, &size))
+        size = 0;
+    char note[96] = {};
+    uint64_t at = 0;
+    {
+        std::lock_guard<std::mutex> l(g_codeWrite);
+        if (!EnsureArena(base, size, note, sizeof(note)))
+            why = kCaveNoMemory;
+        else if (const Cave* c = CurrentCave(key); c && !fresh && c->capacity == cap)
+            at = (uint64_t)(g_arena + c->offset);
+        else if (g_caveCount == kMaxCaves)
+            why = kCaveLimit;
+        else if (g_arenaUsed + cap > kCaveArena)
+            why = kCaveArenaFull;
+        else
+            at = (uint64_t)(g_arena + g_arenaUsed);
+    }
+    if (note[0])
+        Log("%s", note);
+    if (reason)
+        *reason = at ? kCaveOk : why;
+    return at;
+}
+
+uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len)
+{
+    const uint32_t cap = CaveCapacity(capacity);
+    if (!CaveKeyOk(key) || !cap || !bytes || len < 1 || len > cap)
+        return kRefused;
+    DWORD protectError = 0, restoreError = 0;
+    {
+        std::lock_guard<std::mutex> l(g_codeWrite);
+        if (!g_arena)
+            return kRefused;
+        Cave* c = CurrentCave(key);
+        if (c && address == (uint64_t)(g_arena + c->offset)) {
+            if (c->capacity != cap)
+                return kRefused;
+            const uint8_t* at = g_arena + c->offset;
+            if (memcmp(at, bytes, len) != 0)
+                return kMismatch;
+            for (uint32_t i = len; i < cap; i++)
+                if (at[i] != 0xCC)
+                    return kMismatch;
+            return c->writable ? kNotRestored : kDone;
+        }
+        if (address != (uint64_t)(g_arena + g_arenaUsed) || g_caveCount == kMaxCaves || g_arenaUsed + cap > kCaveArena)
+            return kRefused;
+        uint8_t* at = g_arena + g_arenaUsed;
+        DWORD old = 0;
+        // Execute stays on: other blocks on the page may be running.
+        if (!VirtualProtect(at, cap, PAGE_EXECUTE_READWRITE, &old)) {
+            protectError = GetLastError();
+        } else {
+            memcpy(at, bytes, len);
+            DWORD tmp = 0;
+            if (!VirtualProtect(at, cap, PAGE_EXECUTE_READ, &tmp))
+                restoreError = GetLastError();
+#ifdef CG_TEST
+            if (g_failCaveRestore.load(std::memory_order_relaxed))
+                restoreError = ERROR_ACCESS_DENIED;
+#endif
+            FlushInstructionCache(GetCurrentProcess(), at, cap);
+            if (c)
+                c->current = false;
+            Cave& n = g_caves[g_caveCount++];
+            memcpy(n.key, key, strlen(key) + 1);
+            n.offset = g_arenaUsed;
+            n.capacity = cap;
+            n.current = true;
+            n.writable = restoreError != 0;
+            g_arenaUsed += cap;
+        }
+    }
+    if (protectError) {
+        Log("code cave %s: VirtualProtect failed (%lu)", key, protectError);
+        return kProtectFailed;
+    }
+    if (restoreError) {
+        Log("code cave %s at 0x%llX: protection not restored (%lu), not used", key, (unsigned long long)address, restoreError);
+        return kNotRestored;
+    }
+    Log("code cave %s at 0x%llX, %u of %u bytes", key, (unsigned long long)address, len, cap);
+    return kDone;
+}
+
 #ifdef CG_TEST
 void TestSplitLock(bool on) { g_split.store(on, std::memory_order_relaxed); }
+void TestFailCaveRestore(bool on) { g_failCaveRestore.store(on, std::memory_order_relaxed); }
+uint64_t TestCaveArena()
+{
+    std::lock_guard<std::mutex> l(g_codeWrite);
+    return (uint64_t)g_arena;
+}
 #endif
 
 } // namespace cg::codewrite

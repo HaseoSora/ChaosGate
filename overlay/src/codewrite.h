@@ -6,7 +6,7 @@ namespace cg::codewrite {
 // One lock for every write into the client image: code patches, root trap bytes and import slots.
 // Lock order: g_render > g_imgui > g_threadMutex > trap mutex > g_codeWrite (leaf).
 
-enum : uint8_t { kDone = 0, kMismatch = 1, kProtectFailed = 2, kRefused = 3 };
+enum : uint8_t { kDone = 0, kMismatch = 1, kProtectFailed = 2, kRefused = 3, kNotRestored = 4 };
 
 // CodeSwap (api.h). Apply (restore 0): 1-8 bytes inside one aligned qword of client code, or 1-4 bytes of its .rdata,
 // outside the import, exception, debug, TLS, load config and IAT directories, not overlapping a live patch or an armed
@@ -25,6 +25,29 @@ uint8_t ReadUnpatched(uint64_t at, uint32_t len, uint8_t* out);
 
 // Pointer store into a read-only data slot such as an import address.
 bool WritePointer(void** slot, void* value);
+
+// Code caves (api.h caveAt/caveWrite): blocks of one executable arena within +-2 GB of the whole client image, so a 5-byte
+// jmp from a code patch reaches them and rel32 from them reaches the image. A block is written once and never freed or
+// rewritten, because a thread may still run in it after the jump to it is gone.
+constexpr uint32_t kCaveArena = 0x10000;
+constexpr uint32_t kCaveMax = 4096;
+constexpr uint32_t kCaveKeyMax = 63;
+enum : uint32_t { kCaveOk = 0, kCaveBadArgs = 1, kCaveNoMemory = 2, kCaveArenaFull = 3, kCaveLimit = 4 };
+// Address of the key's block when one of this capacity exists and fresh is 0, else of the next free block. 0 when the key
+// or capacity is out of range, no memory near the image could be had, the arena is full or holds the most blocks; reason
+// (optional) says which.
+uint64_t CaveAt(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason = nullptr);
+// Writes len bytes (the rest of the block int3) at the address CaveAt gave for key. kDone when written, or when the key's
+// block at address already holds exactly these bytes; kMismatch when it holds others; kRefused when address is neither the
+// key's block nor the next free one, or the sizes are out of range; kProtectFailed when the page could not be written;
+// kNotRestored when it was written but stays writable, then and on every later write for that block.
+uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
+#ifdef CG_TEST
+// The next cave writes report their page protection as not restored.
+void TestFailCaveRestore(bool on);
+// Base of the arena, 0 before the first CaveAt.
+uint64_t TestCaveArena();
+#endif
 
 #ifdef CG_TEST
 // Gives trap bytes their own lock, so the race test's control can see what the shared lock prevents.
