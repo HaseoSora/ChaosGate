@@ -15,10 +15,10 @@
 #include "codewrite.h"
 #include "crt.h"
 #include "graphics.h"
-#include "hudlayer.h"
 #include "log.h"
 #include "login.h"
 #include "perf.h"
+#include "post.h"
 #include "host.h"
 #include "textures.h"
 
@@ -713,11 +713,11 @@ void DrawUi(const FrameInfo& t)
             row("Framework", "%s", host::Status());
             row("Client", "%s", g_clientVersion.empty() ? "?" : g_clientVersion.c_str());
             row("Base", "%p", (void*)GetModuleHandleW(nullptr));
-            char crtText[160], hudText[96];
+            char crtText[160], postText[96];
             crt::Describe(crtText, sizeof(crtText));
-            hudlayer::Describe(hudText, sizeof(hudText));
+            post::Describe(postText, sizeof(postText));
             row("CRT filter", "%s", crtText);
-            row("HUD layer", "%s", hudText);
+            row("Post filter", "%s", postText);
             ImGui::EndTable();
         }
         ImGui::Separator();
@@ -821,7 +821,6 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         else
             io.ConfigFlags &= ~kNoInput;
         ImGui::NewFrame();
-        hudlayer::BeginFrame();
         // Combo lists and popups are windows of their own that the suppress scope cannot reach.
         if ((io.ConfigFlags & ImGuiConfigFlags_NoMouse) && GImGui->OpenPopupStack.Size > 0)
             ImGui::ClosePopupToLevel(0, false);
@@ -863,14 +862,15 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         g_wantKeyboard = io.WantCaptureKeyboard && !noInput;
         dd = ImGui::GetDrawData();
         platformUs = perf::Since(platformStart);
-        hudlayer::AfterRender(dd, {!info.dx12, ops.Linear(), info.images});
+        post::Build({info.dx12 != nullptr, ops.Linear(), info.width, info.height});
     }
     const uint64_t lockedUs = perf::Since(frameStart);
     perf::build.Add(lockedUs > g_managedUs + platformUs ? lockedUs - g_managedUs - platformUs : 0);
     perf::managed.Add(g_managedUs);
     perf::platform.Add(platformUs);
 
-    if (dd && dd->TotalVtxCount != 0 && dd->DisplaySize.x > 0.0f && dd->DisplaySize.y > 0.0f) {
+    // The post filter draws over the game's frame even when no overlay window does.
+    if (dd && (dd->TotalVtxCount != 0 || post::Current().active) && dd->DisplaySize.x > 0.0f && dd->DisplaySize.y > 0.0f) {
         const int64_t submitStart = perf::Now();
         const bool ok = submit(dd);
         perf::submit.Add(perf::Since(submitStart));

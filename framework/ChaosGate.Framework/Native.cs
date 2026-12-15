@@ -174,7 +174,15 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<ulong, uint, byte*, byte*, byte, byte> CodeSwap;
 
     public delegate* unmanaged<NativeCrtState*, uint, byte> CrtState;
-    public delegate* unmanaged<int, void> UiSetWindowLayer;
+    public delegate* unmanaged<NativePostFilter*, uint, void> PostFilterSet;
+    public delegate* unmanaged<byte> PostFilterStatus;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativePostFilter
+{
+    public uint Kind, Resolution;
+    public float Thickness, Scanline, Mask, Curvature, Sharpness, Corners, Gain, Saturation;
 }
 
 [StructLayout(LayoutKind.Sequential)]
