@@ -29,7 +29,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 - A third-party plugin whose name the official list takes is held and shows CONFLICT. You can uninstall it or replace it with the official plugin.
 - Uninstalling a plugin can delete its settings too.
 - Text boxes copy and paste through the Windows clipboard.
-- HD texture packs, including BC1 and BC3 art, through the TexturePacks plugin. Textures the game loaded before a swap was registered are swapped without a restart.
+- HD texture packs, including BC1 and BC3 art. Textures the game loaded before a swap was registered are swapped without a restart.
 - CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. The option "Filter plugin windows too" filters plugin windows as well; ChaosGate's own windows stay sharp.
 - ItemIcons shows armour slot and weight (light, medium, heavy) on armour icons.
 - Plugin API levels 17 to 20: CRT post filter and presets, code caves, texture pack formats.
@@ -47,7 +47,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 - A third-party plugin whose name the official list takes is held, and can be replaced with the official one.
 - Names that only look like an official plugin's name are refused.
 - Uninstalling a plugin can delete its settings.
-- Texture packs: BC1 and BC3 art. New TexturePacks plugin.
+- Texture packs: BC1 and BC3 art.
 - Textures that were already loaded when their swap was registered are found without a restart, on Vulkan and DX12.
 - The plugin manager minimizes, fades while a slider is held and scales with the window.
 - Plugin cards no longer catch the mouse wheel.
