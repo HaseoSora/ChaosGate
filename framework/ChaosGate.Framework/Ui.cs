@@ -592,7 +592,7 @@ internal static class Shape
     }
 }
 
-/// <summary>Custom drawing on the current window (or on top of everything with foreground: true).</summary>
+/// <summary>Custom drawing on the current window, or over every plugin window with foreground: true.</summary>
 public static unsafe class Draw
 {
     private static NativeApi* A => Native.Api;
