@@ -97,7 +97,9 @@ function Publish-Plugins([string]$target, [string[]]$only) {
         # The CRT runtime (librashader, dxcompiler, shaders) ships in the Crt plugin; public builds always repack it.
         if ($name -eq 'Crt' -and ($env:CHAOSGATE_PUBLIC -or -not (Test-Path (Join-Path $_.DirectoryName 'runtime\crt-runtime.zip.sha256')))) {
             $scan = if ($env:CHAOSGATE_PUBLIC) { @{ Needles = Get-PrivateNeedles } } else { @{} }
-            & (Join-Path $root 'tools\crt-runtime.ps1') -Out (Join-Path $_.DirectoryName 'runtime') -MegaBezel Full @scan | Out-Host
+            $pin = "$(git -C (Join-Path $root 'plugins') show HEAD:Crt/runtime/crt-runtime.zip.sha256 2>$null)".Trim()
+            if ($LASTEXITCODE -or $pin -notmatch '^[0-9a-f]{64}$') { throw 'No committed CRT runtime pin at plugins HEAD:Crt/runtime/crt-runtime.zip.sha256.' }
+            & (Join-Path $root 'tools\crt-runtime.ps1') -Out (Join-Path $_.DirectoryName 'runtime') -MegaBezel Full -ExpectedSha256 $pin @scan | Out-Host
         }
         dotnet publish $_.FullName -c Release -o $staging -nologo -v q
         if ($LASTEXITCODE) { throw "plugin $name publish failed" }
