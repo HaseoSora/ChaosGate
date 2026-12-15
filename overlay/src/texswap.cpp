@@ -4939,7 +4939,7 @@ VKAPI_ATTR VkResult VKAPI_CALL H_ResetCommandPool(VkDevice device, VkCommandPool
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkResult r = d->ResetCommandPool(device, pool, flags);
-    if (r == VK_SUCCESS && pool && g_cfg.enabled) {
+    if (r == VK_SUCCESS && pool && g_cfg.late) {
         std::lock_guard<std::mutex> lk(d->lock);
         DropPoolRecs(d, pool, false);
     }
@@ -4976,7 +4976,7 @@ VKAPI_ATTR VkResult VKAPI_CALL H_AllocateCommandBuffers(VkDevice device, const V
     bool lost = false;
     {
         std::lock_guard<std::mutex> lk(d->lock);
-        if (g_cfg.enabled)
+        if (g_cfg.late)
             try {
                 auto& v = d->poolCmds[ai->commandPool];
                 v.insert(v.end(), out, out + ai->commandBufferCount);
@@ -5015,7 +5015,7 @@ VKAPI_ATTR void VKAPI_CALL H_FreeCommandBuffers(VkDevice device, VkCommandPool p
             d->noGraphicsCmds.erase(cmds[i]);
         d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
     }
-    if (n && cmds && g_cfg.enabled) {
+    if (n && cmds && g_cfg.late) {
         std::lock_guard<std::mutex> lk(d->lock);
         auto pi = d->poolCmds.find(pool);
         for (uint32_t i = 0; i < n; ++i) {
