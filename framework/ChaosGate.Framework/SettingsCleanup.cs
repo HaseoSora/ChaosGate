@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace ChaosGate;
 
-/// <summary>Deletes plugin settings folders on a worker. Folders still in use are retried at the next start.</summary>
+/// <summary>What became of a queued settings delete: deleted, left for the next start, not deleted, or dropped by Forget.</summary>
 public enum SettingsOutcome { Deleted, InUse, Failed, Kept }
 
 /// <summary>Deletes plugin settings folders on a worker. Folders still in use are retried at the next start.</summary>
