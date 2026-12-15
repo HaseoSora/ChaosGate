@@ -6,6 +6,7 @@ TC="${LLVM_MINGW:?set LLVM_MINGW to an llvm-mingw folder}"
 CXX="$TC/bin/x86_64-w64-mingw32-clang++"
 TP="$HERE/../third_party"
 OUT="$HERE/build"
+if [ -n "${CHAOSGATE_PUBLIC:-}" ] && [ -n "${CHAOSGATE_TEST:-}" ]; then echo "CHAOSGATE_PUBLIC and CHAOSGATE_TEST are both set; not built" >&2; exit 1; fi
 [ -n "${CHAOSGATE_PUBLIC:-}" ] && OUT="$HERE/build-public"
 [ -n "${CHAOSGATE_TEST:-}" ] && OUT="$HERE/build-test"
 mkdir -p "$OUT/obj"

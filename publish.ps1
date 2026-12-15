@@ -64,6 +64,7 @@ $gitBash = Join-Path ${env:ProgramFiles} 'Git\bin\bash.exe'
 
 function Build-Overlay {
     if (-not (Test-Path $gitBash)) { throw "Git Bash not found at $gitBash" }
+    Remove-Item Env:CHAOSGATE_TEST -ErrorAction SilentlyContinue
     & $gitBash (Join-Path $root 'overlay/build.sh')
     if ($LASTEXITCODE) { throw 'overlay build failed' }
 }
@@ -153,6 +154,10 @@ function Remove-Allowed([string]$text) {
     return [regex]::Replace($text, [regex]::Escape($AllowedText), '', 'IgnoreCase')
 }
 
+function Assert-OverlayNotTest([string]$path, [string]$what) {
+    if (Test-Contains ([IO.File]::ReadAllBytes($path)) 'CHAOSGATE_TEST_') { throw "The overlay is a test build; $what" }
+}
+
 function Test-Contains([byte[]]$bytes, [string]$needle) {
     $texts = @([Text.Encoding]::ASCII.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes))
     if ($bytes.Length -gt 1) { $texts += [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) }
@@ -193,6 +198,7 @@ function Build-PackageStaging([string[]]$needles) {
     if (-not (Test-PublicMark $framework)) { throw 'The framework is not a public build; package not written.' }
     $launcher = [IO.File]::ReadAllBytes((Join-Path $staging 'ChaosGate.dll'))
     if (Test-Contains $launcher 'CHAOSGATE_TEST_') { throw 'The launcher is a test build; package not written.' }
+    Assert-OverlayNotTest (Join-Path $staging 'overlay\chaosgate_overlay.dll') 'package not written.'
     if (-not (Test-PublicMark $launcher)) { throw 'The launcher is not a public build; package not written.' }
     # The SDK pads a three-part version with .0; a four-part test version stays as it is.
     $expect = if ($version.Split('.').Count -eq 3) { "$version.0" } else { $version }
@@ -522,6 +528,7 @@ if (Get-Process Epitaph, Re-Fragment, ChaosGate, 'ChaosGate Launcher' -ErrorActi
 
 Build-Overlay
 Publish-Core $Out
+Assert-OverlayNotTest (Join-Path $Out 'overlay\chaosgate_overlay.dll') 'not published.'
 Add-CrtRuntime $Out 'build'
 Publish-Plugins $Out
 
