@@ -5,6 +5,7 @@
 
 //  crt-royale: A full-featured CRT shader, with cheese.
 //  Copyright (C) 2014 TroggleMonkey <trogglemonkey@gmx.com>
+//  Modified by ChaosGate 2026-12-15: NaN guard in sphere_uv_to_xyz and sphere_xyz_to_uv.
 //
 //  This program is free software; you can redistribute it and/or modify it
 //  under the terms of the GNU General Public License as published by the Free
@@ -152,8 +153,9 @@ float2 sphere_xyz_to_uv(const float3 intersection_pos_local,
     const float arc_len = angle_from_image_center * geom_radius;
     //  Get a uv-mapping where [-0.5, 0.5] maps to a "square" area, then divide
     //  by the aspect ratio to stretch the mapping appropriately:
-    const float2 square_uv_unit = normalize(float2(intersection_pos_local.x,
-        -intersection_pos_local.y));
+    const float2 sq_xy = float2(intersection_pos_local.x,
+        -intersection_pos_local.y);
+    const float2 square_uv_unit = sq_xy / max(length(sq_xy), 1e-7);
     const float2 square_uv = arc_len * square_uv_unit;
     const float2 video_uv = square_uv / geom_aspect;
     return video_uv;
@@ -171,8 +173,9 @@ float3 sphere_uv_to_xyz(const float2 video_uv, const float2 geom_aspect)
     //  this function is called too many times, and so does taking the max
     //  component of square_uv/square_uv_unit (program length threshold?).
     //float arc_len = length(square_uv);
-    const float2 square_uv_unit = normalize(square_uv);
-    const float arc_len = square_uv.y/square_uv_unit.y;
+    //  square_uv.y/square_uv_unit.y is 0/0 = NaN when y is 0.
+    const float arc_len = length(square_uv);
+    const float2 square_uv_unit = square_uv / max(arc_len, 1e-7);
     const float angle_from_image_center = arc_len / geom_radius;
     const float xy_dist_from_sphere_center =
         sin(angle_from_image_center) * geom_radius;

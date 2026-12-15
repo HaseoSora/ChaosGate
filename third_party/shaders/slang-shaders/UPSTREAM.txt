@@ -1,5 +1,7 @@
-Unmodified shader sources from https://github.com/libretro/slang-shaders
+Shader sources from https://github.com/libretro/slang-shaders
 Commit 5abc83746610d90cced73d6fbe66538a2335fee1
+Modified by ChaosGate on 2026-12-15: crt/shaders/crt-royale/src/geometry-functions.h (guard against NaN in
+sphere_uv_to_xyz and sphere_xyz_to_uv). Every other file is unmodified.
 
 These are the files the game's own CRT Lottes Fast and CRT Royale (High) filters use, plus
 blurs/shaders/royale/blur9x9.slang and vertex-shader-blur-one-pass.h, which Mega Bezel (bezel/Mega_Bezel) reads from
