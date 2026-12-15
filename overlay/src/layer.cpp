@@ -627,8 +627,11 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
     VkFence fence = s->fences[index];
 
     return cg::overlay::RenderFrame(target, [&](ImDrawData* dd) -> VkSemaphore {
-        if (d->WaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
-            return VK_NULL_HANDLE;
+        {
+            cg::perf::Scoped waited{cg::perf::submitWait};
+            if (d->WaitForFences(dev, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+        }
         // A reset fence with no submit behind it would stall the next frame; replace it with a signaled one.
         auto renewFence = [&]() {
             VkFenceCreateInfo fe{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};

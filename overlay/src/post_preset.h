@@ -36,7 +36,7 @@ struct Lib {
     PFN_libra_d3d12_filter_chain_frame dxFrame;
     PFN_libra_d3d12_filter_chain_set_param dxSetParam;
     PFN_libra_d3d12_filter_chain_free dxFree;
-    bool dxil; // dxcompiler.dll beside librashader.dll is loaded; DX12 presets need it
+    bool dxil; // dxcompiler.dll beside librashader.dll is loaded; DX12 presets need it, Vulkan never loads it
     std::wstring folder;
 };
 
@@ -61,8 +61,8 @@ uint8_t State();
 // State and the line the plugin shows (empty when there is nothing to say).
 uint8_t Message(char* out, uint32_t size);
 
-// Worker thread. The library (loaded once), or nullptr with *why set.
-const Lib* Load(const std::string& library, std::string* why);
+// Worker thread. The library (loaded once), or nullptr with *why set; dx12 also loads dxcompiler.dll.
+const Lib* Load(const std::string& library, bool dx12, std::string* why);
 // Worker thread. Parses the preset; false with *why set.
 bool Parse(const Lib& lib, const std::string& path, libra_shader_preset_t* out, std::string* why);
 // True when e is null; otherwise *why gets the error's first line and e is freed.

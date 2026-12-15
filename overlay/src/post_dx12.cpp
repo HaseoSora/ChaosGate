@@ -537,7 +537,7 @@ void FreeJob(PresetJob* j)
 void RunJob(PresetJob* j)
 {
     std::string why;
-    j->lib = preset::Load(j->library, &why);
+    j->lib = preset::Load(j->library, true, &why);
     libra_shader_preset_t pre = nullptr;
     // librashader's DX12 runtime calls dxcompiler.dll on its HLSL pipeline too; a missing one kills the process.
     if (j->lib && !j->lib->dxil)
@@ -816,6 +816,7 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
 {
     if (!ReadyChain(t))
         return;
+    perf::Scoped recorded{perf::presetRecord};
     Preset& p = *g.preset;
     if (!p.resize) {
         p.resize = MakePipeline(kPostResizePs, sizeof(kPostResizePs), false, kPresetFormat);
@@ -908,7 +909,13 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     std::string why;
     g_chainDrewOn = t.device;
     g_chainFrame = g_frame;
-    const bool ran = preset::Ok(*p.lib, p.lib->dxFrame(&p.chain, list, (size_t)p.frames, in, out, nullptr, nullptr, &opt), &why);
+    const int64_t frameStart = perf::Now();
+    const libra_error_t framed = p.lib->dxFrame(&p.chain, list, (size_t)p.frames, in, out, nullptr, nullptr, &opt);
+    const uint64_t frameUs = perf::Since(frameStart);
+    perf::chainFrame.Add(frameUs);
+    if (p.frames == 0)
+        Log("post filter: first preset frame recorded in %llu us", (unsigned long long)frameUs);
+    const bool ran = preset::Ok(*p.lib, framed, &why);
     // The chain binds its own heaps and root signature.
     Bind(t, list);
     if (!ran) {

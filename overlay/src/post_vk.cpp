@@ -788,7 +788,7 @@ bool CopyPicture(Swap& s, VkCommandBuffer cmd, VkImage image, const Plan& plan)
 void RunJob(PresetJob* j)
 {
     std::string why;
-    j->lib = preset::Load(j->library, &why);
+    j->lib = preset::Load(j->library, false, &why);
     libra_shader_preset_t pre = nullptr;
     if (j->lib && preset::Parse(*j->lib, j->path, &pre, &why)) {
         const Fns& f = j->f;
@@ -1192,6 +1192,7 @@ void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index,
     DeviceChain* c = ReadyChain(s, t, index);
     if (!c)
         return;
+    perf::Scoped recorded{perf::presetRecord};
     const Fns& f = s.f;
     if (!p.srcPass && !MakePresetObjects(s, p)) {
         Fail(s, "its preset objects could not be made");
@@ -1290,7 +1291,14 @@ void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index,
     const libra_image_vk_t out{p.dst.image, kPresetFormat, p.dst.w, p.dst.h};
     const frame_vk_opt_t opt = preset::VkFrameOptions(*c->lib, plan.sh > 0 ? plan.sw / plan.sh : 0.0f);
     std::string why;
-    if (!preset::Ok(*c->lib, c->lib->vkFrame(&c->chain, cmd, (size_t)c->frames, in, out, nullptr, nullptr, &opt), &why)) {
+    const int64_t frameStart = perf::Now();
+    const libra_error_t framed = c->lib->vkFrame(&c->chain, cmd, (size_t)c->frames, in, out, nullptr, nullptr, &opt);
+    const uint64_t frameUs = perf::Since(frameStart);
+    perf::chainFrame.Add(frameUs);
+    if (c->frames == 0)
+        Log("post filter: first preset frame recorded in %llu us (%ux%u to %ux%u)", (unsigned long long)frameUs, p.src.w, p.src.h,
+            p.dst.w, p.dst.h);
+    if (!preset::Ok(*c->lib, framed, &why)) {
         preset::Report(c->gen, preset::kFailed, why.c_str());
         if (timing)
             s.timed[index] = 0;
