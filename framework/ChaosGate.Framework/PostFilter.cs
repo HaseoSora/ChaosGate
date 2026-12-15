@@ -59,7 +59,7 @@ public struct PostFilterSettings
     /// <summary>Preset: the .slangp file. Compiled off the render thread; a failure leaves the frame as it is and
     /// <see cref="PostFilter.Message"/> says why.</summary>
     public string? PresetPath { get; set; }
-    /// <summary>Preset: the folder holding librashader.dll; empty for the one ChaosGate ships.</summary>
+    /// <summary>Preset: the folder holding librashader.dll, required; ChaosGate ships none.</summary>
     public string? LibraryFolder { get; set; }
     /// <summary>Preset: parameter values over the preset's own, applied without a recompile. Names the preset does not
     /// have are skipped.</summary>
@@ -152,10 +152,6 @@ public static unsafe class PostFilter
                 : PostFilterStatus.Off;
         }
     }
-
-    /// <summary>&lt;app&gt;\shaders. ChaosGate ships nothing there; the Crt plugin carries its own shaders.</summary>
-    public static string ShadersFolder =>
-        Path.GetFullPath(Path.Combine(Path.GetDirectoryName(typeof(PostFilter).Assembly.Location) ?? ".", "..", "shaders"));
 
     /// <summary>The preset's last status line (why it failed, or that it is loading), empty when there is none or the
     /// calling plugin does not own the filter.</summary>

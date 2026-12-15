@@ -41,22 +41,6 @@ std::wstring Trimmed(std::wstring s)
     return s;
 }
 
-// <app>\librashader: the overlay DLL sits in <app>\overlay.
-std::wstring DefaultFolder()
-{
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&DefaultFolder), &self);
-    wchar_t path[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(self, path, (DWORD)(sizeof(path) / sizeof(path[0])));
-    std::wstring p(path, n);
-    for (int i = 0; i < 2; i++) {
-        const size_t slash = p.find_last_of(L"\\/");
-        p.resize(slash == std::wstring::npos ? 0 : slash);
-    }
-    return p + L"\\librashader";
-}
-
 bool Exists(const std::wstring& path)
 {
     const DWORD a = GetFileAttributesW(path.c_str());
@@ -76,6 +60,10 @@ template <class T> bool Get(HMODULE m, const char* name, T* out)
     *out = reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(m, name)));
     return *out != nullptr;
 }
+
+// Imports resolve from the game folder and System32 only, never from the runtime folder; the stub and dxcompiler.dll
+// are loaded by full path first and then match by name.
+constexpr DWORD kSearch = LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
 
 HMODULE LoadQuiet(const std::wstring& path, DWORD flags)
 {
@@ -177,11 +165,15 @@ uint8_t Message(char* out, uint32_t size)
 const Lib* Load(const std::string& library, std::string* why)
 {
     std::lock_guard<std::mutex> lk(g_libLock);
-    const std::wstring folder = library.empty() ? DefaultFolder() : Trimmed(Widen(library));
+    const std::wstring folder = Trimmed(Widen(library));
     if (g_libLoaded) {
         if (_wcsicmp(folder.c_str(), g_lib.folder.c_str()) != 0)
             Log("post filter: librashader stays loaded from %s until the game restarts", ToUtf8(g_lib.folder).c_str());
         return &g_lib;
+    }
+    if (folder.empty()) {
+        *why = "No librashader folder was given.";
+        return nullptr;
     }
     const std::wstring path = folder + L"\\librashader.dll";
     if (!Exists(path)) {
@@ -191,10 +183,13 @@ const Lib* Load(const std::string& library, std::string* why)
     // Its D3D9 runtime imports one D3DX9 function the overlay never reaches; without the DirectX 9 runtime a stub stands in.
     if (!SystemHas(L"d3dx9_43.dll")) {
         const std::wstring stub = folder + L"\\compat\\d3dx9_43.dll";
-        if (Exists(stub) && LoadQuiet(stub, 0))
+        if (Exists(stub) && LoadQuiet(stub, kSearch))
             Log("post filter: no DirectX 9 runtime, librashader uses its stub");
     }
-    HMODULE m = LoadQuiet(path, LOAD_WITH_ALTERED_SEARCH_PATH);
+    // Only the DirectX Shader Compiler beside librashader.dll: librashader delay-loads it by name, which finds this one.
+    const std::wstring dxc = folder + L"\\dxcompiler.dll";
+    const bool dxil = Exists(dxc) && LoadQuiet(dxc, kSearch);
+    HMODULE m = LoadQuiet(path, kSearch);
     const DWORD err = m ? 0 : GetLastError();
     if (!m) {
         if (err == ERROR_MOD_NOT_FOUND && (!SystemHas(L"vcruntime140_1.dll") || !SystemHas(L"msvcp140.dll")))
@@ -225,11 +220,7 @@ const Lib* Load(const std::string& library, std::string* why)
     }
     l.api = std::min<size_t>(apiV, LIBRASHADER_CURRENT_VERSION);
     l.folder = folder;
-    // Only the DirectX Shader Compiler beside librashader.dll, never one from the game folder or PATH.
-    const std::wstring dxil = folder + L"\\dxil.dll", dxc = folder + L"\\dxcompiler.dll";
-    if (Exists(dxil))
-        LoadQuiet(dxil, LOAD_WITH_ALTERED_SEARCH_PATH);
-    l.dxil = Exists(dxc) && LoadQuiet(dxc, LOAD_WITH_ALTERED_SEARCH_PATH);
+    l.dxil = dxil;
     g_lib = l;
     g_libLoaded = true;
     Log("post filter: librashader loaded from %s (API %zu, DX12 %s)", ToUtf8(folder).c_str(), apiV, l.dxil ? "DXIL" : "off, no dxcompiler.dll");

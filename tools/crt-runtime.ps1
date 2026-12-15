@@ -2,7 +2,9 @@ param(
     [string]$Out = (Join-Path (Split-Path $PSScriptRoot) 'plugins\Crt\runtime'),
     [string]$Cache = (Join-Path $env:LOCALAPPDATA 'ChaosGate-build\downloads'),
     [string]$Stub = '',
-    [ValidateSet('Full', 'Std')][string]$MegaBezel = 'Full'
+    [ValidateSet('Full', 'Std')][string]$MegaBezel = 'Full',
+    # Words that must not appear in any staged file; publish.ps1 passes its Get-PrivateNeedles.
+    [string[]]$Needles = @(@([Environment]::UserName) + ("$env:CHAOSGATE_PRIVATE_WORDS" -split ',' | ForEach-Object { $_.Trim() }) | Where-Object { $_.Length -ge 3 })
 )
 # Writes the CRT plugin's runtime into $Out: crt-runtime.zip (librashader, dxcompiler, the D3DX9 stub and the shaders),
 # crt-runtime.zip.sha256 and crt-runtime.dlls.sha256 (rel=sha per DLL) for the plugin build, and the licence notices
@@ -36,6 +38,9 @@ $notices = @(
     'shaders/slang-shaders/bezel/Mega_Bezel/SOURCE.txt', 'shaders/slang-shaders/bezel/Mega_Bezel/README.md'
 )
 $zipTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+# Signed plugins are capped at a 32 MB zip; the archive is most of the Crt package.
+$warnBytes = 30MB
+$maxBytes = 31MB
 # Std: the STD and POTATO presets with everything they read.
 $stdPresets = @('Presets/MBZ__3__STD.slangp', 'Presets/MBZ__5__POTATO.slangp')
 
@@ -87,6 +92,21 @@ function Copy-Entry($zip, [string]$name, [string]$to) {
     if (@($e).Count -ne 1) { throw "$name not found once in the download." }
     New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
     [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $to, $true)
+}
+
+# ASCII and both UTF-16 alignments, as publish.ps1 checks its packages.
+function Assert-NoNeedles([string]$dir) {
+    if (-not $Needles) { throw 'No private words to check the runtime against.' }
+    foreach ($f in Get-ChildItem $dir -Recurse -File) {
+        $bytes = [IO.File]::ReadAllBytes($f.FullName)
+        $texts = @([Text.Encoding]::ASCII.GetString($bytes), [Text.Encoding]::Unicode.GetString($bytes))
+        if ($bytes.Length -gt 1) { $texts += [Text.Encoding]::Unicode.GetString($bytes, 1, $bytes.Length - 1) }
+        foreach ($n in $Needles) {
+            foreach ($t in $texts) {
+                if ($t.IndexOf($n, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "A private string is in $($f.FullName.Substring($dir.Length + 1)); nothing written." }
+            }
+        }
+    }
 }
 
 function Test-Pinned([string]$path, [string]$sha) {
@@ -158,6 +178,8 @@ try {
     finally { $zip.Dispose() }
     Copy-Item (Join-Path $root 'third_party\shaders\Mega_Bezel\*') $mb -Force
 
+    Assert-NoNeedles $work
+
     # Same bytes for the same files: sorted entries, fixed timestamps.
     $sorted = [Collections.Generic.List[object]]::new()
     foreach ($f in Get-ChildItem $work -Recurse -File) { $sorted.Add([pscustomobject]@{ Rel = $f.FullName.Substring($work.Length + 1).Replace('\', '/'); Full = $f.FullName; Size = $f.Length }) }
@@ -182,6 +204,9 @@ try {
         New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
         Copy-Item $from $to
     }
+    $bytes = (Get-Item $archive).Length
+    if ($bytes -gt $maxBytes) { Remove-Item -Recurse -Force $Out; throw "crt-runtime.zip is $bytes bytes, over the $maxBytes limit." }
+    if ($bytes -gt $warnBytes) { Write-Warning "crt-runtime.zip is $bytes bytes, close to the 32 MB plugin limit." }
     $sha = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
     [IO.File]::WriteAllText("$archive.sha256", $sha)
     $dlls = $sorted | Where-Object { $_.Rel -like '*.dll' } | ForEach-Object { "$($_.Rel)=$((Get-FileHash $_.Full -Algorithm SHA256).Hash.ToLower())" }

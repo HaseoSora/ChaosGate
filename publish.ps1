@@ -96,7 +96,8 @@ function Publish-Plugins([string]$target, [string[]]$only) {
         if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
         # The CRT runtime (librashader, dxcompiler, shaders) ships in the Crt plugin; public builds always repack it.
         if ($name -eq 'Crt' -and ($env:CHAOSGATE_PUBLIC -or -not (Test-Path (Join-Path $_.DirectoryName 'runtime\crt-runtime.zip.sha256')))) {
-            & (Join-Path $root 'tools\crt-runtime.ps1') -Out (Join-Path $_.DirectoryName 'runtime') -MegaBezel Full | Out-Host
+            $scan = if ($env:CHAOSGATE_PUBLIC) { @{ Needles = Get-PrivateNeedles } } else { @{} }
+            & (Join-Path $root 'tools\crt-runtime.ps1') -Out (Join-Path $_.DirectoryName 'runtime') -MegaBezel Full @scan | Out-Host
         }
         dotnet publish $_.FullName -c Release -o $staging -nologo -v q
         if ($LASTEXITCODE) { throw "plugin $name publish failed" }
