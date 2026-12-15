@@ -93,7 +93,7 @@ struct PresetJob {
     std::atomic<bool> done{false};
 };
 
-constexpr DWORD kJobWaitMs = 30000;
+constexpr DWORD kJobWaitMs = 120000, kJobSpinMs = 30000, kJobLogMs = 10000;
 
 // A chain dropped while its LUT upload was still on the GPU: freed once the fence signals, or when its device goes.
 struct Parked {
@@ -1463,10 +1463,18 @@ bool WaitJob(PresetJob& j)
     if (j.done.load(std::memory_order_acquire))
         return true;
     Log("post filter: waiting for the preset compile before its device goes");
-    if (j.thread)
-        WaitForSingleObject(j.thread, kJobWaitMs);
-    else
-        for (const ULONGLONG t0 = GetTickCount64(); !j.done.load(std::memory_order_acquire) && GetTickCount64() - t0 < kJobWaitMs;)
+    bool spin = !j.thread;
+    for (DWORD waited = 0; !spin && waited < kJobWaitMs; waited += kJobLogMs) {
+        const DWORD r = WaitForSingleObject(j.thread, kJobLogMs);
+        if (r == WAIT_OBJECT_0)
+            break;
+        if (r != WAIT_TIMEOUT)
+            spin = true;
+        else
+            Log("post filter: still waiting for the preset compile (%lu s)", (unsigned long)((waited + kJobLogMs) / 1000));
+    }
+    if (spin)
+        for (const ULONGLONG t0 = GetTickCount64(); !j.done.load(std::memory_order_acquire) && GetTickCount64() - t0 < kJobSpinMs;)
             Sleep(5);
     if (j.done.load(std::memory_order_acquire))
         return true;

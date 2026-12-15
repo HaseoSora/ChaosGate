@@ -3,7 +3,8 @@
 
 namespace cg::post::vk {
 
-// Vulkan side of the post filter (post.h), per swapchain. Render thread with the render lock held.
+// Vulkan side of the post filter (post.h), per swapchain. Render thread with the render lock held, except WaitCompile,
+// DeviceGone and Destroy, which also run on the game's thread; all of them hold g_chainLock.
 struct Swap;
 
 struct Target {
