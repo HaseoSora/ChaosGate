@@ -10,7 +10,11 @@ internal sealed class RemotePlugin
     {
         Entry = entry;
         Problem = problem;
-        Manifest = new PluginManifest
+        Manifest = ManifestOf(entry);
+    }
+
+    public static PluginManifest ManifestOf(SignedPlugin entry) =>
+        new()
         {
             InternalName = entry.InternalName,
             Name = entry.Name.Length > 0 ? entry.Name : entry.InternalName,
@@ -22,7 +26,6 @@ internal sealed class RemotePlugin
             Changelog = entry.Changelog,
             Clients = entry.Clients,
         };
-    }
 
     public SignedPlugin Entry { get; }
     public PluginManifest Manifest { get; }
@@ -43,7 +46,7 @@ internal static partial class PluginManager
     private const int MaxRemotePlugins = 500;
 
     private sealed record ListFetch(List<RemotePlugin>? Plugins, string? Error, PluginRepo? Repo = null, byte[]? Raw = null, bool Missing = false);
-    private sealed record DownloadResult(SignedPlugin Entry, bool Enable, string? Dir, string? Problem);
+    private sealed record DownloadResult(SignedPlugin Entry, bool Enable, string? Dir, string? Problem, ThirdPartyOffer? Third = null, string Tree = "");
 
     private static readonly Dictionary<string, RemotePlugin> RemoteList = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, RemotePlugin> TestingList = new(StringComparer.OrdinalIgnoreCase);
@@ -77,6 +80,7 @@ internal static partial class PluginManager
 
     public static void CheckForUpdates()
     {
+        CheckThirdParty();
         if (!RemoteActive || Checking)
             return;
         var url = State.RemoteUrl;
@@ -162,6 +166,7 @@ internal static partial class PluginManager
             }
             if (Volatile.Read(ref _fetchedMain) != null && Interlocked.Exchange(ref _fetchedMain, null) is { } m)
                 ApplyMain(m);
+            TickThirdParty();
             while (Downloaded.TryDequeue(out var d))
                 FinishDownload(d);
         }
@@ -196,6 +201,7 @@ internal static partial class PluginManager
         }
         Rescan();
         OfferUpdates();
+        AnnounceThirdParty();
     }
 
     // Starts automatic installs or announces updates, once per offered version, and sets the status line.
@@ -398,6 +404,11 @@ internal static partial class PluginManager
         var offer = e.Offer;
         if (offer == null || e.Busy)
             return;
+        if (e.OfferIsThirdParty)
+        {
+            StartThirdPartyDownload(e, enable);
+            return;
+        }
         if (e.OfferIsRemote)
         {
             // Installing a testing-only plugin opts it in, so its testing updates keep coming.
@@ -425,22 +436,36 @@ internal static partial class PluginManager
     {
         if (e.Remote is not { Verified: true } r || e.Busy || RevokedBy(r.Manifest) != null)
             return;
-        InFlight.Add(r.Entry.InternalName);
+        Download(e, r.Entry, enable, null);
+    }
+
+    // Official entries are checked against their signature, third-party ones against their listed size and SHA-256.
+    private static void Download(PluginEntry e, SignedPlugin entry, bool enable, ThirdPartyOffer? third)
+    {
+        InFlight.Add(entry.InternalName);
         e.InstallError = null;
-        var entry = r.Entry;
         var root = DownloadsDir;
         var tag = Guid.NewGuid().ToString("N")[..8];
-        Host.Log($"downloading {entry.InternalName} {entry.Version}");
+        Host.Log($"downloading {entry.InternalName} {entry.Version}" + (third != null ? " from " + third.RepoUrl : ""));
         Task.Run(async () =>
         {
             string? dir = null, problem;
+            var tree = "";
             var zip = Path.Combine(root, $"{entry.InternalName}-{entry.Version}-{tag}.zip");
             var dest = Path.Combine(root, $"{entry.InternalName}-{entry.Version}-{tag}");
             try
             {
                 Directory.CreateDirectory(root);
-                await RemoteHttp.GetFile(entry.DownloadUrl, zip, entry.Size, ZipTimeout).ConfigureAwait(false);
-                problem = PluginSignature.ExtractChecked(zip, entry, dest);
+                if (third == null)
+                {
+                    await RemoteHttp.GetFile(entry.DownloadUrl, zip, entry.Size, ZipTimeout).ConfigureAwait(false);
+                    problem = PluginSignature.ExtractChecked(zip, entry, dest);
+                }
+                else
+                {
+                    await RemoteHttp.GetFileThirdParty(entry.DownloadUrl, zip, entry.Size, ZipTimeout).ConfigureAwait(false);
+                    problem = ThirdParty.ExtractChecked(zip, entry, dest, out tree);
+                }
                 if (problem == null)
                     dir = dest;
             }
@@ -453,7 +478,7 @@ internal static partial class PluginManager
                 try { File.Delete(zip); }
                 catch (Exception) { }
             }
-            Downloaded.Enqueue(new DownloadResult(entry, enable, dir, problem));
+            Downloaded.Enqueue(new DownloadResult(entry, enable, dir, problem, third, tree));
         });
     }
 
@@ -464,7 +489,8 @@ internal static partial class PluginManager
         var handedOver = false;
         try
         {
-            if (d.Problem == null && d.Dir != null && !RemoteActive)
+            // A source switched off or removed while downloading installs nothing.
+            if (d.Problem == null && d.Dir != null && (d.Third == null ? !RemoteActive : !State.Repos.Contains(d.Third.RepoUrl, StringComparer.Ordinal)))
                 return;
             if (d.Problem != null || d.Dir == null)
             {
@@ -491,8 +517,14 @@ internal static partial class PluginManager
                 Host.Log($"{m.InternalName} {m.Version}: not installed, revoked: {revoked.Reason}");
                 return;
             }
+            if (d.Third != null && ThirdPartyInstallRefusal(e, d.Third) is { } refused)
+            {
+                e.InstallError = "Not installed: " + refused + ".";
+                Host.Log($"{m.InternalName} {m.Version}: not installed from {d.Third.RepoUrl}: {refused}");
+                return;
+            }
             var fresh = e.Installed == null;
-            // The copy is checked against the signed file list before it replaces anything.
+            // The copy is checked against the signed file list, or the unpacked third-party one, before it replaces anything.
             handedOver = StartCopy(e, m, (cur, ok) =>
             {
                 if (!ok)
@@ -506,7 +538,8 @@ internal static partial class PluginManager
                         Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{m.Name} {m.Version}", kind: NotifyKind.Success, key: m.InternalName);
                 else
                     Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
-            }, expectTree: d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true, origin: d.Entry);
+            }, expectTree: d.Third != null ? d.Tree : d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true,
+                origin: d.Third == null ? d.Entry : null, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null);
         }
         finally
         {
@@ -605,6 +638,7 @@ internal static partial class PluginManager
             e.InstalledTesting = match?.Track == SignedLists.Testing;
             e.AvailableOfficial = e.Available != null && SignedMatch(e.Available, e) != null;
             RecordOrigin(e, match);
+            e.InstalledThirdParty = InstalledThirdPartyLabel(e);
         }
         SyncHolds();
     }
@@ -655,8 +689,9 @@ internal static partial class PluginManager
     }
 
     public static string SourceOf(PluginEntry e) =>
-        e.Installed != null ? (e.InstalledTesting ? "Official testing version" : e.InstalledOfficial ? "Official release" : "Local files, not signed")
+        e.Installed != null ? (e.InstalledTesting ? "Official testing version" : e.InstalledOfficial ? "Official release" : e.InstalledThirdParty ?? "Local files, not signed")
         : e.OfferIsRemote ? (e.Remote!.Testing ? "Official testing version on GitHub" : "Official release on GitHub")
+        : e.OfferIsThirdParty ? e.ThirdParty!.Label
         : e.OfferOfficial ? "Local folder, matches the official release"
         : "Local folder, not signed";
 }

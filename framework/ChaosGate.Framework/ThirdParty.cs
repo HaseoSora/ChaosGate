@@ -1,0 +1,166 @@
+using System.Text.Json;
+
+namespace ChaosGate;
+
+/// <summary>The repository a third-party plugin was installed from, kept so it updates only from there.</summary>
+internal sealed class ThirdPartyOrigin
+{
+    public string InternalName { get; set; } = "";
+    public string Version { get; set; } = "";
+    public string RepoUrl { get; set; } = "";
+    public string TreeSha256 { get; set; } = "";
+}
+
+/// <summary>One fetched third-party list: its usable entries by name, or why it could not be read.</summary>
+internal sealed record ThirdPartyList(string Url, Dictionary<string, SignedPlugin>? Plugins, string? Error, int Refused = 0);
+
+// Plugin lists hosted by plugin authors: the official list shape without signatures. Only integrity is checked.
+internal static class ThirdParty
+{
+    public const int MaxRepos = 10, MaxPlugins = 200, MaxUrl = 400;
+    public const string LabelPrefix = "Third-party: ";
+    public const string Warning = "Plugins from third-party repositories are not checked by ChaosGate. Their authors are responsible for them.";
+    public const string RemoveNote = "Plugins installed from it stay, without updates.";
+
+    /// <summary>The stored form of a repository address, or null and the reason.</summary>
+    public static string? NormalizeUrl(string input, out string? problem)
+    {
+        problem = null;
+        var t = input.Trim();
+        if (t.Length == 0 || t.Length > MaxUrl || !Uri.TryCreate(t, UriKind.Absolute, out var u))
+            problem = "Not a valid address.";
+        else if (u.Scheme != Uri.UriSchemeHttps)
+            problem = "Only https:// addresses can be added.";
+        else if (!PluginSignature.ThirdPartyUrl(u))
+            problem = "Use an https:// address without a port or user name.";
+        else
+            return u.AbsoluteUri;
+        return null;
+    }
+
+    public static bool SameUrl(string? a, string? b) => a != null && b != null && string.Equals(a, b, StringComparison.Ordinal);
+
+    /// <summary>The host, plus the first folder when the path has more than one part.</summary>
+    public static string RepoName(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var u))
+            return "unknown";
+        var parts = u.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return Clip(parts.Length >= 2 ? u.IdnHost + "/" + Uri.UnescapeDataString(parts[0]) : u.IdnHost, 48, lines: false);
+    }
+
+    public static string Label(string url) => LabelPrefix + RepoName(url);
+
+    /// <summary>Null when the entry can be listed: valid name and version, a https download, its size and SHA-256.</summary>
+    public static string? CheckEntry(SignedPlugin p) =>
+        !PluginSignature.ValidName(p.InternalName) ? "invalid plugin name"
+        : !PluginSignature.ValidVersion(p.Version) ? "invalid version"
+        : !IsHash(p.Sha256) ? "invalid hash"
+        : p.Size <= 0 || p.Size > PluginSignature.MaxZipBytes ? "invalid size"
+        : !PluginSignature.ThirdPartyUrl(p.DownloadUrl) ? "the download address is not https"
+        : null;
+
+    /// <summary>Why the entry may not be installed, or null. Official names and revoked versions are refused.</summary>
+    public static string? Refusal(SignedPlugin p, Func<string, bool> officialName, Func<string, string, Revocation?> revoked) =>
+        CheckEntry(p)
+        ?? (officialName(p.InternalName) ? "an official plugin has this name" : null)
+        ?? (revoked(p.InternalName, p.Version) != null ? $"version {p.Version} was revoked" : null);
+
+    /// <summary>The repository that may offer the plugin: for an installed copy only the one it came from, else the first that lists it.</summary>
+    public static string? PickRepo(string name, bool installed, string? originUrl, IEnumerable<string> repoUrls,
+        Func<string, string, bool> lists, Func<string, bool> officialName)
+    {
+        if (officialName(name))
+            return null;
+        foreach (var url in repoUrls)
+            if ((!installed || SameUrl(url, originUrl)) && lists(url, name))
+                return url;
+        return null;
+    }
+
+    /// <summary>Reads a list. Entries that fail CheckEntry are counted and dropped; any list header or signature is ignored.</summary>
+    public static ThirdPartyList Parse(string url, byte[] json)
+    {
+        try
+        {
+            var repo = SignedLists.ParseRepo(json);
+            var keep = new Dictionary<string, SignedPlugin>(StringComparer.OrdinalIgnoreCase);
+            var refused = Math.Max(0, repo.Plugins.Count - MaxPlugins);
+            foreach (var p in repo.Plugins.Take(MaxPlugins))
+            {
+                Clean(p);
+                if (CheckEntry(p) != null)
+                    refused++;
+                else if (!keep.TryGetValue(p.InternalName, out var old) || SignedLists.CompareVersions(p.Version, old.Version) > 0)
+                    keep[p.InternalName] = p;
+            }
+            return new ThirdPartyList(url, keep, null, refused);
+        }
+        catch (JsonException ex)
+        {
+            return new ThirdPartyList(url, null, "the list is not valid: " + ex.Message);
+        }
+    }
+
+    /// <summary>Fetches and reads a list; never throws.</summary>
+    public static async Task<ThirdPartyList> Fetch(string url, Func<string, long, TimeSpan, Task<byte[]>> get, TimeSpan timeout)
+    {
+        try
+        {
+            return Parse(url, await get(url, PluginSignature.MaxRepoBytes, timeout).ConfigureAwait(false));
+        }
+        catch (Exception ex)
+        {
+            return new ThirdPartyList(url, null, ex.Message);
+        }
+    }
+
+    /// <summary>Checks a download against its entry, unpacks it with the official limits and returns the tree hash.
+    /// Null on success, else the reason; dest is removed on failure.</summary>
+    public static string? ExtractChecked(string zipPath, SignedPlugin p, string dest, out string tree)
+    {
+        tree = "";
+        if (PluginSignature.ExtractZip(zipPath, p.Size, p.Sha256, dest, PluginSignature.MaxFiles, PluginSignature.MaxTreeBytes) is { } bad)
+            return bad.Replace("the signed ", "the listed ");
+        try
+        {
+            if (PluginSignature.CheckManifest(dest, p) is { } wrong)
+                return PluginSignature.Fail(dest, wrong.Replace("signed entry", "list entry"));
+            tree = PluginSignature.TreeHash(dest);
+            if (IsHash(p.TreeSha256) && tree != p.TreeSha256)
+                return PluginSignature.Fail(dest, "unpacked files do not match the listed file hash");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return PluginSignature.Fail(dest, "package could not be read: " + ex.Message);
+        }
+    }
+
+    // List text is shown in the menu, and nothing in a third-party entry is signed.
+    private static void Clean(SignedPlugin p)
+    {
+        PluginSignature.Normalize(p);
+        p.Sha256 = p.Sha256.ToLowerInvariant();
+        p.TreeSha256 = p.TreeSha256.ToLowerInvariant();
+        p.Name =Clip(p.Name, 64, lines: false);
+        p.Author = Clip(p.Author, 64, lines: false);
+        p.Description = Clip(p.Description, 2000, lines: true);
+        p.Changelog = Clip(p.Changelog, 2000, lines: true);
+        p.Tags = p.Tags.Take(16).Select(t => Clip(t, 32, lines: false)).Where(t => t.Length > 0).ToArray();
+        p.Clients = p.Clients.Take(SignedLists.MaxClients).ToArray();
+        p.KeyId = "";
+        p.Signature = "";
+        p.Track = null;
+        p.Released = null;
+        p.History = null;
+    }
+
+    private static string Clip(string s, int max, bool lines)
+    {
+        var t = new string(s.Where(c => lines && c == '\n' || !char.IsControl(c)).ToArray()).Trim();
+        return t.Length > max ? t[..max] : t;
+    }
+
+    private static bool IsHash(string s) => s.Length == 64 && s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
+}

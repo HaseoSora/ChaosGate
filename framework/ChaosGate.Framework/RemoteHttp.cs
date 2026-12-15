@@ -3,7 +3,7 @@ using System.Net.Http.Headers;
 
 namespace ChaosGate;
 
-// HTTPS GET from this repository's GitHub releases. Redirects are followed by hand so every hop is checked.
+// HTTPS GET from this repository's GitHub releases, or from a third-party repository. Redirects are followed by hand so every hop is checked.
 internal static class RemoteHttp
 {
     private static readonly Lazy<HttpClient> Client = new(() =>
@@ -28,20 +28,35 @@ internal static class RemoteHttp
         public NotFoundException(string message) : base(message) { }
     }
 
-    public static async Task<byte[]> GetBytes(string url, long cap, TimeSpan timeout)
+    private static bool OfficialHop(Uri u, int hop) => hop == 0 ? PluginSignature.AllowedUrl(u) : PluginSignature.AllowedHop(u);
+
+    private static bool ThirdPartyHop(Uri u, int hop) => PluginSignature.ThirdPartyUrl(u);
+
+    public static Task<byte[]> GetBytes(string url, long cap, TimeSpan timeout) => ToBytes(url, cap, timeout, OfficialHop);
+
+    public static Task GetFile(string url, string path, long cap, TimeSpan timeout) => ToFile(url, path, cap, timeout, OfficialHop);
+
+    /// <summary>Any https host, on every hop.</summary>
+    public static Task<byte[]> GetBytesThirdParty(string url, long cap, TimeSpan timeout) => ToBytes(url, cap, timeout, ThirdPartyHop);
+
+    public static Task GetFileThirdParty(string url, string path, long cap, TimeSpan timeout) => ToFile(url, path, cap, timeout, ThirdPartyHop);
+
+    private static async Task<byte[]> ToBytes(string url, long cap, TimeSpan timeout, Func<Uri, int, bool> allowed)
     {
         using var ms = new MemoryStream();
-        await Get(url, ms, cap, timeout).ConfigureAwait(false);
+        await Get(url, ms, cap, timeout, allowed).ConfigureAwait(false);
         return ms.ToArray();
     }
 
-    public static async Task GetFile(string url, string path, long cap, TimeSpan timeout)
+    private static async Task ToFile(string url, string path, long cap, TimeSpan timeout, Func<Uri, int, bool> allowed)
     {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || !allowed(uri, 0))
+            throw new IOException(uri == null ? "not a valid address" : $"address not allowed ({uri.Scheme}://{uri.Host})");
         await using var f = new FileStream(path, FileMode.Create, FileAccess.Write);
-        await Get(url, f, cap, timeout).ConfigureAwait(false);
+        await Get(url, f, cap, timeout, allowed).ConfigureAwait(false);
     }
 
-    private static async Task Get(string url, Stream into, long cap, TimeSpan timeout)
+    private static async Task Get(string url, Stream into, long cap, TimeSpan timeout, Func<Uri, int, bool> allowed)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
             throw new IOException("not a valid address");
@@ -50,7 +65,7 @@ internal static class RemoteHttp
         {
             for (var hop = 0; hop < 6; hop++)
             {
-                if (!(hop == 0 ? PluginSignature.AllowedUrl(uri) : PluginSignature.AllowedHop(uri)))
+                if (!allowed(uri, hop))
                     throw new IOException($"address not allowed ({uri.Scheme}://{uri.Host})");
                 using var req = new HttpRequestMessage(HttpMethod.Get, uri);
                 using var resp = await Client.Value.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, cts.Token).ConfigureAwait(false);

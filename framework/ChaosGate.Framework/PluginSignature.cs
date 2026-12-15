@@ -152,6 +152,11 @@ internal static partial class PluginSignature
 #endif
     }
 
+    /// <summary>A third-party repository or download address: https on the default port, any host, no user info.</summary>
+    public static bool ThirdPartyUrl(Uri u) => PlainHttps(u) && u.IdnHost.Length > 0;
+
+    public static bool ThirdPartyUrl(string url) => Uri.TryCreate(url, UriKind.Absolute, out var u) && ThirdPartyUrl(u);
+
     private static bool PlainHttps(Uri u) => u.Scheme == Uri.UriSchemeHttps && u.IsDefaultPort && u.UserInfo.Length == 0;
 
 #if CHAOSGATE_TEST

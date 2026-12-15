@@ -708,7 +708,7 @@ internal static unsafe partial class Installer
             // The status badge shows DOWNLOADING or INSTALLING.
         }
         else if (e.UpdateAvailable)
-            Ui.TextColored(T.Warn, $"Version {e.Offer!.Version} available" + (e.OfferIsRemote ? " from GitHub." : "."));
+            Ui.TextColored(T.Warn, $"Version {e.Offer!.Version} available" + (e.OfferIsRemote ? " from GitHub." : e.OfferIsThirdParty ? $" from {e.ThirdParty!.RepoName}." : "."));
         else if (e.UpdateBlocked)
             Ui.TextColored(T.Warn, $"Version {e.Newest!.Version} {PluginManager.NotOffered(e, e.Newest)}.");
         if (e.Remote is { Verified: false } refused)

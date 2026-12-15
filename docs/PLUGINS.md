@@ -122,6 +122,39 @@ Put the plugin folder (DLL plus `plugin.json`) in `plugins-available` of a Chaos
 
 To have a plugin signed into the official list, open a pull request on [dotChaosGate/plugins](https://github.com/dotChaosGate/plugins/blob/main/submissions/README.md) that names your repository and the commit to build.
 
+## Hosting your own plugin repository
+
+Players can add your plugin list under Settings, General, Sources, Third-party repositories. Your plugins then show a THIRD-PARTY badge and "Third-party: <host>" as their source. ChaosGate does not check them; you are responsible for what you publish.
+
+The list is a JSON file at any `https://` address on the default port, in the same shape as the official `pluginmaster.json`, without signatures:
+
+```json
+{
+  "Format": 1,
+  "Plugins": [
+    {
+      "InternalName": "MyPlugin",
+      "Name": "My Plugin",
+      "Author": "you",
+      "Version": "1.2.0",
+      "ApiLevel": 16,
+      "Description": "What it does.",
+      "Changelog": "1.2.0: what changed.",
+      "Tags": ["qol"],
+      "DownloadUrl": "https://example.org/files/MyPlugin-1.2.0.zip",
+      "Size": 48213,
+      "Sha256": "<SHA-256 of the zip, 64 hex digits>"
+    }
+  ]
+}
+```
+
+- The zip holds the plugin folder's files, with `plugin.json` at the top. Its `InternalName`, `Version`, `Author`, `ApiLevel` and `Clients` must match the entry, and the `Assembly` must be in it.
+- `Size` and `Sha256` must match the zip exactly, or nothing is installed. `TreeSha256` is optional; when given, the unpacked files must match it.
+- The download must be `https://` too, on every redirect. The limits are the official ones: list 1 MB, zip 32 MB, 64 MB unpacked, 256 files, 200 entries per list.
+- A name that is in the official list is refused, and so is a version the official list revokes.
+- A plugin updates only from the repository it was installed from. Updates are announced, never installed automatically. Removing a repository keeps its plugins installed, without updates.
+
 ## Official plugins
 
 ChaosGate uses two repos. ChaosGate itself and `chaosgate-release.json` are released here, in [dotChaosGate/ChaosGate](https://github.com/dotChaosGate/ChaosGate). Official plugins come from the `plugins` release of [dotChaosGate/plugins](https://github.com/dotChaosGate/plugins): ChaosGate reads `pluginmaster.json` from it at startup and when you press Check for updates. Each entry is signed with the ChaosGate Ed25519 key; ChaosGate checks the signature, the zip's SHA-256 and every unpacked file before it installs anything. A plugin that fails a check is not installed, and its card says why. Official plugins carry no badge; only plugins that are not verified show UNVERIFIED.

@@ -14,6 +14,7 @@ internal static partial class PluginManager
         public string? ExpectTree, Cleanup;
         // Saved only once the files are in, so a failed copy keeps the previous record.
         public SignedPlugin? Origin;
+        public ThirdPartyOrigin? ThirdOrigin;
         public Action<PluginEntry, bool>? Done;
 
         // Render thread only.
@@ -137,7 +138,7 @@ internal static partial class PluginManager
             }
             // A failed update (for example one copied while its files were still being written) is retried
             // only once the plugin source changes again.
-            if (State.AutoUpdate && e.Available != null && !e.OfferIsRemote && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
+            if (State.AutoUpdate && e.Available != null && !e.OfferIsDownload && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
                 && Hash(e.Available) != e.TriedAvailableHash)
             {
                 AutoUpdate(e);
@@ -216,7 +217,7 @@ internal static partial class PluginManager
 
     // Render thread. True when the copy started; done then runs on the render thread with the entry and whether the files went in.
     private static bool StartCopy(PluginEntry e, PluginManifest source, Action<PluginEntry, bool>? done, string? expectTree = null,
-        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null)
+        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null, ThirdPartyOrigin? thirdOrigin = null)
     {
         if (!PluginSignature.ValidName(source.InternalName))
         {
@@ -241,6 +242,7 @@ internal static partial class PluginManager
             Staging = $"{target}.{NewTag()}.new",
             ExpectTree = expectTree,
             Origin = origin,
+            ThirdOrigin = thirdOrigin,
             Cleanup = cleanup,
             Done = done,
             ReleaseInFlight = releaseInFlight,
@@ -388,6 +390,11 @@ internal static partial class PluginManager
             {
                 if (j.Origin != null)
                     SaveOrigin(j.Origin);
+                // Files from anywhere but a third-party repository end the link to it.
+                if (j.ThirdOrigin != null)
+                    SaveThirdOrigin(j.ThirdOrigin);
+                else
+                    ForgetThirdOrigin(j.Name);
                 // A rename keeps names, sizes and times, so the staging folder's stamps hold for the target.
                 HashCache[j.Target] = (j.Stamp, j.Hash);
                 TreeCache[j.Target] = (j.TreeStamp, j.Tree);
