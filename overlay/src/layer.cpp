@@ -353,10 +353,20 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateSwapchainKHR(VkDevice device, const VkSw
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
 
-    // Transfer source lets the post filter copy the finished frame; without it only the filter is unavailable.
+    // Transfer source lets the post filter copy the finished frame, sampled lets its Lottes grid read the frame without a
+    // copy; without them only the filter is unavailable or slower.
     VkSwapchainCreateInfoKHR patched = *ci;
     patched.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    auto caps = d->inst ? (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)d->inst->gipa(d->inst->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
+                        : nullptr;
+    VkSurfaceCapabilitiesKHR sc{};
+    if (caps && caps(d->physical, ci->surface, &sc) == VK_SUCCESS)
+        patched.imageUsage |= sc.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT;
     VkResult r = d->CreateSwapchainKHR(device, &patched, alloc, out);
+    if (r != VK_SUCCESS && (patched.imageUsage & ~ci->imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+        patched.imageUsage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+        r = d->CreateSwapchainKHR(device, &patched, alloc, out);
+    }
     if (r != VK_SUCCESS && patched.imageUsage != (ci->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
         patched.imageUsage = ci->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         r = d->CreateSwapchainKHR(device, &patched, alloc, out);
@@ -626,7 +636,8 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         // Textures were uploaded by textures::ProcessImGui before any viewport rendered.
         ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
-        const cg::post::vk::Target pt{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size(), s->usage};
+        const cg::post::vk::Target pt{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size(), s->usage,
+                                      s->views.data()};
         cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");

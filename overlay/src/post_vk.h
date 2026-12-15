@@ -16,10 +16,12 @@ struct Target {
     VkExtent2D extent;
     uint32_t images;
     VkImageUsageFlags usage;
+    const VkImageView* views; // the overlay's views of the swapchain images, one per image
 };
 
 // After the overlay's pass, in the same command buffer, with the image back in the present layout. Copies the
-// picture out of the swapchain image and draws the filter back into it through the overlay's pass.
+// picture out of the swapchain image (or, for Lottes on a sampled swapchain, reads it into the grid) and draws the
+// filter back into it through the overlay's pass.
 void Record(Swap*& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer);
 // The command buffer was not submitted: its timestamps will not be written.
 void Disarm(Swap* s, uint32_t index);

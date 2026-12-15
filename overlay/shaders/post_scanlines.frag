@@ -9,12 +9,15 @@ void main()
     vec2 uv = (gl_FragCoord.xy - pc.picture.xy) / pc.picture.zw;
     if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
         discard;
-    vec3 c = texelFetch(copy, ivec2(gl_FragCoord.xy), 0).rgb;
+    float k = 1.0;
     float w = pc.look.x;
     if (w > 0.0) {
         float phase = abs(fract(uv.y * 224.0 + 0.25) - 0.5) * 2.0;
         float feather = min(224.0 / pc.picture.w, 0.25);
-        c *= 1.0 - smoothstep(1.0 - w - feather, 1.0 - w + feather, phase) * 0.4;
+        k = 1.0 - smoothstep(1.0 - w - feather, 1.0 - w + feather, phase) * 0.4;
     }
-    Write(c);
+    // Rows the lines leave alone keep the frame as it is when gain and saturation are 1.
+    if (k == 1.0 && pc.look.y == 1.0 && pc.look.z == 1.0)
+        discard;
+    Write(texelFetch(copy, ivec2(gl_FragCoord.xy), 0).rgb * k);
 }

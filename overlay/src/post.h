@@ -32,6 +32,8 @@ struct Plan {
     float px = 0, py = 0, pw = 0, ph = 0;
     float sx = 0, sy = 0, sw = 0, sh = 0;
     uint32_t gridW = 0, gridH = 0;
+    // Scanlines on a frame buffer stored without sRGB encoding, gain and saturation 1: blend a multiplier, no copy.
+    bool multiply = false;
     Params p{};
 };
 
@@ -46,6 +48,12 @@ const Plan& Current();
 // The renderer cannot run the filter; it stays off for this session.
 void BackendFailed(const char* why);
 void Describe(char* out, unsigned size);
+
+// Shader constants (post_common.glsl), for a frame buffer of width x height.
+struct Constants {
+    float picture[4], source[4], grid[4], lottes[4], tone[4], look[4], warp[4];
+};
+void Fill(Constants& c, const Plan& plan, uint32_t width, uint32_t height);
 
 // Lottes tone constants (CrtsTone with contrast 1, saturation 0) for the backends.
 void LottesTone(float thin, float mask, float out[4]);
