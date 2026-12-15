@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -148,13 +149,18 @@ internal static class ThirdParty
         {
             if (s[i] != 'l')
                 continue;
-            var before = i > 0 ? s[i - 1] : ' ';
-            var after = i + 1 < s.Length ? s[i + 1] : ' ';
-            if ((char.IsUpper(before) || char.IsUpper(after)) && !char.IsLower(before) && !char.IsLower(after))
+            var before = i > 0 && Rune.DecodeLastFromUtf16(s.AsSpan(0, i), out var b, out _) == OperationStatus.Done ? b : new Rune(' ');
+            var after = i + 1 < s.Length && Rune.DecodeFromUtf16(s.AsSpan(i + 1), out var a, out _) == OperationStatus.Done ? a : new Rune(' ');
+            if ((Capital(before) || Capital(after)) && !Rune.IsLower(before) && !Rune.IsLower(after))
                 c[i] = 'I';
         }
         return new string(c);
     }
+
+    // Mathematical capitals are left out: Segoe UI has no glyph for them.
+    private static bool Capital(Rune r) =>
+        r.Value is < 0x1D400 or > 0x1D7FF
+        && (Rune.GetUnicodeCategory(r) == UnicodeCategory.UppercaseLetter || Confusables.TryMap(r.Value, out var p) && p.Length > 0 && p[0] is >= 'A' and <= 'Z');
 
     private static string Strip(string s)
     {
