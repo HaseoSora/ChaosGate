@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 21;
+constexpr uint32_t kApiVersion = 30;
 #else
-constexpr uint32_t kApiVersion = 20;
+constexpr uint32_t kApiVersion = 29;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -20,8 +20,11 @@ struct Vec2 { float x, y; };
 struct TexSwapKey { uint32_t width, height, format, match; uint64_t hash; };
 struct TexSwapInfo { uint64_t hits; uint32_t enabled, lastFormat; };
 struct TexSwapShown { uint32_t scale, loaded, pending, flags; };
-// Mirrors texswap::core::StreamTexture: a straight-alpha RGBA8 slice of artWidth x artHeight at offset in the pack file.
+// A straight-alpha RGBA8 slice of artWidth x artHeight at offset in the pack file.
 struct TexStreamRow { uint64_t hash, offset; uint32_t width, height, artWidth, artHeight; };
+// Mirrors texswap::core::StreamTexture. format 0 RGBA8, 1 BC1, 2 BC3; BC art is whole 4x4 blocks at an offset aligned to
+// the block size (8 or 16 bytes). reserved is 0.
+struct TexStreamRow2 { uint64_t hash, offset; uint32_t width, height, artWidth, artHeight, format, reserved; };
 // Mirror texswap::TextFont, TextGlyphSet and TextStats.
 struct TexTextFont {
     uint32_t size; uint32_t palette[16]; uint32_t halfCount, fullCount; const uint8_t* half; const uint8_t* full; uint64_t halfLen, fullLen;
@@ -33,6 +36,28 @@ struct TexTextStats {
     uint64_t seen, text, notText, promoted, shared, vanilla, glyphs, unknown, rewrites, freed, slowestUs;
 };
 struct Vec4 { float x, y, z, w; };
+// Mirrors crt::State plus the picture rect in game-window coordinates. kind 0 off, 1 Basic scanlines, 2 CRT Royale,
+// 3 CRT Lottes Fast; aspect 0 4:3, 1 16:9, 2 stretch; imageFilter as stored (0 off, 3 read as FXAA); controls in settings.xml order.
+struct CrtState {
+    uint8_t available, kind, aspect, imageFilter;
+    uint32_t crtResolution;
+    float thickness, gain, saturation;
+    float controls[14];
+    Vec2 picturePos, pictureSize;
+};
+// Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast, 3 a .slangp preset; resolution 0 512x448,
+// 1 1024x896, 2 the picture's own size. A 40-byte struct (API level 17) stops after saturation. For kind 3: the preset's
+// path, the librashader folder (required) and parameter overrides "name=value;..." (UTF-8, copied during
+// the call), and the area it draws: 0 the picture, 1 the whole window. overlay (every kind): 0 draws the filter before
+// the overlay's windows, over the game's picture only; 1 after them, over both.
+struct PostFilterParams {
+    uint32_t kind, resolution;
+    float thickness, scanline, mask, curvature, sharpness, corners, gain, saturation;
+    const char* preset;
+    const char* library;
+    uint32_t area, overlay;
+    const char* params;
+};
 
 struct StyleParams {
     float alpha, windowRounding, childRounding, frameRounding, popupRounding, scrollbarRounding, grabRounding, tabRounding;
@@ -247,6 +272,29 @@ struct NativeApi {
     // Code writes shared with root traps (codewrite.h). 0 done, 1 bytes differ, 2 VirtualProtect failed,
     // 3 refused (range, or overlap with a root trap or another patch).
     uint8_t (*codeSwap)(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t* to, uint8_t restore);
+
+    // v21: the game's CRT filter (crt.h), read only; 1 when available. The post filter over the whole finished frame
+    // (post.h): set replaces the request (kind 0 turns it off); status 0 off, 1 running, 2 waiting while the game's CRT
+    // filter is on, 3 not available on this renderer, 4 off after a renderer error, 5 the game's CRT setting not readable.
+    uint8_t (*crtState)(CrtState* out, uint32_t size);
+    void (*postFilterSet)(const PostFilterParams* p, uint32_t size);
+    uint8_t (*postFilterStatus)();
+
+    // v23: code caves (codewrite.h), executable blocks near the client image reached by a jmp from a code patch. caveAt
+    // gives the address to build for, or 0 with *reason 1 bad key or capacity, 2 no memory near the image, 3 arena full,
+    // 4 too many blocks. caveWrite writes the block once: 0 done or already the same bytes, 1 other bytes there,
+    // 2 VirtualProtect failed, 3 refused, 4 written but the page stayed writable (do not use). Blocks are never freed.
+    uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason);
+    uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
+
+    // texStreamOpen with TexStreamRow2 rows; BC art is decoded to RGBA8 on the pack worker.
+    uint32_t (*texStreamOpen2)(const char* path, const TexStreamRow2* rows, uint32_t count, uint32_t maxScale);
+
+    // The preset's state, 0 idle, 1 loading, 2 ready, 3 failed, with the line to show in out (empty when none).
+    // postFilterStatus is 6 while it is prepared.
+    uint8_t (*postFilterMessage)(char* out, uint32_t size);
+    // After Begin: the framework's own window, drawn above a post filter that covers plugin windows.
+    void (*uiOwnWindow)();
 };
 
 // Filled in by the framework's Initialize.

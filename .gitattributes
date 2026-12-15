@@ -1,3 +1,6 @@
 * text=auto
 *.sh text eol=lf
 *.ico binary
+third_party/shaders/** -text
+third_party/librashader/** -text
+third_party/dxc/** -text

@@ -13,6 +13,7 @@ internal static partial class PluginManager
     private static string OverlayIniPath => Path.Combine(Host.HomeDir, "overlay.ini");
 
     private const int MaxPromoteKeys = 16;
+    private static int _overCapLogged;
 
     internal static bool IsRenderThread => _renderThread != 0 && Environment.CurrentManagedThreadId == _renderThread;
 
@@ -108,6 +109,11 @@ internal static partial class PluginManager
         }
         if (best.Count == 0)
             return null;
+        if (withDefaults && best.Count > MaxPromoteKeys && best.Count != _overCapLogged)
+        {
+            _overCapLogged = best.Count;
+            Host.Log($"{best.Count} textures asked to be held from game start; only {MaxPromoteKeys} are held, the others change at their next upload or by a late search");
+        }
         return string.Join(";", best.OrderBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase).Take(MaxPromoteKeys).Select(kv => $"{kv.Key} x{kv.Value}"));
     }
 
@@ -131,6 +137,11 @@ internal static partial class PluginManager
         {
             var next = OverlayIni.SyncTextureSwap(OverlayIniPath, wanted, out var changed);
             OverlayIni.SyncPromote(OverlayIniPath, promote, out var promoteChanged);
+            // The late search (finding textures uploaded before a swap was registered) runs only while such a plugin is installed.
+            var late = PromoteValue(withDefaults: false) != null || State.TextureSwap.Any(n => Entries.TryGetValue(n, out var e) && e.Installed != null
+                                                   && HoldOf(e) == null && Accepts(e.Installed.ApiLevel));
+            if (OverlayIni.SyncLate(OverlayIniPath, late))
+                Host.Log($"late texture search {(late ? "on" : "off")} from the next game start");
             if (promoteChanged)
                 Host.Log(promote == null ? "no textures prepared for live changes from the next game start"
                                          : $"textures prepared for live changes from the next game start: {promote}");

@@ -61,6 +61,7 @@ void ReadConfig()
     std::wstring ini = HomeDir() + L"\\overlay.ini";
     // On unless enabled=0 is set by hand, so texture plugins work in the session they are installed.
     g_cfg.enabled = GetPrivateProfileIntW(L"texswap", L"enabled", 1, ini.c_str()) == 1;
+    g_cfg.late = g_cfg.enabled && GetPrivateProfileIntW(L"texswap", L"late", 0, ini.c_str()) == 1;
     g_cfg.log = GetPrivateProfileIntW(L"texswap", L"log", 0, ini.c_str()) == 1;
     UINT dump = GetPrivateProfileIntW(L"texswap", L"dump", 0, ini.c_str());
     g_cfg.dump = g_cfg.log ? (dump > kMaxDumps ? kMaxDumps : dump) : 0;
@@ -390,6 +391,23 @@ Entry* Desired(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask
         if (e->enabled && KeyMatches(e->key, w, h, f, exact, mask))
             return e.get();
     return FindStreamArt(w, h, f, exact);
+}
+
+void LateKeys(std::vector<Key>* out)
+{
+    out->clear();
+    for (auto& e : g_entries)
+        if (e->enabled && !IsStream(*e))
+            out->push_back(e->key);
+}
+
+void NoteLateFound(uint32_t w, uint32_t h, uint32_t f, const Entry& e, const void* image, long long us)
+{
+    if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
+        Log("texswap: found %ux%u fmt=%u %s=%016llx uploaded before '%s' was registered (id %u, image=%p, read us=%lld); shows at "
+            "the texture's size%s",
+            w, h, f, e.key.match == AlphaMask ? "mask" : "exact", (unsigned long long)e.key.hash, e.name.c_str(), e.id, image, us,
+            e.scale > 1 ? " until the next game start" : "");
 }
 
 uint32_t PromoteScale(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask)

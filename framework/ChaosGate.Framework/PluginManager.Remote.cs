@@ -10,7 +10,11 @@ internal sealed class RemotePlugin
     {
         Entry = entry;
         Problem = problem;
-        Manifest = new PluginManifest
+        Manifest = ManifestOf(entry);
+    }
+
+    public static PluginManifest ManifestOf(SignedPlugin entry) =>
+        new()
         {
             InternalName = entry.InternalName,
             Name = entry.Name.Length > 0 ? entry.Name : entry.InternalName,
@@ -22,7 +26,6 @@ internal sealed class RemotePlugin
             Changelog = entry.Changelog,
             Clients = entry.Clients,
         };
-    }
 
     public SignedPlugin Entry { get; }
     public PluginManifest Manifest { get; }
@@ -43,7 +46,8 @@ internal static partial class PluginManager
     private const int MaxRemotePlugins = 500;
 
     private sealed record ListFetch(List<RemotePlugin>? Plugins, string? Error, PluginRepo? Repo = null, byte[]? Raw = null, bool Missing = false);
-    private sealed record DownloadResult(SignedPlugin Entry, bool Enable, string? Dir, string? Problem);
+    private sealed record DownloadResult(SignedPlugin Entry, bool Enable, string? Dir, string? Problem, ThirdPartyOffer? Third = null, string Tree = "",
+        string? Replaces = null);
 
     private static readonly Dictionary<string, RemotePlugin> RemoteList = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, RemotePlugin> TestingList = new(StringComparer.OrdinalIgnoreCase);
@@ -53,7 +57,7 @@ internal static partial class PluginManager
     private static readonly HashSet<string> InFlight = new(StringComparer.OrdinalIgnoreCase);
     private static Task? _fetch;
     private static ListFetch? _fetchedMain, _fetchedTesting;
-    private static bool _mainApplied;
+    private static bool _mainApplied, _mainPending, _officialFailed;
     private static readonly HashSet<string> StableNames = new(StringComparer.OrdinalIgnoreCase);
     private static string _lastFetchError = "", _lastTestingError = "";
     private static string? _testingProblem;
@@ -77,17 +81,20 @@ internal static partial class PluginManager
 
     public static void CheckForUpdates()
     {
+        CheckThirdParty();
         if (!RemoteActive || Checking)
             return;
         var url = State.RemoteUrl;
         if (!PluginSignature.PluginUrl(url))
         {
             RemoteStatus = "Update check failed: the plugin list address is not a ChaosGate release on GitHub.";
+            OfficialFailed();
             return;
         }
         RemoteHttp.UserAgentVersion = Host.Version;
         RemoteStatus = "Checking for updates...";
         _mainApplied = false;
+        _mainPending = true;
         _fetch = Task.Run(() => Fetch(url));
     }
 
@@ -162,8 +169,10 @@ internal static partial class PluginManager
             }
             if (Volatile.Read(ref _fetchedMain) != null && Interlocked.Exchange(ref _fetchedMain, null) is { } m)
                 ApplyMain(m);
+            TickThirdParty();
             while (Downloaded.TryDequeue(out var d))
                 FinishDownload(d);
+            TickReplace();
         }
         catch (Exception ex)
         {
@@ -173,6 +182,7 @@ internal static partial class PluginManager
 
     private static void ApplyMain(ListFetch m)
     {
+        _mainPending = false;
         var problem = m.Error ?? AcceptList(m.Repo!, m.Raw!, testing: false);
         if (problem != null)
         {
@@ -180,9 +190,11 @@ internal static partial class PluginManager
             if (problem != _lastFetchError)
                 Host.Log("plugin update check failed: " + problem + (m.Error == null ? $" (list {m.Repo!.List!.Serial}, last seen {ListHeader?.Serial})" : ""));
             _lastFetchError = problem;
+            OfficialFailed();
             return;
         }
         _lastFetchError = "";
+        _officialFailed = false;
         _remoteChecked = true;
         _mainApplied = true;
         Fill(RemoteList, m.Plugins!, "plugin list");
@@ -192,10 +204,23 @@ internal static partial class PluginManager
         if (!RemoteActive)
         {
             SyncHolds();
+            if (ThirdPartyWaiting)
+                Rescan();
             return;
         }
         Rescan();
         OfferUpdates();
+        AnnounceThirdParty();
+    }
+
+    // Third-party offers waited for this check; with no list read this session they now use the cached one, if any.
+    private static void OfficialFailed()
+    {
+        _officialFailed = true;
+        if (ThirdPartyLists.Count == 0)
+            return;
+        Rescan();
+        AnnounceThirdParty();
     }
 
     // Starts automatic installs or announces updates, once per offered version, and sets the status line.
@@ -396,8 +421,13 @@ internal static partial class PluginManager
     public static void InstallOffer(PluginEntry e, bool enable)
     {
         var offer = e.Offer;
-        if (offer == null || e.Busy)
+        if (offer == null || e.Busy || e.NameConflict)
             return;
+        if (e.OfferIsThirdParty)
+        {
+            StartThirdPartyDownload(e, enable);
+            return;
+        }
         if (e.OfferIsRemote)
         {
             // Installing a testing-only plugin opts it in, so its testing updates keep coming.
@@ -425,22 +455,36 @@ internal static partial class PluginManager
     {
         if (e.Remote is not { Verified: true } r || e.Busy || RevokedBy(r.Manifest) != null)
             return;
-        InFlight.Add(r.Entry.InternalName);
+        Download(e, r.Entry, enable, null);
+    }
+
+    // Official entries are checked against their signature, third-party ones against their listed size and SHA-256.
+    private static void Download(PluginEntry e, SignedPlugin entry, bool enable, ThirdPartyOffer? third, string? replaces = null)
+    {
+        InFlight.Add(entry.InternalName);
         e.InstallError = null;
-        var entry = r.Entry;
         var root = DownloadsDir;
         var tag = Guid.NewGuid().ToString("N")[..8];
-        Host.Log($"downloading {entry.InternalName} {entry.Version}");
+        Host.Log($"downloading {entry.InternalName} {entry.Version}" + (third != null ? " from " + third.RepoUrl : ""));
         Task.Run(async () =>
         {
             string? dir = null, problem;
+            var tree = "";
             var zip = Path.Combine(root, $"{entry.InternalName}-{entry.Version}-{tag}.zip");
             var dest = Path.Combine(root, $"{entry.InternalName}-{entry.Version}-{tag}");
             try
             {
                 Directory.CreateDirectory(root);
-                await RemoteHttp.GetFile(entry.DownloadUrl, zip, entry.Size, ZipTimeout).ConfigureAwait(false);
-                problem = PluginSignature.ExtractChecked(zip, entry, dest);
+                if (third == null)
+                {
+                    await RemoteHttp.GetFile(entry.DownloadUrl, zip, entry.Size, ZipTimeout).ConfigureAwait(false);
+                    problem = PluginSignature.ExtractChecked(zip, entry, dest);
+                }
+                else
+                {
+                    await RemoteHttp.GetFileThirdParty(entry.DownloadUrl, zip, entry.Size, ZipTimeout).ConfigureAwait(false);
+                    problem = ThirdParty.ExtractChecked(zip, entry, dest, out tree);
+                }
                 if (problem == null)
                     dir = dest;
             }
@@ -453,7 +497,7 @@ internal static partial class PluginManager
                 try { File.Delete(zip); }
                 catch (Exception) { }
             }
-            Downloaded.Enqueue(new DownloadResult(entry, enable, dir, problem));
+            Downloaded.Enqueue(new DownloadResult(entry, enable, dir, problem, third, tree, replaces));
         });
     }
 
@@ -464,7 +508,8 @@ internal static partial class PluginManager
         var handedOver = false;
         try
         {
-            if (d.Problem == null && d.Dir != null && !RemoteActive)
+            // A source switched off or removed while downloading installs nothing.
+            if (d.Problem == null && d.Dir != null && (d.Third == null ? !RemoteActive : !State.Repos.Contains(d.Third.RepoUrl, StringComparer.Ordinal)))
                 return;
             if (d.Problem != null || d.Dir == null)
             {
@@ -482,31 +527,54 @@ internal static partial class PluginManager
                 e.InstallError = "Not installed: plugin.json could not be read";
                 return;
             }
-            // An update that finishes after an uninstall, or after a newer copy arrived, is dropped.
-            if (e.Installed == null ? !d.Enable : e.Installed.ParsedVersion >= m.ParsedVersion)
+            // The folder and record follow m, so it must be the entry that was checked.
+            if (m.InternalName != name || m.Version != d.Entry.Version)
+            {
+                e.InstallError = "Not installed: plugin.json does not match the list entry";
+                Host.Log($"{name} {d.Entry.Version}: not installed, plugin.json names {m.InternalName} {m.Version}");
                 return;
+            }
+            // An update that finishes after an uninstall, or after a newer copy arrived, is dropped.
+            if (d.Replaces == null && (e.Installed == null ? !d.Enable : e.Installed.ParsedVersion >= m.ParsedVersion))
+                return;
+            if (d.Replaces != null && !StillConflicted(d.Replaces))
+            {
+                Host.Log($"{name} {m.Version}: not installed, {d.Replaces} is no longer in conflict");
+                return;
+            }
             if (RevokedBy(m) is { } revoked)
             {
                 e.InstallError = $"Not installed: version {m.Version} was revoked.";
                 Host.Log($"{m.InternalName} {m.Version}: not installed, revoked: {revoked.Reason}");
                 return;
             }
+            if (d.Third != null && ThirdPartyInstallRefusal(e, d.Third, m.Name) is { } refused)
+            {
+                e.InstallError = "Not installed: " + refused + ".";
+                Host.Log($"{m.InternalName} {m.Version}: not installed from {d.Third.RepoUrl}: {refused}");
+                return;
+            }
             var fresh = e.Installed == null;
-            // The copy is checked against the signed file list before it replaces anything.
+            // The copy is checked against the signed file list, or the unpacked third-party one, before it replaces anything.
             handedOver = StartCopy(e, m, (cur, ok) =>
             {
-                if (!ok)
-                    return;
-                if (d.Enable)
+                var shown = $"{m.Name} {m.Version}" + (d.Third != null ? " (third-party)" : "");
+                if (ok && d.Enable)
                     SetEnabled(cur, true);
-                if (cur.Error == null)
-                    if (fresh)
-                        Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", $"{m.Name} {m.Version}", kind: NotifyKind.Success, key: m.InternalName);
-                    else
-                        Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", $"{m.Name} {m.Version}", kind: NotifyKind.Success, key: m.InternalName);
-                else
+                // A replace shows its toast once the third-party copy is gone.
+                if (d.Replaces != null)
+                    Replaced(d.Replaces, cur, ok, ok && cur.Error == null ? shown : null);
+                if (!ok || d.Replaces != null && cur.Error == null)
+                    return;
+                if (cur.Error != null)
                     Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
-            }, expectTree: d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true, origin: d.Entry);
+                else if (fresh)
+                    Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", shown, kind: NotifyKind.Success, key: m.InternalName);
+                else
+                    Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", shown, kind: NotifyKind.Success, key: m.InternalName);
+            }, expectTree: d.Third != null ? d.Tree : d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true,
+                origin: d.Third == null ? d.Entry : null, third: d.Third, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null,
+                settingsAside: d.Replaces != null && string.Equals(d.Replaces, name, StringComparison.OrdinalIgnoreCase));
         }
         finally
         {
@@ -515,6 +583,8 @@ internal static partial class PluginManager
                 InFlight.Remove(name);
                 if (d.Dir != null)
                     Discard(name, d.Dir);
+                if (d.Replaces != null)
+                    Replaced(d.Replaces, e, false);
             }
         }
     }
@@ -605,6 +675,7 @@ internal static partial class PluginManager
             e.InstalledTesting = match?.Track == SignedLists.Testing;
             e.AvailableOfficial = e.Available != null && SignedMatch(e.Available, e) != null;
             RecordOrigin(e, match);
+            UpdateThirdParty(e);
         }
         SyncHolds();
     }
@@ -655,8 +726,9 @@ internal static partial class PluginManager
     }
 
     public static string SourceOf(PluginEntry e) =>
-        e.Installed != null ? (e.InstalledTesting ? "Official testing version" : e.InstalledOfficial ? "Official release" : "Local files, not signed")
+        e.Installed != null ? (e.InstalledTesting ? "Official testing version" : e.InstalledOfficial ? "Official release" : e.InstalledThirdParty ?? "Local files, not signed")
         : e.OfferIsRemote ? (e.Remote!.Testing ? "Official testing version on GitHub" : "Official release on GitHub")
+        : e.OfferIsThirdParty ? e.ThirdParty!.Label
         : e.OfferOfficial ? "Local folder, matches the official release"
         : "Local folder, not signed";
 }

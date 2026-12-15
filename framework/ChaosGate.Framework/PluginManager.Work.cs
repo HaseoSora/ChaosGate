@@ -9,12 +9,17 @@ internal static partial class PluginManager
 
     private sealed class CopyJob
     {
-        public required string Name, Version, Source, Staging, Target;
+        public required string Name, Shown, Version, Source, Staging, Target;
         public required PluginEntry Entry;
         public string? ExpectTree, Cleanup;
         // Saved only once the files are in, so a failed copy keeps the previous record.
         public SignedPlugin? Origin;
+        public ThirdPartyOffer? Third;
+        public ThirdPartyOrigin? ThirdOrigin;
         public Action<PluginEntry, bool>? Done;
+        // Settings a replaced plugin left in pluginConfigs/Name since the replace began are moved aside again.
+        public bool SettingsAside;
+        public volatile bool Cancelled;
 
         // Render thread only.
         public bool ReleaseInFlight, TrackSource, MissedScan;
@@ -72,6 +77,8 @@ internal static partial class PluginManager
             if (p.Verified)
                 keys.Add(SignedKey(p.Entry.InternalName, p.Entry.Version));
         foreach (var o in Origins.Values)
+            keys.Add(SignedKey(o.InternalName, o.Version));
+        foreach (var o in ThirdOrigins.Values)
             keys.Add(SignedKey(o.InternalName, o.Version));
         return keys;
     }
@@ -137,7 +144,7 @@ internal static partial class PluginManager
             }
             // A failed update (for example one copied while its files were still being written) is retried
             // only once the plugin source changes again.
-            if (State.AutoUpdate && e.Available != null && !e.OfferIsRemote && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
+            if (State.AutoUpdate && e.Available != null && !e.OfferIsDownload && !e.NameConflict && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
                 && Hash(e.Available) != e.TriedAvailableHash)
             {
                 AutoUpdate(e);
@@ -216,7 +223,8 @@ internal static partial class PluginManager
 
     // Render thread. True when the copy started; done then runs on the render thread with the entry and whether the files went in.
     private static bool StartCopy(PluginEntry e, PluginManifest source, Action<PluginEntry, bool>? done, string? expectTree = null,
-        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null)
+        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null, ThirdPartyOffer? third = null, ThirdPartyOrigin? thirdOrigin = null,
+        bool settingsAside = false)
     {
         if (!PluginSignature.ValidName(source.InternalName))
         {
@@ -233,6 +241,7 @@ internal static partial class PluginManager
         var job = new CopyJob
         {
             Name = source.InternalName,
+            Shown = source.Name,
             Version = source.Version,
             Entry = e,
             Source = source.Directory,
@@ -241,10 +250,13 @@ internal static partial class PluginManager
             Staging = $"{target}.{NewTag()}.new",
             ExpectTree = expectTree,
             Origin = origin,
+            Third = third,
+            ThirdOrigin = thirdOrigin,
             Cleanup = cleanup,
             Done = done,
             ReleaseInFlight = releaseInFlight,
             TrackSource = trackSource,
+            SettingsAside = settingsAside,
         };
         Copies[job.Name] = job;
         e.InstallError = null;
@@ -267,6 +279,8 @@ internal static partial class PluginManager
                 j.TreeMismatch = true;
             else if (j.Hash != j.SourceHash)
                 j.Error = "the plugin files changed while they were copied";
+            else if (j.SettingsAside && SettingsCleanup.AsideNow(j.Name, out _, () => j.Cancelled) is { } why)
+                j.Error = why;
         }
         catch (Exception ex)
         {
@@ -287,14 +301,36 @@ internal static partial class PluginManager
         }
     }
 
+    // True while a cancelled copy's done runs, so callers can skip failure toasts for a cancel.
+    private static bool CopyCancelled;
+
+    // Done still runs, with a failure, so whatever waits on the copy ends.
     private static void CancelCopy(string name)
     {
         if (!Copies.Remove(name, out var j))
             return;
+        j.Cancelled = true;
         if (j.ReleaseInFlight)
             InFlight.Remove(name);
         j.ReleaseInFlight = false;
         Host.Log($"{name} {j.Version}: install cancelled while its files were copied");
+        var done = j.Done;
+        j.Done = null;
+        if (done == null)
+            return;
+        CopyCancelled = true;
+        try
+        {
+            done(j.Entry, false);
+        }
+        catch (Exception ex)
+        {
+            Host.Log($"{name}: cancelled install follow-up failed: {ex}");
+        }
+        finally
+        {
+            CopyCancelled = false;
+        }
     }
 
     private static void FinishCopy(CopyJob j)
@@ -319,6 +355,16 @@ internal static partial class PluginManager
                     j.TreeMismatch = true;
                 else
                     j.Error = "the copied files changed before install";
+            }
+            if (!j.TreeMismatch && j.Error == null && j.Third != null && ThirdPartyInstallRefusal(e, j.Third, j.Shown) is { } refused)
+            {
+                Host.Log($"{j.Name} {j.Version}: not installed from {j.Third.RepoUrl}: {refused}");
+                e.InstallError = "Not installed: " + refused + ".";
+                Notifications.Add("Plugin not installed", $"{e.Display.Name} {j.Version}: {refused}", NotifyKind.Error);
+                if (e.Installed != null && !e.Loaded && IsEnabled(e))
+                    Load(e);
+                j.Done?.Invoke(e, false);
+                return;
             }
             if (j.TreeMismatch || j.Error != null)
             {
@@ -386,8 +432,14 @@ internal static partial class PluginManager
             TreeCache.Remove(j.Target);
             if (ok)
             {
+                SettingsCleanup.Forget(j.Name);
                 if (j.Origin != null)
                     SaveOrigin(j.Origin);
+                // Files from anywhere but a third-party repository end the link to it.
+                if (j.ThirdOrigin != null)
+                    SaveThirdOrigin(j.ThirdOrigin);
+                else
+                    ForgetThirdOrigin(j.Name);
                 // A rename keeps names, sizes and times, so the staging folder's stamps hold for the target.
                 HashCache[j.Target] = (j.Stamp, j.Hash);
                 TreeCache[j.Target] = (j.TreeStamp, j.Tree);

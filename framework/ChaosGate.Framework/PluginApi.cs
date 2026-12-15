@@ -48,6 +48,7 @@ public sealed class PluginManifest
             var m = JsonSerializer.Deserialize<PluginManifest>(File.ReadAllText(path), Json.Options);
             if (m == null || m.InternalName.Length == 0 || m.Assembly.Length == 0)
                 return null;
+            m.Name = ThirdParty.Clip(m.Name ?? "", 64, lines: false);
             if (m.Name.Length == 0)
                 m.Name = m.InternalName;
             m.Clients = (m.Clients ?? Array.Empty<string>()).Where(c => c != null).ToArray();
@@ -126,12 +127,13 @@ public sealed partial class PluginContext
         Manifest = manifest;
         Log = new PluginLog(manifest.InternalName);
         ConfigDirectory = Path.Combine(Host.HomeDir, "pluginConfigs", manifest.InternalName);
+        Memory = new GameMemory(manifest.InternalName);
     }
 
     public PluginManifest Manifest { get; }
     public PluginLog Log { get; }
     public GameInfo Game { get; } = new();
-    public GameMemory Memory { get; } = new();
+    public GameMemory Memory { get; }
     public string ConfigDirectory { get; }
 
     /// <summary>Raised on the window thread for every message before the game sees it.</summary>

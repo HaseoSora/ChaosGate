@@ -150,8 +150,12 @@ void MinuteTick()
     const uint64_t rescans = Take(emptyRescans), rd = Take(reads), attached = Take(attachArmed);
     const Snap hc = Take(hashCopy), hf = Take(hashFnv);
     const uint64_t rejects = Take(prefixRejects);
-    if (due == 0)
+    const Snap pc = Take(postCopyNs), pf = Take(postFilterNs), pt = Take(postTotalNs);
+    const Snap sw = Take(submitWait), pr = Take(presetRecord), cf = Take(chainFrame);
+    if (due == 0) {
+        firstPresentMs.store(now, std::memory_order_relaxed);
         return;
+    }
     if (dp)
         Log("perf: overlay in the last minute: %llu presents, %llu drawn, %.1f game submits per present; avg/max us: frame %llu/%llu, "
             "build %llu/%llu, plugins %llu/%llu, outside windows %llu/%llu, submit %llu/%llu",
@@ -173,6 +177,16 @@ void MinuteTick()
             "%llu ruled out by their first rows",
             (unsigned long long)hc.n, (unsigned long long)hc.sum, (unsigned long long)hc.max, (unsigned long long)hf.sum,
             (unsigned long long)hf.max, (unsigned long long)rejects);
+    if (pt.n)
+        Log("perf: post filter in the last minute: %llu frames, GPU avg/max us from the end of earlier queue work: copy %.1f/%.1f, "
+            "filter %.1f/%.1f, total %.1f/%.1f",
+            (unsigned long long)pt.n, pc.Avg() / 1000.0, pc.max / 1000.0, pf.Avg() / 1000.0, pf.max / 1000.0, pt.Avg() / 1000.0,
+            pt.max / 1000.0);
+    if (pr.n || sw.max >= 1000)
+        Log("perf: submit parts in the last minute, avg/max us: slot wait %llu/%llu, preset record %llu/%llu (%llu frames), "
+            "librashader frame %llu/%llu",
+            sw.Avg(), (unsigned long long)sw.max, pr.Avg(), (unsigned long long)pr.max, (unsigned long long)pr.n, cf.Avg(),
+            (unsigned long long)cf.max);
 }
 
 } // namespace perf

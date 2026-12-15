@@ -11,6 +11,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -39,7 +40,7 @@ template <typename T> void* DispatchKey(T handle) { return *reinterpret_cast<voi
     X(DestroyCommandPool) X(AllocateCommandBuffers) X(FreeCommandBuffers) X(CreateFence) X(DestroyFence) X(GetFenceStatus) \
     X(WaitForFences) X(CmdClearColorImage) X(ResetFences) X(ResetCommandPool) X(CmdBlitImage) X(CmdCopyBuffer) \
     X(InvalidateMappedMemoryRanges) X(GetBufferMemoryRequirements2) X(GetBufferMemoryRequirements2KHR) \
-    X(GetDeviceBufferMemoryRequirements) X(GetDeviceBufferMemoryRequirementsKHR)
+    X(GetDeviceBufferMemoryRequirements) X(GetDeviceBufferMemoryRequirementsKHR) X(CmdCopyImageToBuffer) X(CmdExecuteCommands)
 
 struct Mem {
     VkDeviceSize size = 0;
@@ -68,6 +69,19 @@ struct Img {
     uint32_t uploads = 0;
     uint32_t misses = 0;
     bool viewed = false;
+    // Late search: a plain texture the layer can copy from. Its layout after the last submitted command buffer that
+    // touched it and that buffer's queue; writes counts the copies into it, and the hashes were read back at readAt.
+    bool late = false;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t writes = 0, readAt = 0;
+    uint64_t readExact = 0, readMask = 0;
+    // A layer read of it is recorded; cleared when that read finished.
+    bool lateReading = false;
+    // Copies into it recorded in command buffers not yet submitted; it is not read back while any is.
+    uint32_t pending = 0;
+    // Tells this image from a later one with the same handle.
+    uint64_t serial = 0;
 };
 
 struct Staging {
@@ -273,6 +287,32 @@ struct Fill {
 
 // Lock order: d->opLock, g_regLock, g_textLock, g_devLock, d->resLock, d->lock, g_logLock. The texture pack cache and
 // queue locks are leaves under g_regLock.
+// A read-back buffer being made on its own thread; vkAllocateMemory can take a millisecond.
+struct LateMake {
+    size_t bytes = 0;
+    Staging buf;
+    uint8_t* map = nullptr;
+    bool coherent = true;
+    const char* why = nullptr;
+    std::atomic<bool> done{false};
+};
+
+// A finished read-back being hashed on its own thread.
+struct LateJob {
+    struct Span {
+        VkDeviceSize off;
+        uint32_t w, h;
+        bool ok = false;
+        uint64_t exact = 0, mask = 0;
+        long long us = 0;
+        size_t at = 0;
+    };
+    std::vector<Span> spans;
+    const uint8_t* map = nullptr;
+    std::vector<uint8_t> px;
+    std::atomic<bool> done{false};
+};
+
 struct Dev {
     VkDevice device = VK_NULL_HANDLE;
     VkDeviceSize atom = 1;
@@ -359,6 +399,46 @@ struct Dev {
     std::unordered_map<VkCommandPool, bool> appPools;
     std::unordered_map<VkCommandBuffer, VkCommandPool> noGraphicsCmds;
     std::atomic<uint32_t> noGraphicsCount{0};
+
+    // Late search. Under lock: layouts of late images per recorded command buffer, applied at submit.
+    struct LateRec {
+        VkImage image;
+        uint64_t serial;
+        VkImageLayout layout;
+        bool copy, applied;
+    };
+    std::unordered_map<VkCommandBuffer, std::vector<LateRec>> lateRecs;
+    // Under lock: the app's command buffers and their pools, so a destroyed pool's records go with it.
+    std::unordered_map<VkCommandPool, std::vector<VkCommandBuffer>> poolCmds;
+    uint64_t imgSerial = 0;
+    std::atomic<uint32_t> lateRecCount{0}, lateImages{0};
+    // Under opLock: images to read back, and the one read in flight.
+    struct LateWant {
+        VkImage image;
+        uint64_t serial;
+        uint32_t waits;
+    };
+    struct LateRead {
+        VkImage image;
+        uint64_t serial;
+        uint32_t w, h, writes;
+        VkFormat f;
+        VkDeviceSize off;
+    };
+    std::vector<LateWant> lateQueue;
+    std::vector<LateRead> lateReads;
+    VkCommandBuffer lateCmd = VK_NULL_HANDLE;
+    VkCommandPool latePool = VK_NULL_HANDLE;
+    VkFence lateFence = VK_NULL_HANDLE;
+    Staging lateBuf;
+    uint8_t* lateMap = nullptr;
+    bool lateCoherent = true;
+    size_t lateBufBytes = 0, lateNeedBytes = 0;
+    std::shared_ptr<LateMake> lateMake;
+    // Registry generation the queue was built for; set while a queue or a read is pending.
+    std::atomic<uint64_t> lateGen{0};
+    std::atomic<bool> lateBusy{false};
+    std::shared_ptr<LateJob> lateJob;
 };
 
 std::mutex g_devLock;
@@ -712,11 +792,11 @@ void UnlistWaitLocked(Dev* d, const Live* lv)
         drop(d->waitSubmit, d->waitSubmitCount);
 }
 
-// Called with g_regLock held. Remembers t_copy as the image's game pixels. reserved: the caller already took the pack
-// budget for them; it is given back here on failure. Past the budget an HD image is still tracked for art, without them.
+// Called with g_regLock held. Remembers px (t_copy when null) as the image's game pixels. reserved: the caller already took
+// the pack budget for them; it is given back here on failure. Past the budget an HD image is still tracked for art, without them.
 std::shared_ptr<Live> MakeLive(Dev* d, VkImage image, uint32_t w, uint32_t h, VkFormat f, uint64_t exact, uint64_t mask,
                                const std::shared_ptr<Promo>& promo, bool failed = false, bool noHd = false, bool stream = false,
-                               bool reserved = false)
+                               bool reserved = false, const uint8_t* px = nullptr)
 {
     const size_t bytes = size_t(w) * h * 4;
     bool keep = true;
@@ -738,7 +818,8 @@ std::shared_ptr<Live> MakeLive(Dev* d, VkImage image, uint32_t w, uint32_t h, Vk
     }
     if (keep)
         try {
-            lv->orig = std::make_shared<std::vector<uint8_t>>(t_copy.begin(), t_copy.begin() + bytes);
+            const uint8_t* from = px ? px : t_copy.data();
+            lv->orig = std::make_shared<std::vector<uint8_t>>(from, from + bytes);
             lv->origBytes = bytes;
         } catch (...) {
             if (stream) {
@@ -3777,6 +3858,505 @@ bool LiveBusy(Dev* d)
              (d->waitArtCount.load(std::memory_order_relaxed) && d->seenReady.load(std::memory_order_relaxed) != StreamReadyGen())));
 }
 
+// ---------------------------------------------------------------- late search
+
+bool LateBusy(Dev* d)
+{
+    return d->lateBusy.load(std::memory_order_relaxed) ||
+           (d->lateImages.load(std::memory_order_relaxed) &&
+            d->lateGen.load(std::memory_order_relaxed) != g_regGen.load(std::memory_order_relaxed));
+}
+
+// A host-visible TRANSFER_DST buffer of `bytes`, cached memory first, mapped until it is freed. Null on success, else why not.
+const char* MakeReadback(Dev* d, VkDeviceSize bytes, Staging* out, uint8_t** map, bool* coherent)
+{
+    Staging s;
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (d->CreateBuffer(d->device, &bi, nullptr, &s.buf) != VK_SUCCESS || !s.buf)
+        return "read-back buffer creation failed";
+    VkMemoryRequirements req{};
+    d->GetBufferMemoryRequirements(d->device, s.buf, &req);
+    constexpr VkMemoryPropertyFlags kHv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, kHc = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    kCached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t type = UINT32_MAX;
+    for (VkMemoryPropertyFlags want : {kHv | kCached | kHc, kHv | kCached, kHv | kHc})
+        if (type == UINT32_MAX)
+            type = MemType(d, req.memoryTypeBits, want);
+    const char* why = nullptr;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    void* p = nullptr;
+    if (type == UINT32_MAX)
+        why = "no host-visible memory for a read-back buffer";
+    else if (d->AllocateMemory(d->device, &ai, nullptr, &s.mem) != VK_SUCCESS || !s.mem)
+        why = (s.mem = VK_NULL_HANDLE, "read-back memory allocation failed");
+    else if (d->BindBufferMemory(d->device, s.buf, s.mem, 0) != VK_SUCCESS)
+        why = "read-back memory bind failed";
+    else if (d->MapMemory(d->device, s.mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS || !p)
+        why = "read-back memory map failed";
+    if (why) {
+        FreeStaging(d, s);
+        return why;
+    }
+    *coherent = (d->memProps.memoryTypes[type].propertyFlags & kHc) != 0;
+    *out = s;
+    *map = static_cast<uint8_t*>(p);
+    return nullptr;
+}
+
+// Called with d->opLock held, with no read or hash job using the buffer.
+void LateDropBuffer(Dev* d)
+{
+    FreeStaging(d, d->lateBuf);
+    d->lateBuf = Staging{};
+    d->lateMap = nullptr;
+    d->lateBufBytes = 0;
+}
+
+void LateNote(const char* why) { HdNote("late swap search skipped a texture:", why, 0, 0); }
+
+// Called with d->opLock held. Images of the sizes of enabled keys that no live image matches yet. An image whose hashes
+// were read back since its last upload is listed only when a key matches them.
+void LatePlan(Dev* d)
+{
+    std::vector<Key> keys;
+    {
+        std::lock_guard<std::mutex> rl(g_regLock);
+        LateKeys(&keys);
+    }
+    std::lock_guard<std::mutex> lk(d->lock);
+    keys.erase(std::remove_if(keys.begin(), keys.end(),
+                              [&](const Key& k) {
+                                  for (auto& kv : d->lives)
+                                      if (KeyMatches(k, kv.second->w, kv.second->h, kv.second->format, kv.second->exact, kv.second->mask))
+                                          return true;
+                                  return false;
+                              }),
+               keys.end());
+    d->lateQueue.clear();
+    if (keys.empty())
+        return;
+    for (auto& kv : d->imgs) {
+        const Img& i = kv.second;
+        if (!i.late || !i.writes || i.lateReading || d->lives.count(kv.first) || d->promos.count(kv.first) || d->textOf.count(kv.first))
+            continue;
+        const uint32_t w = i.extent.width, h = i.extent.height;
+        const bool known = i.readAt == i.writes;
+        bool sized = false, hit = false;
+        for (const Key& k : keys)
+            if (k.width == w && k.height == h && FormatAccepts(k.format, (uint32_t)i.format)) {
+                sized = true;
+                hit = hit || (known && KeyMatches(k, w, h, (uint32_t)i.format, i.readExact, i.readMask));
+            }
+        if (!sized || (known && !hit))
+            continue;
+        d->lateQueue.push_back(Dev::LateWant{kv.first, i.serial, 0});
+        if (d->lateQueue.size() >= 4096)
+            break;
+    }
+}
+
+// Called with d->opLock held, inside the app's vkQueueSubmit before its batches. Copies up to kLateBytesPerPass of queued
+// images whose layout on this queue is known into a read-back buffer; each goes back to that layout in the same buffer.
+void LateRecord(Dev* d, VkQueue queue)
+{
+    struct Pick {
+        VkImage image;
+        uint64_t serial;
+        uint32_t w, h, writes;
+        VkFormat f;
+        VkImageLayout layout;
+    };
+    std::vector<Pick> picks;
+    uint32_t family = UINT32_MAX;
+    size_t bytes = 0, bigger = 0;
+    {
+        std::lock_guard<std::mutex> lk(d->lock);
+        auto qi = d->queues.find(queue);
+        if (qi == d->queues.end())
+            return;
+        family = qi->second;
+        for (size_t n = 0; n < d->lateQueue.size();) {
+            Dev::LateWant& want = d->lateQueue[n];
+            auto ii = d->imgs.find(want.image);
+            if (ii == d->imgs.end() || ii->second.serial != want.serial || !ii->second.late || ii->second.lateReading ||
+                d->lives.count(want.image) ||
+                d->promos.count(want.image) || d->textOf.count(want.image)) {
+                d->lateQueue.erase(d->lateQueue.begin() + n);
+                continue;
+            }
+            Img& g = ii->second;
+            const size_t b = size_t(g.extent.width) * g.extent.height * 4;
+            if (g.layout == VK_IMAGE_LAYOUT_UNDEFINED || g.layout == VK_IMAGE_LAYOUT_PREINITIALIZED || g.queue != queue || g.pending) {
+                if (++want.waits >= kMaxLateWaits)
+                    d->lateQueue.erase(d->lateQueue.begin() + n);
+                else
+                    ++n;
+                continue;
+            }
+            if (b > d->lateBufBytes) {
+                bigger = std::max(bigger, b);
+                ++n;
+                continue;
+            }
+            if (bytes + b > d->lateBufBytes) {
+                ++n;
+                continue;
+            }
+            picks.push_back(Pick{want.image, want.serial, g.extent.width, g.extent.height, g.writes, g.format, g.layout});
+            g.lateReading = true;
+            bytes += b;
+            d->lateQueue.erase(d->lateQueue.begin() + n);
+        }
+    }
+    if (picks.empty()) {
+        if (bigger) {
+            // Made again on the worker at the larger size.
+            LateDropBuffer(d);
+            d->lateNeedBytes = bigger;
+        }
+        return;
+    }
+    auto unmark = [&] {
+        std::lock_guard<std::mutex> lk(d->lock);
+        for (const Pick& p : picks) {
+            auto ii = d->imgs.find(p.image);
+            if (ii != d->imgs.end() && ii->second.serial == p.serial)
+                ii->second.lateReading = false;
+        }
+    };
+    const char* why = nullptr;
+    VkCommandPool pool = PoolFor(d, family);
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (!pool)
+        why = "command pool creation failed";
+    else if (d->AllocateCommandBuffers(d->device, &ai, &cmd) != VK_SUCCESS || !cmd)
+        why = (cmd = VK_NULL_HANDLE, "command buffer allocation failed");
+    else if (d->setLoaderData(d->device, cmd) != VK_SUCCESS)
+        why = "command buffer dispatch setup failed";
+    else if (d->CreateFence(d->device, &fi, nullptr, &fence) != VK_SUCCESS || !fence)
+        why = (fence = VK_NULL_HANDLE, "fence creation failed");
+    else if (d->BeginCommandBuffer(cmd, &bi) != VK_SUCCESS)
+        why = "command buffer begin failed";
+    std::vector<Dev::LateRead> reads;
+    std::vector<VkImageMemoryBarrier> to, back;
+    if (!why)
+        try {
+            reads.reserve(picks.size());
+            to.reserve(picks.size());
+            back.reserve(picks.size());
+        } catch (...) {
+            why = "out of memory";
+        }
+    if (!why) {
+        VkDeviceSize off = 0;
+        for (const Pick& p : picks) {
+            reads.push_back(Dev::LateRead{p.image, p.serial, p.w, p.h, p.writes, p.f, off});
+            off += VkDeviceSize(p.w) * p.h * 4;
+            if (p.layout == VK_IMAGE_LAYOUT_GENERAL || p.layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                continue;
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b.oldLayout = p.layout;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = p.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            to.push_back(b);
+            b.srcAccessMask = 0;
+            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.newLayout = p.layout;
+            back.push_back(b);
+        }
+        if (!to.empty())
+            d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                                  (uint32_t)to.size(), to.data());
+        for (size_t n = 0; n < picks.size(); ++n) {
+            const Pick& p = picks[n];
+            VkBufferImageCopy region{};
+            region.bufferOffset = reads[n].off;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {p.w, p.h, 1};
+            const VkImageLayout src = p.layout == VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            d->CmdCopyImageToBuffer(cmd, p.image, src, d->lateBuf.buf, 1, &region);
+        }
+        VkBufferMemoryBarrier hb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        hb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        hb.buffer = d->lateBuf.buf;
+        hb.size = VK_WHOLE_SIZE;
+        d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hb, 0, nullptr);
+        if (!back.empty())
+            d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                                  (uint32_t)back.size(), back.data());
+        if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
+            why = "command buffer end failed";
+        } else {
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            if (d->QueueSubmit(queue, 1, &si, fence) != VK_SUCCESS)
+                why = "vkQueueSubmit failed";
+        }
+    }
+    if (why) {
+        // Nothing reached the queue.
+        if (cmd)
+            d->FreeCommandBuffers(d->device, pool, 1, &cmd);
+        if (fence)
+            d->DestroyFence(d->device, fence, nullptr);
+        LateDropBuffer(d);
+        unmark();
+        LateNote(why);
+        return;
+    }
+    d->lateReads.swap(reads);
+    d->lateCmd = cmd;
+    d->latePool = pool;
+    d->lateFence = fence;
+}
+
+// Hashes a finished read off the game's threads; the read-back buffer stays mapped until done is set.
+void LateHash(LateJob* j)
+{
+    try {
+        size_t total = 0;
+        for (const LateJob::Span& s : j->spans)
+            total += size_t(s.w) * s.h * 4;
+        j->px.resize(total);
+        size_t at = 0;
+        for (LateJob::Span& s : j->spans) {
+            const size_t rowBytes = size_t(s.w) * 4, bytes = rowBytes * s.h;
+            const int64_t t0 = perf::Now();
+            s.ok = safemem::CopyRows(j->px.data() + at, j->map + s.off, s.h, rowBytes, rowBytes, rowBytes);
+            if (s.ok) {
+                uint64_t prefix = 0;
+                HashCopy(j->px.data() + at, bytes, 0, true, &s.exact, &s.mask, &prefix);
+            }
+            s.us = (long long)perf::Us(t0, perf::Now());
+            s.at = at;
+            at += bytes;
+        }
+    } catch (...) {
+        j->px.clear();
+        for (LateJob::Span& s : j->spans)
+            s.ok = false;
+    }
+    j->done.store(true, std::memory_order_release);
+}
+
+// Called with d->opLock held, once the read's fence signalled.
+void LateStartHash(Dev* d, bool readOk)
+{
+    if (readOk && !d->lateCoherent) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = d->lateBuf.mem;
+        range.size = VK_WHOLE_SIZE;
+        d->InvalidateMappedMemoryRanges(d->device, 1, &range);
+    }
+    {
+        std::lock_guard<std::mutex> lk(d->lock);
+        for (const Dev::LateRead& r : d->lateReads) {
+            auto ii = d->imgs.find(r.image);
+            if (ii != d->imgs.end() && ii->second.serial == r.serial)
+                ii->second.lateReading = false;
+        }
+    }
+    std::shared_ptr<LateJob> j;
+    try {
+        j = std::make_shared<LateJob>();
+        j->map = d->lateMap;
+        for (const Dev::LateRead& r : d->lateReads)
+            j->spans.push_back(LateJob::Span{r.off, r.w, r.h});
+    } catch (...) {
+        j.reset();
+    }
+    if (!j) {
+        LateNote("out of memory");
+        return;
+    }
+    if (!readOk) {
+        j->done = true;
+    } else {
+        try {
+            std::thread([j] { LateHash(j.get()); }).detach();
+        } catch (...) {
+            LateHash(j.get());
+        }
+    }
+    d->lateJob = std::move(j);
+}
+
+// Called with d->opLock held, after the hash job is done. An image an enabled entry names becomes a live image holding
+// the read pixels, and the next Pump writes the art into it.
+void LateApply(Dev* d)
+{
+    LateJob& j = *d->lateJob;
+    bool found = false;
+    for (size_t n = 0; n < d->lateReads.size() && n < j.spans.size(); ++n) {
+        const Dev::LateRead& r = d->lateReads[n];
+        const LateJob::Span& s = j.spans[n];
+        if (!s.ok)
+            continue;
+        {
+            std::lock_guard<std::mutex> lk(d->lock);
+            auto ii = d->imgs.find(r.image);
+            if (ii == d->imgs.end() || ii->second.serial != r.serial || ii->second.writes != r.writes || ii->second.pending)
+                continue;
+            ii->second.readAt = r.writes;
+            ii->second.readExact = s.exact;
+            ii->second.readMask = s.mask;
+        }
+        std::lock_guard<std::mutex> rl(g_regLock);
+        Entry* want = Desired(r.w, r.h, (uint32_t)r.f, s.exact, s.mask);
+        if (!want || IsStream(*want))
+            continue;
+        std::shared_ptr<Live> lv =
+            MakeLive(d, r.image, r.w, r.h, r.f, s.exact, s.mask, nullptr, false, false, false, false, j.px.data() + s.at);
+        if (!lv)
+            continue;
+        bool kept;
+        {
+            // The image may have been destroyed or uploaded again since the check above; its own hooks drop the live
+            // state only once it is listed.
+            std::lock_guard<std::mutex> lk(d->lock);
+            auto ii = d->imgs.find(r.image);
+            auto li = d->lives.find(r.image);
+            const bool ours = li != d->lives.end() && li->second == lv;
+            kept = ours && ii != d->imgs.end() && ii->second.serial == r.serial && ii->second.writes == r.writes;
+            if (kept) {
+                lv->layout = ii->second.layout;
+                lv->queue = ii->second.queue;
+            } else if (ours) {
+                DropLiveLocked(d, r.image);
+            }
+        }
+        if (!kept)
+            continue;
+        found = true;
+        NoteLateFound(r.w, r.h, (uint32_t)r.f, *want, (void*)r.image, s.us);
+    }
+    if (found)
+        d->retry = true;
+}
+
+// Called with d->opLock held. The read-back buffer is kept for the next pass of the same search.
+void LateFree(Dev* d)
+{
+    if (d->lateCmd)
+        d->FreeCommandBuffers(d->device, d->latePool, 1, &d->lateCmd);
+    if (d->lateFence)
+        d->DestroyFence(d->device, d->lateFence, nullptr);
+    d->lateCmd = VK_NULL_HANDLE;
+    d->lateFence = VK_NULL_HANDLE;
+    d->lateReads.clear();
+    d->lateJob.reset();
+}
+
+// Called with d->opLock held. True once the read-back buffer exists; until then it is made on a worker.
+bool LateBuffer(Dev* d)
+{
+    if (d->lateBuf.buf)
+        return true;
+    if (d->lateMake) {
+        if (!d->lateMake->done.load(std::memory_order_acquire))
+            return false;
+        std::shared_ptr<LateMake> m = std::move(d->lateMake);
+        if (m->why) {
+            LateNote(m->why);
+            d->lateQueue.clear();
+            return false;
+        }
+        d->lateBuf = m->buf;
+        d->lateMap = m->map;
+        d->lateCoherent = m->coherent;
+        d->lateBufBytes = m->bytes;
+        return true;
+    }
+    std::shared_ptr<LateMake> m;
+    try {
+        m = std::make_shared<LateMake>();
+    } catch (...) {
+        LateNote("out of memory");
+        d->lateQueue.clear();
+        return false;
+    }
+    m->bytes = std::max(kLateBytesPerPass, d->lateNeedBytes);
+    d->lateNeedBytes = 0;
+    try {
+        std::thread([d, m] {
+            m->why = MakeReadback(d, m->bytes, &m->buf, &m->map, &m->coherent);
+            m->done.store(true, std::memory_order_release);
+        }).detach();
+    } catch (...) {
+        m->why = MakeReadback(d, m->bytes, &m->buf, &m->map, &m->coherent);
+        m->done = true;
+    }
+    d->lateMake = std::move(m);
+    return false;
+}
+
+// Called with d->opLock held. A buffer made after its search ended is freed here.
+void LateDropMade(Dev* d)
+{
+    if (!d->lateMake || !d->lateMake->done.load(std::memory_order_acquire))
+        return;
+    if (!d->lateMake->why)
+        FreeStaging(d, d->lateMake->buf);
+    d->lateMake.reset();
+}
+
+// Runs inside the app's vkQueueSubmit, before its batches and before this submit's layouts are applied: the layouts the
+// read starts from are those the earlier submits left.
+void Late(Dev* d, VkQueue queue)
+{
+    std::lock_guard<std::mutex> ol(d->opLock);
+    if (d->lateFence && !d->lateJob) {
+        const VkResult fr = d->GetFenceStatus(d->device, d->lateFence);
+        if (fr != VK_NOT_READY) {
+            LateStartHash(d, fr == VK_SUCCESS);
+            if (!d->lateJob)
+                LateFree(d);
+        }
+    }
+    if (d->lateJob && d->lateJob->done.load(std::memory_order_acquire)) {
+        LateApply(d);
+        LateFree(d);
+    }
+    if (!d->lateFence) {
+        const uint64_t gen = g_regGen.load();
+        if (d->lateGen.load() != gen) {
+            d->lateGen = gen;
+            LatePlan(d);
+        }
+        if (!d->lateQueue.empty() && LateBuffer(d))
+            LateRecord(d, queue);
+    }
+    if (!d->lateFence && d->lateQueue.empty()) {
+        if (d->lateBuf.buf)
+            LateDropBuffer(d);
+        LateDropMade(d);
+    }
+    d->lateBusy = d->lateFence != VK_NULL_HANDLE || !d->lateQueue.empty() || d->lateMake;
+}
+
 // ---------------------------------------------------------------- hooks
 
 VKAPI_ATTR VkResult VKAPI_CALL H_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks* a,
@@ -4008,15 +4588,45 @@ VKAPI_ATTR VkResult VKAPI_CALL H_BindBufferMemory2(VkDevice device, uint32_t n, 
     return r;
 }
 
+// Whether an image can be found by the late search: a plain sampled RGBA/BGRA texture of one mip and layer that the layer
+// can read back and write on the app's queue. Only VkImageFormatListCreateInfo may be chained.
+bool LateFits(Dev* d, const VkImageCreateInfo* ci)
+{
+    if (!g_cfg.late || !LiveWritesRun(d) || !d->CmdCopyImageToBuffer)
+        return false;
+    if (ci->imageType != VK_IMAGE_TYPE_2D || ci->extent.depth != 1 || ci->mipLevels != 1 || ci->arrayLayers != 1 ||
+        ci->samples != VK_SAMPLE_COUNT_1_BIT || ci->tiling != VK_IMAGE_TILING_OPTIMAL || ci->sharingMode != VK_SHARING_MODE_EXCLUSIVE)
+        return false;
+    if (!(ci->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(ci->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || (ci->usage & ~kPlainUsage) ||
+        (ci->flags & ~kPlainFlags))
+        return false;
+    if (!IsRgba8(ci->format) && !IsBgra8(ci->format))
+        return false;
+    if (ci->extent.width == 0 || ci->extent.height == 0 || ci->extent.width > kMaxSide || ci->extent.height > kMaxSide)
+        return false;
+    for (auto* p = static_cast<const VkBaseInStructure*>(ci->pNext); p; p = p->pNext)
+        if (p->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO)
+            return false;
+    return true;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL H_CreateImage(VkDevice device, const VkImageCreateInfo* ci, const VkAllocationCallbacks* a,
                                              VkImage* out)
 {
     Dev* d = FindDev(DispatchKey(device));
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult r = d->CreateImage(device, ci, a, out);
+    const bool late = ci && LateFits(d, ci);
+    VkImageCreateInfo lci;
+    if (late && !(ci->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        // The client's textures are COPY_DST|TEXTURE_BINDING only; reading one back for the late search needs a copy source.
+        lci = *ci;
+        lci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    VkResult r = d->CreateImage(device, late && !(ci->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? &lci : ci, a, out);
     if (r == VK_SUCCESS && (ci->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         Img i;
+        i.late = late;
         i.format = ci->format;
         i.type = ci->imageType;
         i.extent = ci->extent;
@@ -4028,8 +4638,11 @@ VKAPI_ATTR VkResult VKAPI_CALL H_CreateImage(VkDevice device, const VkImageCreat
         i.tiling = ci->tiling;
         i.sharing = ci->sharingMode;
         std::lock_guard<std::mutex> lk(d->lock);
+        i.serial = ++d->imgSerial;
         try {
             d->imgs[*out] = i;
+            if (late)
+                d->lateImages++;
         } catch (...) {
         }
     }
@@ -4066,9 +4679,16 @@ VKAPI_ATTR void VKAPI_CALL H_DestroyImage(VkDevice device, VkImage image, const 
         settled = WaitOpsLocked(d, [&](const Live& lv) { return lv.game == image; });
     std::shared_ptr<Promo> done;
     std::shared_ptr<TextPage> deadText;
+    bool lateRead = false;
     {
         std::lock_guard<std::mutex> lk(d->lock);
-        d->imgs.erase(image);
+        auto gi = d->imgs.find(image);
+        if (gi != d->imgs.end()) {
+            if (gi->second.late)
+                d->lateImages--;
+            lateRead = gi->second.lateReading;
+            d->imgs.erase(gi);
+        }
         DropLiveLocked(d, image);
         auto ti = d->textOf.find(image);
         if (ti != d->textOf.end()) {
@@ -4089,6 +4709,17 @@ VKAPI_ATTR void VKAPI_CALL H_DestroyImage(VkDevice device, VkImage image, const 
             d->promos.erase(pi);
             d->promoCount = (uint32_t)d->promos.size();
         }
+    }
+    // A late read is recorded and submitted under opLock: once it is held, the read is in lateReads or finished.
+    if (lateRead) {
+        if (!ol.owns_lock())
+            ol.lock();
+        for (const auto& r : d->lateReads)
+            if (r.image == image && d->lateFence) {
+                if (d->WaitForFences(d->device, 1, &d->lateFence, VK_TRUE, 2000000000ull) != VK_SUCCESS)
+                    Log("texswap: a texture read back for a late swap was destroyed before the read finished");
+                break;
+            }
     }
     if (!settled) {
         Log("texswap: a live texture write did not finish before its image was destroyed");
@@ -4283,6 +4914,38 @@ VKAPI_ATTR VkResult VKAPI_CALL H_CreateCommandPool(VkDevice device, const VkComm
     return r;
 }
 
+void DropLateRecs(Dev* d, VkCommandBuffer cmd);
+
+// Called with d->lock held. A reset or destroyed pool takes its command buffers' recordings with it.
+void DropPoolRecs(Dev* d, VkCommandPool pool, bool destroyed)
+{
+    auto pi = d->poolCmds.find(pool);
+    if (pi == d->poolCmds.end())
+        return;
+    if (d->lateRecCount.load(std::memory_order_relaxed) || d->recCount.load(std::memory_order_relaxed)) {
+        for (VkCommandBuffer c : pi->second) {
+            DropLateRecs(d, c);
+            d->recs.erase(c);
+        }
+        d->recCount = (uint32_t)d->recs.size();
+    }
+    if (destroyed)
+        d->poolCmds.erase(pi);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL H_ResetCommandPool(VkDevice device, VkCommandPool pool, VkCommandPoolResetFlags flags)
+{
+    Dev* d = FindDev(DispatchKey(device));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkResult r = d->ResetCommandPool(device, pool, flags);
+    if (r == VK_SUCCESS && pool && g_cfg.late) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        DropPoolRecs(d, pool, false);
+    }
+    return r;
+}
+
 VKAPI_ATTR void VKAPI_CALL H_DestroyCommandPool(VkDevice device, VkCommandPool pool, const VkAllocationCallbacks* a)
 {
     Dev* d = FindDev(DispatchKey(device));
@@ -4291,6 +4954,8 @@ VKAPI_ATTR void VKAPI_CALL H_DestroyCommandPool(VkDevice device, VkCommandPool p
     if (pool) {
         std::lock_guard<std::mutex> lk(d->lock);
         d->appPools.erase(pool);
+        // The pool frees its command buffers without vkFreeCommandBuffers.
+        DropPoolRecs(d, pool, true);
         if (d->noGraphicsCount.load(std::memory_order_relaxed)) {
             for (auto it = d->noGraphicsCmds.begin(); it != d->noGraphicsCmds.end();)
                 it = it->second == pool ? d->noGraphicsCmds.erase(it) : std::next(it);
@@ -4311,6 +4976,13 @@ VKAPI_ATTR VkResult VKAPI_CALL H_AllocateCommandBuffers(VkDevice device, const V
     bool lost = false;
     {
         std::lock_guard<std::mutex> lk(d->lock);
+        if (g_cfg.late)
+            try {
+                auto& v = d->poolCmds[ai->commandPool];
+                v.insert(v.end(), out, out + ai->commandBufferCount);
+            } catch (...) {
+                // Records of an unlisted buffer stay until it is begun again: its images wait, nothing is misread.
+            }
         auto pi = d->appPools.find(ai->commandPool);
         if (pi != d->appPools.end() && pi->second)
             return r;
@@ -4331,6 +5003,7 @@ VKAPI_ATTR VkResult VKAPI_CALL H_AllocateCommandBuffers(VkDevice device, const V
     return r;
 }
 
+
 VKAPI_ATTR void VKAPI_CALL H_FreeCommandBuffers(VkDevice device, VkCommandPool pool, uint32_t n, const VkCommandBuffer* cmds)
 {
     Dev* d = FindDev(DispatchKey(device));
@@ -4342,8 +5015,25 @@ VKAPI_ATTR void VKAPI_CALL H_FreeCommandBuffers(VkDevice device, VkCommandPool p
             d->noGraphicsCmds.erase(cmds[i]);
         d->noGraphicsCount = (uint32_t)d->noGraphicsCmds.size();
     }
+    if (n && cmds && g_cfg.late) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        auto pi = d->poolCmds.find(pool);
+        for (uint32_t i = 0; i < n; ++i) {
+            if (pi != d->poolCmds.end()) {
+                auto& v = pi->second;
+                auto c = std::find(v.begin(), v.end(), cmds[i]);
+                if (c != v.end()) {
+                    *c = v.back();
+                    v.pop_back();
+                }
+            }
+            DropLateRecs(d, cmds[i]);
+        }
+    }
     d->FreeCommandBuffers(device, pool, n, cmds);
 }
+
+void NoteLateCopy(Dev* d, VkCommandBuffer cmd, VkImage image, VkImageLayout layout);
 
 VKAPI_ATTR void VKAPI_CALL H_CmdCopyBufferToImage(VkCommandBuffer cmd, VkBuffer src, VkImage dst, VkImageLayout layout,
                                                   uint32_t n, const VkBufferImageCopy* regions)
@@ -4360,6 +5050,10 @@ VKAPI_ATTR void VKAPI_CALL H_CmdCopyBufferToImage(VkCommandBuffer cmd, VkBuffer 
     d->CmdCopyBufferToImage(cmd, src, dst, layout, n, regions);
     if (gpu.hd)
         RecordGpuCopy(d, cmd, gpu);
+    try {
+        NoteLateCopy(d, cmd, dst, layout);
+    } catch (...) {
+    }
 }
 
 template <bool Khr>
@@ -4381,20 +5075,131 @@ VKAPI_ATTR void VKAPI_CALL H_CmdCopyBufferToImage2(VkCommandBuffer cmd, const Vk
     (Khr ? d->CmdCopyBufferToImage2KHR : d->CmdCopyBufferToImage2)(cmd, info);
     if (gpu.hd)
         RecordGpuCopy(d, cmd, gpu);
+    if (info)
+        try {
+            NoteLateCopy(d, cmd, info->dstImage, info->dstImageLayout);
+        } catch (...) {
+        }
 }
 
-// Layout changes of live images at their game-side size, recorded per command buffer and applied at submit.
+// Called with d->lock held. Remembers the layout a recorded command buffer leaves a late image in.
+bool AddLateRec(Dev* d, VkCommandBuffer cmd, Img& img, VkImage image, VkImageLayout layout, bool copy)
+{
+    bool ok = true;
+    try {
+        d->lateRecs[cmd].push_back(Dev::LateRec{image, img.serial, layout, copy, false});
+    } catch (...) {
+        // Without the record the layout is unknown: the image is not read back until a later upload sets it again.
+        img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ok = false;
+    }
+    d->lateRecCount = (uint32_t)d->lateRecs.size();
+    return ok;
+}
+
+// Called with d->lock held, when a command buffer is begun again or freed. Records never submitted leave their images'
+// layouts unknown and their copies no longer pending.
+void DropLateRecs(Dev* d, VkCommandBuffer cmd)
+{
+    auto it = d->lateRecs.find(cmd);
+    if (it == d->lateRecs.end())
+        return;
+    for (const Dev::LateRec& r : it->second) {
+        if (r.applied)
+            continue;
+        auto ii = d->imgs.find(r.image);
+        if (ii == d->imgs.end() || ii->second.serial != r.serial)
+            continue;
+        ii->second.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (r.copy && ii->second.pending)
+            ii->second.pending--;
+    }
+    d->lateRecs.erase(it);
+    d->lateRecCount = (uint32_t)d->lateRecs.size();
+}
+
+// Layout changes of live and late images at their game-side size, recorded per command buffer and applied at submit.
 template <typename GetImage>
 void TrackBarriers(Dev* d, VkCommandBuffer cmd, uint32_t n, GetImage get)
 {
+    const bool lives = d->trackCount.load(std::memory_order_relaxed) != 0;
+    const bool late = d->lateImages.load(std::memory_order_relaxed) != 0;
     std::lock_guard<std::mutex> lk(d->lock);
     for (uint32_t i = 0; i < n; ++i) {
         VkImage image;
         VkImageLayout layout;
         get(i, &image, &layout);
-        auto it = d->lives.find(image);
-        if (it != d->lives.end() && it->second->tracked)
-            AddRec(d, cmd, it->second, layout, kRecLayout);
+        if (lives) {
+            auto it = d->lives.find(image);
+            if (it != d->lives.end() && it->second->tracked)
+                AddRec(d, cmd, it->second, layout, kRecLayout);
+        }
+        if (late) {
+            auto ii = d->imgs.find(image);
+            if (ii != d->imgs.end() && ii->second.late)
+                AddLateRec(d, cmd, ii->second, image, layout, false);
+        }
+    }
+}
+
+// Called with d->lock held. Applies the layouts a submitted command buffer left late images in.
+void ApplyLateRecs(Dev* d, VkQueue queue, VkCommandBuffer cmd)
+{
+    auto it = d->lateRecs.find(cmd);
+    if (it == d->lateRecs.end())
+        return;
+    for (Dev::LateRec& r : it->second) {
+        auto ii = d->imgs.find(r.image);
+        if (ii == d->imgs.end() || ii->second.serial != r.serial)
+            continue;
+        ii->second.layout = r.layout;
+        ii->second.queue = queue;
+        if (r.copy && !r.applied && ii->second.pending)
+            ii->second.pending--;
+        r.applied = true;
+    }
+}
+
+// An upload into a late image: its layout, and a new content for the hashes read back before.
+void NoteLateCopy(Dev* d, VkCommandBuffer cmd, VkImage image, VkImageLayout layout)
+{
+    if (!d->lateImages.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lk(d->lock);
+    auto ii = d->imgs.find(image);
+    if (ii == d->imgs.end() || !ii->second.late)
+        return;
+    ii->second.writes++;
+    if (AddLateRec(d, cmd, ii->second, image, layout, true))
+        ii->second.pending++;
+}
+
+// Layouts set inside secondary command buffers are not followed: the late images they touch become unknown when the
+// primary is submitted.
+VKAPI_ATTR void VKAPI_CALL H_CmdExecuteCommands(VkCommandBuffer cmd, uint32_t n, const VkCommandBuffer* secondaries)
+{
+    Dev* d = FindDev(DispatchKey(cmd));
+    if (!d)
+        return;
+    d->CmdExecuteCommands(cmd, n, secondaries);
+    if (!n || !secondaries || !d->lateRecCount.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard<std::mutex> lk(d->lock);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto it = d->lateRecs.find(secondaries[i]);
+        if (it == d->lateRecs.end())
+            continue;
+        std::vector<Dev::LateRec> touched;
+        try {
+            touched = it->second;
+        } catch (...) {
+            continue;
+        }
+        for (const Dev::LateRec& r : touched) {
+            auto ii = d->imgs.find(r.image);
+            if (ii != d->imgs.end() && ii->second.serial == r.serial)
+                AddLateRec(d, cmd, ii->second, r.image, VK_IMAGE_LAYOUT_UNDEFINED, false);
+        }
     }
 }
 
@@ -4406,7 +5211,7 @@ VKAPI_ATTR void VKAPI_CALL H_CmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineS
     if (!d)
         return;
     d->CmdPipelineBarrier(cmd, src, dst, flags, nm, pm, nb, pb, ni, pi);
-    if (ni && pi && d->trackCount.load(std::memory_order_relaxed))
+    if (ni && pi && (d->trackCount.load(std::memory_order_relaxed) || d->lateImages.load(std::memory_order_relaxed)))
         try {
             TrackBarriers(d, cmd, ni, [&](uint32_t i, VkImage* img, VkImageLayout* l) {
                 *img = pi[i].image;
@@ -4423,7 +5228,8 @@ VKAPI_ATTR void VKAPI_CALL H_CmdPipelineBarrier2(VkCommandBuffer cmd, const VkDe
     if (!d)
         return;
     (Khr ? d->CmdPipelineBarrier2KHR : d->CmdPipelineBarrier2)(cmd, info);
-    if (info && info->imageMemoryBarrierCount && info->pImageMemoryBarriers && d->trackCount.load(std::memory_order_relaxed))
+    if (info && info->imageMemoryBarrierCount && info->pImageMemoryBarriers &&
+        (d->trackCount.load(std::memory_order_relaxed) || d->lateImages.load(std::memory_order_relaxed)))
         try {
             TrackBarriers(d, cmd, info->imageMemoryBarrierCount, [&](uint32_t i, VkImage* img, VkImageLayout* l) {
                 *img = info->pImageMemoryBarriers[i].image;
@@ -4442,6 +5248,10 @@ VKAPI_ATTR VkResult VKAPI_CALL H_BeginCommandBuffer(VkCommandBuffer cmd, const V
         std::lock_guard<std::mutex> lk(d->lock);
         d->recs.erase(cmd);
         d->recCount = (uint32_t)d->recs.size();
+    }
+    if (d->lateRecCount.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lk(d->lock);
+        DropLateRecs(d, cmd);
     }
     if (d->textGpuQueued.load(std::memory_order_relaxed)) {
         const auto cfg = TextSnapshot();
@@ -4500,11 +5310,19 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit(VkQueue queue, uint32_t n, const Vk
         TextSubmit(d, queue);
         if (LiveBusy(d))
             Pump(d, queue);
+        if (LateBusy(d))
+            Late(d, queue);
         if (d->recCount.load(std::memory_order_relaxed) && submits) {
             std::lock_guard<std::mutex> lk(d->lock);
             for (uint32_t i = 0; i < n; ++i)
                 for (uint32_t c = 0; c < submits[i].commandBufferCount; ++c)
                     ApplyRecs(d, queue, submits[i].pCommandBuffers[c]);
+        }
+        if (d->lateRecCount.load(std::memory_order_relaxed) && submits) {
+            std::lock_guard<std::mutex> lk(d->lock);
+            for (uint32_t i = 0; i < n; ++i)
+                for (uint32_t c = 0; c < submits[i].commandBufferCount; ++c)
+                    ApplyLateRecs(d, queue, submits[i].pCommandBuffers[c]);
         }
         if (d->textGpuQueued.load(std::memory_order_relaxed) && submits)
             lose();
@@ -4536,11 +5354,19 @@ VKAPI_ATTR VkResult VKAPI_CALL H_QueueSubmit2(VkQueue queue, uint32_t n, const V
         TextSubmit(d, queue);
         if (LiveBusy(d))
             Pump(d, queue);
+        if (LateBusy(d))
+            Late(d, queue);
         if (d->recCount.load(std::memory_order_relaxed) && submits) {
             std::lock_guard<std::mutex> lk(d->lock);
             for (uint32_t i = 0; i < n; ++i)
                 for (uint32_t c = 0; c < submits[i].commandBufferInfoCount; ++c)
                     ApplyRecs(d, queue, submits[i].pCommandBufferInfos[c].commandBuffer);
+        }
+        if (d->lateRecCount.load(std::memory_order_relaxed) && submits) {
+            std::lock_guard<std::mutex> lk(d->lock);
+            for (uint32_t i = 0; i < n; ++i)
+                for (uint32_t c = 0; c < submits[i].commandBufferInfoCount; ++c)
+                    ApplyLateRecs(d, queue, submits[i].pCommandBufferInfos[c].commandBuffer);
         }
         if (d->textGpuQueued.load(std::memory_order_relaxed) && submits)
             lose();
@@ -4585,6 +5411,7 @@ const HookEntry kHooks[] = {
     CG_TS_HOOK(DestroyImage, H_DestroyImage),
     CG_TS_HOOK(CreateCommandPool, H_CreateCommandPool),
     CG_TS_HOOK(DestroyCommandPool, H_DestroyCommandPool),
+    CG_TS_HOOK(ResetCommandPool, H_ResetCommandPool),
     CG_TS_HOOK(AllocateCommandBuffers, H_AllocateCommandBuffers),
     CG_TS_HOOK(FreeCommandBuffers, H_FreeCommandBuffers),
     CG_TS_HOOK(CmdCopyBufferToImage, H_CmdCopyBufferToImage),
@@ -4593,6 +5420,7 @@ const HookEntry kHooks[] = {
     CG_TS_SWAP_HOOK(CreateImageView, H_CreateImageView),
     CG_TS_SWAP_HOOK(DestroyImageView, H_DestroyImageView),
     CG_TS_SWAP_HOOK(CmdPipelineBarrier, H_CmdPipelineBarrier),
+    CG_TS_SWAP_HOOK(CmdExecuteCommands, H_CmdExecuteCommands),
     CG_TS_SWAP_HOOK(CmdPipelineBarrier2, H_CmdPipelineBarrier2<false>),
     CG_TS_SWAP_HOOK(CmdPipelineBarrier2KHR, H_CmdPipelineBarrier2<true>),
     CG_TS_SWAP_HOOK(BeginCommandBuffer, H_BeginCommandBuffer),
@@ -4712,10 +5540,10 @@ void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PF
         RefreshOneDev();
     }
     g_state = g_cfg.enabled ? (g_cfg.log ? OnWithLog : On) : LogOnly;
-    Log("texswap: upload hooks on (swap=%d log=%d dump=%u copy2=%d map2=%d promote=%zu live=%d)", g_cfg.enabled, g_cfg.log, g_cfg.dump,
+    Log("texswap: upload hooks on (swap=%d log=%d dump=%u copy2=%d map2=%d promote=%zu live=%d late=%d)", g_cfg.enabled, g_cfg.log, g_cfg.dump,
         d->CmdCopyBufferToImage2 != nullptr || d->CmdCopyBufferToImage2KHR != nullptr,
         d->MapMemory2 != nullptr || d->MapMemory2KHR != nullptr, g_cfg.promote.size(),
-        g_cfg.enabled && LiveWritesRun(d));
+        g_cfg.enabled && LiveWritesRun(d), g_cfg.late);
     // The app has no handle to the device yet, so the plan is fixed before any requirements query.
     PlanUploadMemory(d, props.deviceType);
 #ifdef CG_TEST
@@ -4758,6 +5586,20 @@ void OnDestroyDevice(void* key)
             FreeStaging(d, f.own);
         d->fills.clear();
         d->fillCount = 0;
+        // A hash job still reading the mapped buffer keeps it: the memory is left to the driver's device teardown.
+        for (int n = 0; d->lateJob && !d->lateJob->done.load(std::memory_order_acquire) && n < 2000; ++n)
+            Sleep(1);
+        if (d->lateJob && !d->lateJob->done.load(std::memory_order_acquire)) {
+            Log("texswap: a late swap search was still hashing at device close; its read-back buffer is not freed");
+            d->lateBuf = Staging{};
+        }
+        d->lateCmd = VK_NULL_HANDLE;
+        LateFree(d);
+        LateDropBuffer(d);
+        // The worker calls into this device, so it must be done before the device goes.
+        while (d->lateMake && !d->lateMake->done.load(std::memory_order_acquire))
+            Sleep(1);
+        LateDropMade(d);
         for (auto& p : d->pools)
             d->DestroyCommandPool(d->device, p.second, nullptr);
         d->pools.clear();
