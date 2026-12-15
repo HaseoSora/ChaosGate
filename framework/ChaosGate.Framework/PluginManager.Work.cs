@@ -300,6 +300,10 @@ internal static partial class PluginManager
         }
     }
 
+    // True while a cancelled copy's done runs, so callers can skip failure toasts for a cancel.
+    private static bool CopyCancelled;
+
+    // Done still runs, with a failure, so whatever waits on the copy ends.
     private static void CancelCopy(string name)
     {
         if (!Copies.Remove(name, out var j))
@@ -308,6 +312,23 @@ internal static partial class PluginManager
             InFlight.Remove(name);
         j.ReleaseInFlight = false;
         Host.Log($"{name} {j.Version}: install cancelled while its files were copied");
+        var done = j.Done;
+        j.Done = null;
+        if (done == null)
+            return;
+        CopyCancelled = true;
+        try
+        {
+            done(j.Entry, false);
+        }
+        catch (Exception ex)
+        {
+            Host.Log($"{name}: cancelled install follow-up failed: {ex}");
+        }
+        finally
+        {
+            CopyCancelled = false;
+        }
     }
 
     private static void FinishCopy(CopyJob j)
