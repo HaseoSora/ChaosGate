@@ -13,9 +13,13 @@ struct Target {
     UINT width, height;
     int ring; // overlay command lists in flight
     bool (*waitIdle)(DWORD ms);
+    ID3D12DescriptorHeap* srvHeap; // the overlay's, bound again after a preset chain bound its own
 };
 
-// After the overlay's draws: back buffer in RENDER_TARGET, bound as rtv, the overlay's SRV heap set. Leaves both so.
+// Once per overlay list, at its start: the overlay's SRV heap, plus our sampler heap while a preset chain is alive and
+// for a few frames after.
+void BindHeaps(const Target& t, ID3D12GraphicsCommandList* list);
+// Before or after the overlay's draws: back buffer in RENDER_TARGET, bound as rtv, the overlay's SRV heap set. Leaves both so.
 void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* backBuffer, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
             int slot);
 // The slot's list has finished on the GPU.

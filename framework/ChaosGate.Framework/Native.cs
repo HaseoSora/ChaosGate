@@ -183,13 +183,17 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<byte*, ulong, uint, byte*, uint, byte> CaveWrite;
 
     public delegate* unmanaged<byte*, StreamedTexture*, uint, uint, uint> TexStreamOpen2;
+    public delegate* unmanaged<byte*, uint, byte> PostFilterMessage;
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct NativePostFilter
+internal unsafe struct NativePostFilter
 {
     public uint Kind, Resolution;
     public float Thickness, Scanline, Mask, Curvature, Sharpness, Corners, Gain, Saturation;
+    public byte* Preset, Library;
+    public uint Area, Overlay;
+    public byte* Params;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -258,9 +262,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 26;
+    public const uint ApiVersion = 28;
 #else
-    public const uint ApiVersion = 25;
+    public const uint ApiVersion = 27;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;
