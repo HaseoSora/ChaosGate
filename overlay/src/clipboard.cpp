@@ -196,10 +196,10 @@ void Worker()
         Text text;
         const bool ok = Read(text);
         lastRead = GetTickCount64();
-        lk.lock();
-        retryAt = ok ? 0 : lastRead + kRetryMs;
         if (ok)
             Recovered();
+        lk.lock();
+        retryAt = ok ? 0 : lastRead + kRetryMs;
         if (ok && !s.write) {
             s.text = std::move(text);
             s.seq = seq;
