@@ -794,6 +794,9 @@ void RaiseOwnWindows()
 {
     if (g_ownWindows.empty() || !SplitWanted())
         return;
+    // ImGui blocks hover outside a modal's stack, so an own window raised over a plugin's modal could not be clicked.
+    if (ImGuiWindow* modal = ImGui::GetTopMostPopupModal(); modal && !OwnWindow(modal))
+        return;
     ImGuiContext& g = *GImGui;
     static ImVector<ImGuiWindow*> roots;
     roots.resize(0);
