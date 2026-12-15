@@ -153,7 +153,7 @@ public static unsafe class PostFilter
         }
     }
 
-    /// <summary>The shaders that come with ChaosGate (CRT Lottes Fast, CRT Royale, Mega Bezel), in &lt;app&gt;\shaders.</summary>
+    /// <summary>&lt;app&gt;\shaders. ChaosGate ships nothing there; the Crt plugin carries its own shaders.</summary>
     public static string ShadersFolder =>
         Path.GetFullPath(Path.Combine(Path.GetDirectoryName(typeof(PostFilter).Assembly.Location) ?? ".", "..", "shaders"));
 
