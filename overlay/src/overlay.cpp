@@ -652,6 +652,7 @@ void DrawUi(const FrameInfo& t)
             ImGui::Begin("##chaosgate-hint", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize
                              | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+            MarkOwnWindow();
             char key[32];
             UINT scan = MapVirtualKeyW(g_toggleKey, MAPVK_VK_TO_VSC);
             if (!GetKeyNameTextA((LONG)((scan & 0xFF) << 16 | (g_toggleKey == VK_INSERT ? 1 << 24 : 0)), key, sizeof(key)))
@@ -681,7 +682,9 @@ void DrawUi(const FrameInfo& t)
         ImGui::SetNextWindowPos(ImVec2(o.x + 40.0f, o.y + 40.0f), ImGuiCond_FirstUseEver);
     }
     ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin(managed ? "ChaosGate diagnostics" : "ChaosGate", &open)) {
+    const bool diagnosticsShown = ImGui::Begin(managed ? "ChaosGate diagnostics" : "ChaosGate", &open);
+    MarkOwnWindow();
+    if (diagnosticsShown) {
         ImGui::TextDisabled("Overlay %s", kVersion);
         ImGui::Separator();
         if (ImGui::BeginTable("info", 2, ImGuiTableFlags_SizingStretchProp)) {
@@ -758,6 +761,103 @@ void AtlasStress()
 }
 #endif
 
+// ChaosGate's own windows of this frame (MarkOwnWindow). ImGui lock held.
+ImVector<ImGuiWindow*> g_ownWindows;
+// Post filter between plugin windows and ChaosGate's own: set while building, used by the submit. Render lock held.
+ImDrawList* g_splitMarker = nullptr;
+ImVector<ImDrawList*> g_splitOwn;
+bool g_splitReady = false;
+bool g_splitLogged = false;
+void (*g_splitRun)(void*) = nullptr;
+void* g_splitCtx = nullptr;
+bool g_splitFired = false;
+
+bool SplitWanted()
+{
+    const post::Plan& p = post::Current();
+    return p.active && p.p.overlay != 0;
+}
+
+// Popups, combos, tooltips and child windows opened from an own window belong to it.
+bool OwnWindow(ImGuiWindow* w)
+{
+    for (int depth = 0; w && depth < 32; depth++, w = w->ParentWindowInBeginStack ? w->ParentWindowInBeginStack : w->ParentWindow)
+        if (g_ownWindows.contains(w))
+            return true;
+    return false;
+}
+
+// Before ImGui::Render: own windows draw over the filter, so they also take the mouse first.
+void RaiseOwnWindows()
+{
+    if (g_ownWindows.empty() || !SplitWanted())
+        return;
+    ImGuiContext& g = *GImGui;
+    static ImVector<ImGuiWindow*> roots;
+    roots.resize(0);
+    for (ImGuiWindow* w : g.Windows)
+        if (w->Active && !(w->Flags & ImGuiWindowFlags_ChildWindow) && OwnWindow(w))
+            roots.push_back(w);
+    for (ImGuiWindow* w : roots)
+        ImGui::BringWindowToDisplayFront(w);
+}
+
+void SplitCallback(const ImDrawList*, const ImDrawCmd*)
+{
+    if (g_splitRun && !g_splitFired) {
+        g_splitFired = true;
+        g_splitRun(g_splitCtx);
+    }
+}
+
+// After post::Build: plugin lists first, then the marker that runs the filter and resets the backend's state, then own lists.
+void PrepareSplit(ImDrawData* dd)
+{
+    g_splitReady = false;
+    g_splitRun = nullptr;
+    const ImDrawCallback reset = ImGui::GetPlatformIO().DrawCallback_ResetRenderState;
+    if (!dd || !reset || g_ownWindows.empty() || !SplitWanted()) {
+        g_splitLogged = false;
+        return;
+    }
+    g_splitOwn.resize(0);
+    for (ImGuiWindow* w : GImGui->Windows)
+        if (w->Active && w->DrawList && OwnWindow(w))
+            g_splitOwn.push_back(w->DrawList);
+    ImVector<ImDrawList*>& lists = dd->CmdLists;
+    static ImVector<ImDrawList*> own;
+    own.resize(0);
+    int kept = 0;
+    for (ImDrawList* l : lists) {
+        if (g_splitOwn.contains(l))
+            own.push_back(l);
+        else
+            lists[kept++] = l;
+    }
+    if (own.empty())
+        return;
+    if (!g_splitMarker) {
+        g_splitMarker = IM_NEW(ImDrawList)(nullptr);
+        // Empty buffers still need storage: the DX12 backend copies from them.
+        g_splitMarker->VtxBuffer.reserve(1);
+        g_splitMarker->IdxBuffer.reserve(1);
+    }
+    g_splitMarker->CmdBuffer.resize(2);
+    g_splitMarker->CmdBuffer[0] = ImDrawCmd();
+    g_splitMarker->CmdBuffer[0].UserCallback = &SplitCallback;
+    g_splitMarker->CmdBuffer[1] = ImDrawCmd();
+    g_splitMarker->CmdBuffer[1].UserCallback = reset;
+    lists.resize(kept);
+    lists.push_back(g_splitMarker);
+    for (ImDrawList* l : own)
+        lists.push_back(l);
+    g_splitReady = true;
+    if (!g_splitLogged) {
+        g_splitLogged = true;
+        Log("post filter: over %d plugin draw list(s), under %d of ChaosGate's own", kept, own.Size);
+    }
+}
+
 template <class Ops, class Submit>
 void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
 {
@@ -821,6 +921,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         else
             io.ConfigFlags &= ~kNoInput;
         ImGui::NewFrame();
+        g_ownWindows.resize(0);
         // Combo lists and popups are windows of their own that the suppress scope cannot reach.
         if ((io.ConfigFlags & ImGuiConfigFlags_NoMouse) && GImGui->OpenPopupStack.Size > 0)
             ImGui::ClosePopupToLevel(0, false);
@@ -839,6 +940,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
 #ifdef CG_TEST
         AtlasStress();
 #endif
+        RaiseOwnWindows();
         ImGui::Render();
         ops.AfterRender();
         const int64_t platformStart = perf::Now();
@@ -863,6 +965,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         dd = ImGui::GetDrawData();
         platformUs = perf::Since(platformStart);
         post::Build({info.dx12 != nullptr, ops.Linear(), info.width, info.height});
+        PrepareSplit(dd);
     }
     const uint64_t lockedUs = perf::Since(frameStart);
     perf::build.Add(lockedUs > g_managedUs + platformUs ? lockedUs - g_managedUs - platformUs : 0);
@@ -956,6 +1059,28 @@ void SetDx12Mode() { g_dx12 = true; }
 bool Dx12Mode() { return g_dx12; }
 
 bool Disabled() { return g_disabled; }
+
+void MarkOwnWindow()
+{
+    if (ImGuiWindow* w = GImGui ? GImGui->CurrentWindow : nullptr)
+        g_ownWindows.push_back(w);
+}
+
+void BeginPostSplit(void (*run)(void*), void* ctx)
+{
+    g_splitRun = g_splitReady ? run : nullptr;
+    g_splitCtx = ctx;
+    g_splitFired = false;
+}
+
+bool EndPostSplit()
+{
+    const bool fired = g_splitFired;
+    g_splitRun = nullptr;
+    g_splitCtx = nullptr;
+    g_splitFired = false;
+    return fired;
+}
 HWND Hwnd() { return g_hwnd; }
 uint32_t WindowThread() { return g_windowThread; }
 const char* ClientVersion() { return g_clientVersion.c_str(); }

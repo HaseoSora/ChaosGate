@@ -590,6 +590,24 @@ bool EnsureSwapchainResources(SwapchainData* s, uint32_t family)
     return true;
 }
 
+struct PostSplit {
+    DeviceData* d;
+    SwapchainData* s;
+    const cg::post::vk::Target* pt;
+    VkCommandBuffer cmd;
+    uint32_t index;
+    const VkRenderPassBeginInfo* rbi;
+};
+
+// Inside the overlay's pass: the filter runs between two instances of it, with the image in the present layout.
+void RunPostSplit(void* p)
+{
+    const PostSplit& c = *static_cast<const PostSplit*>(p);
+    c.d->CmdEndRenderPass(c.cmd);
+    cg::post::vk::Record(c.s->post, *c.pt, c.cmd, c.index, c.s->images[c.index], c.s->framebuffers[c.index]);
+    c.d->CmdBeginRenderPass(c.cmd, c.rbi, VK_SUBPASS_CONTENTS_INLINE);
+}
+
 // Returns the semaphore the present must wait on instead of the app's, or null to present unchanged.
 VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32_t index, const VkPresentInfoKHR* info)
 {
@@ -661,11 +679,15 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         rbi.renderPass = s->renderPass;
         rbi.framebuffer = s->framebuffers[index];
         rbi.renderArea.extent = s->extent;
+        PostSplit split{d, s, &pt, cmd, index, &rbi};
+        if (postOver)
+            cg::overlay::BeginPostSplit(&RunPostSplit, &split);
         d->CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
         // Textures were uploaded by textures::ProcessImGui before any viewport rendered.
         ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
-        if (postOver)
+        const bool splitDone = postOver && cg::overlay::EndPostSplit();
+        if (postOver && !splitDone)
             cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");
