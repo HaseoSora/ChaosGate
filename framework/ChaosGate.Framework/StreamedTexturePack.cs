@@ -65,6 +65,10 @@ public readonly struct StreamedTexture
 public sealed unsafe class StreamedTexturePack : IDisposable
 {
     private static readonly HashSet<StreamedTexturePack> Unowned = new();
+    private static int _openCount;
+
+    /// <summary>Packs open from every plugin (plugin API level 20). The overlay refuses a fifth.</summary>
+    public static int OpenCount => Volatile.Read(ref _openCount);
 
     private uint _handle;
     private PluginLoadContext? _owner;
@@ -99,6 +103,7 @@ public sealed unsafe class StreamedTexturePack : IDisposable
             return null;
 
         var pack = new StreamedTexturePack(handle, owner);
+        Interlocked.Increment(ref _openCount);
         if (owner == null)
             lock (Unowned)
                 Unowned.Add(pack);
@@ -118,6 +123,7 @@ public sealed unsafe class StreamedTexturePack : IDisposable
             return;
         if (Native.Api != null)
             Native.Api->TexStreamClose(handle);
+        Interlocked.Decrement(ref _openCount);
         if (_owner == null)
             lock (Unowned)
                 Unowned.Remove(this);

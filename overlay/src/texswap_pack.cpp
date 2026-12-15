@@ -153,6 +153,8 @@ const char* RowProblem(const StreamTexture& row, uint64_t length)
         return fit;
     if (uint64_t(row.width) * row.artHeight != uint64_t(row.height) * row.artWidth)
         return fit;
+    if (row.artWidth > uint64_t(row.width) * kMaxScale || row.artHeight > uint64_t(row.height) * kMaxScale)
+        return "art is over 8 times the texture size";
     const uint64_t bytes = bc::ArtBytes(row.format, row.artWidth, row.artHeight);
     const uint32_t block = bc::BlockBytes(row.format);
     if (!bytes || (block && row.offset % block))

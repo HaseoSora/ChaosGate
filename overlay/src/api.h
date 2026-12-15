@@ -279,7 +279,7 @@ struct NativeApi {
     uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason);
     uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
 
-    // v25: texStreamOpen with TexStreamRow2 rows; BC art is decoded to RGBA8 on the pack worker.
+    // texStreamOpen with TexStreamRow2 rows; BC art is decoded to RGBA8 on the pack worker.
     uint32_t (*texStreamOpen2)(const char* path, const TexStreamRow2* rows, uint32_t count, uint32_t maxScale);
 };
 
