@@ -52,7 +52,7 @@ Text g_held;
 bool g_typing = false;
 std::atomic<int> g_note{0}, g_notes{0};
 
-enum Note { kNone, kHung, kBusy, kCopyFailed, kLong, kTooLong, kNoThread };
+enum Note { kNone, kHung, kHungCopy, kBusy, kCopyFailed, kLong, kTooLong, kNoThread };
 
 // A line when the problem changes, so a stuck clipboard logs once and not on every retry.
 void Report(Note n, const char* text)
@@ -64,7 +64,7 @@ void Report(Note n, const char* text)
 void Recovered()
 {
     const int was = g_note.exchange(kNone, std::memory_order_relaxed);
-    if ((was == kHung || was == kBusy || was == kCopyFailed) && g_notes.fetch_add(1, std::memory_order_relaxed) < 50)
+    if ((was == kHung || was == kHungCopy || was == kBusy || was == kCopyFailed) && g_notes.fetch_add(1, std::memory_order_relaxed) < 50)
         Log("clipboard: working again");
 }
 
@@ -129,13 +129,19 @@ bool Read(Text& out)
 
 bool Write(const std::string& s)
 {
+    // EmptyClipboard sends the owner WM_DESTROYCLIPBOARD and waits for it.
+    const HWND owner = GetClipboardOwner();
+    if (owner && IsHungAppWindow(owner)) {
+        Report(kHungCopy, "the program that owns the clipboard is not responding; copy failed");
+        return false;
+    }
     const int n = s.empty() ? 0 : MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
     HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(wchar_t));
-    if (!h)
-        return false;
-    auto w = (wchar_t*)GlobalLock(h);
+    auto w = h ? (wchar_t*)GlobalLock(h) : nullptr;
     if (!w) {
-        GlobalFree(h);
+        if (h)
+            GlobalFree(h);
+        Report(kCopyFailed, "copy failed, out of memory");
         return false;
     }
     if (n)
@@ -144,11 +150,14 @@ bool Write(const std::string& s)
     GlobalUnlock(h);
     if (!Open()) {
         GlobalFree(h);
+        Report(kCopyFailed, "copy failed, the clipboard is busy");
         return false;
     }
     const bool ok = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, h);
-    if (!ok)
+    if (!ok) {
         GlobalFree(h);
+        Report(kCopyFailed, "copy failed, the clipboard is busy");
+    }
     CloseClipboard();
     return ok;
 }
@@ -166,9 +175,7 @@ void Worker()
             lk.unlock();
             const bool ok = Write(*text);
             const DWORD seq = GetClipboardSequenceNumber();
-            if (!ok)
-                Report(kCopyFailed, "copy failed, the clipboard is busy");
-            else
+            if (ok)
                 Recovered();
             lk.lock();
             if (ok && !s.write) {
