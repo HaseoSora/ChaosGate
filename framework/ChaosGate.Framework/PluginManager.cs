@@ -244,8 +244,8 @@ internal sealed class PluginEntry
 
     public bool Busy => Downloading || Installing;
     public bool InstalledOfficial, AvailableOfficial, InstalledTesting;
-    // "Third-party: repo" while the installed files are the ones a third-party repository sent.
-    public string? InstalledThirdParty;
+    // "Third-party: repo" and the repo's name while the installed files are the ones a third-party repository sent.
+    public string? InstalledThirdParty, InstalledThirdPartyRepo;
     // Both list entries for this plugin while the GitHub source is on; Remote is the one offered.
     public RemotePlugin? StableRemote, TestingRemote;
     public string NotifiedRemote = "", TriedRemote = "";
