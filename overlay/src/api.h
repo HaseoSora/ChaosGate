@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 24;
+constexpr uint32_t kApiVersion = 26;
 #else
-constexpr uint32_t kApiVersion = 23;
+constexpr uint32_t kApiVersion = 25;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -20,8 +20,11 @@ struct Vec2 { float x, y; };
 struct TexSwapKey { uint32_t width, height, format, match; uint64_t hash; };
 struct TexSwapInfo { uint64_t hits; uint32_t enabled, lastFormat; };
 struct TexSwapShown { uint32_t scale, loaded, pending, flags; };
-// Mirrors texswap::core::StreamTexture: a straight-alpha RGBA8 slice of artWidth x artHeight at offset in the pack file.
+// A straight-alpha RGBA8 slice of artWidth x artHeight at offset in the pack file.
 struct TexStreamRow { uint64_t hash, offset; uint32_t width, height, artWidth, artHeight; };
+// Mirrors texswap::core::StreamTexture. format 0 RGBA8, 1 BC1, 2 BC3; BC art is whole 4x4 blocks at an offset aligned to
+// the block size (8 or 16 bytes). reserved is 0.
+struct TexStreamRow2 { uint64_t hash, offset; uint32_t width, height, artWidth, artHeight, format, reserved; };
 // Mirror texswap::TextFont, TextGlyphSet and TextStats.
 struct TexTextFont {
     uint32_t size; uint32_t palette[16]; uint32_t halfCount, fullCount; const uint8_t* half; const uint8_t* full; uint64_t halfLen, fullLen;
@@ -275,6 +278,9 @@ struct NativeApi {
     // 2 VirtualProtect failed, 3 refused, 4 written but the page stayed writable (do not use). Blocks are never freed.
     uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason);
     uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
+
+    // v25: texStreamOpen with TexStreamRow2 rows; BC art is decoded to RGBA8 on the pack worker.
+    uint32_t (*texStreamOpen2)(const char* path, const TexStreamRow2* rows, uint32_t count, uint32_t maxScale);
 };
 
 // Filled in by the framework's Initialize.

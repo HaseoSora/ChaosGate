@@ -10,10 +10,12 @@ namespace cg::texswap::core {
 
 struct Entry;
 
-// A tightly packed straight-alpha RGBA8 slice of the pack's pixel file. Mirrored by api::TexStreamRow.
+// A slice of the pack's pixel file: tightly packed straight-alpha RGBA8, or BC1/BC3 blocks (bc::kRgba8, kBc1, kBc3) that
+// the worker decodes. reserved is 0. Mirrored by api::TexStreamRow2.
 struct StreamTexture {
     uint64_t hash, offset;
     uint32_t width, height, artWidth, artHeight;
+    uint32_t format, reserved;
 };
 
 // Original pixels of textures shown through packs, kept to undo them; separate from kMaxLiveBytes.
@@ -54,6 +56,8 @@ void StreamLiveRelease(size_t bytes);
 #ifdef CG_TEST
 // loads, cache hits, cache misses, evictions, dropped, failed, rejected (queue full), cached bytes.
 void StreamStats(uint64_t out[8]);
+// BC rows decoded, total and longest decode time in nanoseconds.
+void StreamDecodeStats(uint64_t out[3]);
 #endif
 
 } // namespace cg::texswap::core

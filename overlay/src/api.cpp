@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <vector>
 
 #include "codewrite.h"
 #include "crt.h"
@@ -487,15 +488,33 @@ uint8_t TexSwapInfo_(uint32_t id, TexSwapInfo* out)
     return SwapUnavailable() ? 0 : texswap::GetInfo(id, reinterpret_cast<texswap::Info*>(out));
 }
 
-static_assert(sizeof(TexStreamRow) == sizeof(texswap::core::StreamTexture) &&
-              offsetof(TexStreamRow, artHeight) == offsetof(texswap::core::StreamTexture, artHeight));
-uint32_t TexStreamOpen(const char* path, const TexStreamRow* rows, uint32_t count, uint32_t maxScale)
+static_assert(sizeof(TexStreamRow2) == sizeof(texswap::core::StreamTexture) &&
+              offsetof(TexStreamRow2, artHeight) == offsetof(texswap::core::StreamTexture, artHeight) &&
+              offsetof(TexStreamRow2, reserved) == offsetof(texswap::core::StreamTexture, reserved));
+uint32_t TexStreamOpen2(const char* path, const TexStreamRow2* rows, uint32_t count, uint32_t maxScale)
 {
     if (SwapUnavailable()) {
         Log("texswap: texture pack refused (texture swap is unavailable)");
         return 0;
     }
     return texswap::core::OpenStreamPack(path, reinterpret_cast<const texswap::core::StreamTexture*>(rows), count, maxScale);
+}
+uint32_t TexStreamOpen(const char* path, const TexStreamRow* rows, uint32_t count, uint32_t maxScale)
+{
+    // Refused on its count before any row is read.
+    static const TexStreamRow2 kNone{};
+    if (!rows || !count || count > 20000)
+        return TexStreamOpen2(path, rows ? &kNone : nullptr, count, maxScale);
+    std::vector<TexStreamRow2> wide;
+    try {
+        wide.resize(count);
+    } catch (...) {
+        Log("texswap: texture pack refused (out of memory)");
+        return 0;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        wide[i] = {rows[i].hash, rows[i].offset, rows[i].width, rows[i].height, rows[i].artWidth, rows[i].artHeight, 0, 0};
+    return TexStreamOpen2(path, wide.data(), count, maxScale);
 }
 // Also when swap became unavailable: the pack's file must not stay open for the session.
 void TexStreamClose(uint32_t handle) { texswap::core::CloseStreamPack(handle); }
@@ -556,6 +575,7 @@ const NativeApi kTable = {
     RootMode, RootArmEx, codewrite::Swap,
     CrtState_, PostFilterSet, PostFilterStatus,
     codewrite::CaveAt, codewrite::CaveWrite,
+    TexStreamOpen2,
 };
 
 } // namespace
@@ -571,8 +591,14 @@ extern "C" __declspec(dllexport) uint32_t cg_test_stream_open(const char* path, 
 {
     return cg::api::TexStreamOpen(path, rows, count, maxScale);
 }
+extern "C" __declspec(dllexport) uint32_t cg_test_stream_open2(const char* path, const cg::api::TexStreamRow2* rows,
+                                                               uint32_t count, uint32_t maxScale)
+{
+    return cg::api::TexStreamOpen2(path, rows, count, maxScale);
+}
 extern "C" __declspec(dllexport) void cg_test_stream_close(uint32_t handle) { cg::api::TexStreamClose(handle); }
 extern "C" __declspec(dllexport) void cg_test_stream_stats(uint64_t* out) { cg::texswap::core::StreamStats(out); }
+extern "C" __declspec(dllexport) void cg_test_stream_decode_stats(uint64_t* out) { cg::texswap::core::StreamDecodeStats(out); }
 extern "C" __declspec(dllexport) uint32_t cg_test_texswap_add(const cg::api::TexSwapKey* key, const void* rgba, uint32_t width,
                                                               uint32_t height, const char* name)
 {

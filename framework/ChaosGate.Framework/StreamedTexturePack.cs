@@ -6,27 +6,56 @@ using System.Text;
 
 namespace ChaosGate;
 
-/// <summary>One texture of a <see cref="StreamedTexturePack"/>: an exact RGBA8 UNORM key (format 37) and its art, a
-/// tightly packed straight-alpha RGBA8 image of ArtWidth x ArtHeight at ByteOffset in the pack file, in the texture's
-/// aspect ratio.</summary>
+/// <summary>How the art of a <see cref="StreamedTexture"/> is stored in the pack file (plugin API level 20).</summary>
+public enum StreamedArtFormat : uint
+{
+    /// <summary>Tightly packed straight-alpha RGBA8.</summary>
+    Rgba8 = 0,
+    /// <summary>BC1 blocks, 8 bytes per 4x4 texels; 3-colour blocks give transparent black.</summary>
+    Bc1 = 1,
+    /// <summary>BC3 blocks, 16 bytes per 4x4 texels.</summary>
+    Bc3 = 2,
+}
+
+/// <summary>One texture of a <see cref="StreamedTexturePack"/>: an exact RGBA8 UNORM key (format 37) and its art of
+/// ArtWidth x ArtHeight at ByteOffset in the pack file, in the texture's aspect ratio. BC art has sides that are
+/// multiples of 4 and an offset that is a multiple of its block size; it is decoded to RGBA8 before the upload.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public readonly struct StreamedTexture
 {
     public readonly ulong Hash, ByteOffset;
     public readonly uint Width, Height, ArtWidth, ArtHeight;
+    public readonly StreamedArtFormat ArtFormat;
+    private readonly uint _reserved;
 
     public StreamedTexture(TextureKey key, ulong byteOffset, uint artWidth, uint artHeight)
+        : this(key, byteOffset, artWidth, artHeight, StreamedArtFormat.Rgba8)
+    {
+    }
+
+    public StreamedTexture(TextureKey key, ulong byteOffset, uint artWidth, uint artHeight, StreamedArtFormat artFormat)
     {
         if (key.Width <= 0 || key.Height <= 0 || key.Match != TextureMatch.Exact || key.Format != 37)
             throw new ArgumentException("An exact key with format 37 (RGBA8 UNORM) is required.", nameof(key));
         if (artWidth == 0 || artHeight == 0)
             throw new ArgumentOutOfRangeException(nameof(artWidth), "The art size must be positive.");
+        if (artFormat is not (StreamedArtFormat.Rgba8 or StreamedArtFormat.Bc1 or StreamedArtFormat.Bc3))
+            throw new ArgumentOutOfRangeException(nameof(artFormat));
+        if (artFormat != StreamedArtFormat.Rgba8)
+        {
+            if (artWidth % 4 != 0 || artHeight % 4 != 0)
+                throw new ArgumentException("BC art must have sides that are multiples of 4.", nameof(artWidth));
+            if (byteOffset % (artFormat == StreamedArtFormat.Bc1 ? 8u : 16u) != 0)
+                throw new ArgumentException("BC art must start at a multiple of its block size.", nameof(byteOffset));
+        }
         Hash = key.Hash;
         ByteOffset = byteOffset;
         Width = (uint)key.Width;
         Height = (uint)key.Height;
         ArtWidth = artWidth;
         ArtHeight = artHeight;
+        ArtFormat = artFormat;
+        _reserved = 0;
     }
 }
 
@@ -65,7 +94,7 @@ public sealed unsafe class StreamedTexturePack : IDisposable
         uint handle;
         fixed (byte* p = file)
         fixed (StreamedTexture* rows = textures)
-            handle = Native.Api->TexStreamOpen(p, rows, (uint)textures.Length, (uint)maxScale);
+            handle = Native.Api->TexStreamOpen2(p, rows, (uint)textures.Length, (uint)maxScale);
         if (handle == 0)
             return null;
 
