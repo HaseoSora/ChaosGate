@@ -43,7 +43,7 @@ void LogStatus()
     case kStatusOff: Log("post filter: off"); break;
     case kStatusRunning: Log("post filter: %s on", KindName(g_req.kind)); break;
     case kStatusGameFilter: Log("post filter: %s waits, the game's CRT filter is on", KindName(g_req.kind)); break;
-    case kStatusUnsupported: Log("post filter: %s requested, not available on DX12 yet", KindName(g_req.kind)); break;
+    case kStatusUnsupported: Log("post filter: %s requested, not available on this renderer", KindName(g_req.kind)); break;
     default: Log("post filter: %s requested, off after a renderer error (%s)", KindName(g_req.kind), g_why); break;
     }
 }
@@ -80,8 +80,6 @@ void Build(const FrameFacts& f)
         g_status = kStatusOff;
     } else if (c.available && c.kind != crt::kOff) {
         g_status = kStatusGameFilter;
-    } else if (f.dx12) {
-        g_status = kStatusUnsupported;
     } else if (g_failed) {
         g_status = kStatusFailed;
     } else {
@@ -131,10 +129,42 @@ void Build(const FrameFacts& f)
     g_plan.py = y;
     g_plan.pw = w;
     g_plan.ph = h;
+    g_plan.multiply = g_req.kind == kScanlines && !f.srgb && g_req.gain == 1.0f && g_req.saturation == 1.0f;
     g_plan.active = true;
 }
 
 const Plan& Current() { return g_plan; }
+
+void Fill(Constants& p, const Plan& plan, uint32_t width, uint32_t height)
+{
+    p = {};
+    p.picture[0] = plan.px;
+    p.picture[1] = plan.py;
+    p.picture[2] = plan.pw;
+    p.picture[3] = plan.ph;
+    p.source[0] = plan.sx;
+    p.source[1] = plan.sy;
+    p.source[2] = plan.sw;
+    p.source[3] = plan.sh;
+    p.grid[0] = (float)plan.gridW;
+    p.grid[1] = (float)plan.gridH;
+    p.grid[2] = 1.0f / (float)width;
+    p.grid[3] = 1.0f / (float)height;
+    const Params& q = plan.p;
+    // INPUT_THIN, INPUT_BLUR and INPUT_MASK as the slang defines them.
+    p.lottes[0] = 0.5f + 0.5f * q.scanline;
+    p.lottes[1] = -1.0f * q.sharpness;
+    p.lottes[2] = 1.0f - q.mask;
+    p.lottes[3] = q.corners;
+    LottesTone(p.lottes[0], p.lottes[2], p.tone);
+    p.look[0] = q.thickness;
+    p.look[1] = q.gain;
+    p.look[2] = q.saturation;
+    p.look[3] = plan.srgb ? 1.0f : 0.0f;
+    // The slang assumes a 4:3 picture: y warps 3/4 as much as x.
+    p.warp[0] = q.curvature;
+    p.warp[1] = 0.75f * q.curvature;
+}
 
 void BackendFailed(const char* why)
 {
@@ -157,7 +187,7 @@ void Describe(char* out, unsigned size)
             snprintf(out, size, "%s, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.pw, g_plan.ph);
         break;
     case kStatusGameFilter: snprintf(out, size, "waiting (the game's CRT filter is on)"); break;
-    case kStatusUnsupported: snprintf(out, size, "not available on DX12 yet"); break;
+    case kStatusUnsupported: snprintf(out, size, "not available on this renderer"); break;
     default: snprintf(out, size, "off (%s)", g_why); break;
     }
 }
