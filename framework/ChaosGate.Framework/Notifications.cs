@@ -104,7 +104,7 @@ internal static class Notifications
             // The chamfered plate replaces ImGui's rectangular background and border.
             Ui.PushStyleColor(StyleColor.WindowBg, Clear);
             Ui.PushStyleColor(BorderColor, Clear);
-            var shown = Ui.Begin($"##toast{toast.Id}", WindowFlags.NoDecoration | WindowFlags.NoInputs | WindowFlags.NoSavedSettings
+            var shown = Ui.BeginOwn($"##toast{toast.Id}", WindowFlags.NoDecoration | WindowFlags.NoInputs | WindowFlags.NoSavedSettings
                                                        | WindowFlags.NoFocusOnAppearing | WindowFlags.NoNav | WindowFlags.AlwaysAutoResize);
             Ui.PopStyleColor(2);
             if (shown)

@@ -135,7 +135,7 @@ internal static unsafe class Host
             if (fade < 1f)
                 Ui.PushStyleVar(StyleVar.Alpha, fade);
             ChaosGate.Draw.Fade = fade;
-            var shown = Ui.Begin($"{e.Display.Name} settings###settings-{e.InternalName}", ref e.SettingsOpen);
+            var shown = Ui.BeginOwn($"{e.Display.Name} settings###settings-{e.InternalName}", ref e.SettingsOpen);
             Native.Api->UiCheckpoint();
             Ui.ResetWindows(1, 1);
             if (shown)
