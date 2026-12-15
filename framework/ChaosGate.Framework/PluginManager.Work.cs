@@ -17,6 +17,8 @@ internal static partial class PluginManager
         public ThirdPartyOffer? Third;
         public ThirdPartyOrigin? ThirdOrigin;
         public Action<PluginEntry, bool>? Done;
+        // Settings a replaced plugin left in pluginConfigs/Name since the replace began are moved aside again.
+        public bool SettingsAside;
 
         // Render thread only.
         public bool ReleaseInFlight, TrackSource, MissedScan;
@@ -220,7 +222,8 @@ internal static partial class PluginManager
 
     // Render thread. True when the copy started; done then runs on the render thread with the entry and whether the files went in.
     private static bool StartCopy(PluginEntry e, PluginManifest source, Action<PluginEntry, bool>? done, string? expectTree = null,
-        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null, ThirdPartyOffer? third = null, ThirdPartyOrigin? thirdOrigin = null)
+        string? cleanup = null, bool releaseInFlight = false, bool trackSource = false, SignedPlugin? origin = null, ThirdPartyOffer? third = null, ThirdPartyOrigin? thirdOrigin = null,
+        bool settingsAside = false)
     {
         if (!PluginSignature.ValidName(source.InternalName))
         {
@@ -252,6 +255,7 @@ internal static partial class PluginManager
             Done = done,
             ReleaseInFlight = releaseInFlight,
             TrackSource = trackSource,
+            SettingsAside = settingsAside,
         };
         Copies[job.Name] = job;
         e.InstallError = null;
@@ -274,6 +278,8 @@ internal static partial class PluginManager
                 j.TreeMismatch = true;
             else if (j.Hash != j.SourceHash)
                 j.Error = "the plugin files changed while they were copied";
+            else if (j.SettingsAside && SettingsCleanup.AsideNow(j.Name, out _) is { } why)
+                j.Error = why;
         }
         catch (Exception ex)
         {

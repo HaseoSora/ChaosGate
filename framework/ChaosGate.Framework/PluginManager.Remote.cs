@@ -558,23 +558,23 @@ internal static partial class PluginManager
             // The copy is checked against the signed file list, or the unpacked third-party one, before it replaces anything.
             handedOver = StartCopy(e, m, (cur, ok) =>
             {
-                if (d.Replaces != null)
-                    Replaced(d.Replaces, cur, ok);
-                if (!ok)
-                    return;
-                if (d.Enable)
-                    SetEnabled(cur, true);
                 var shown = $"{m.Name} {m.Version}" + (d.Third != null ? " (third-party)" : "");
+                if (ok && d.Enable)
+                    SetEnabled(cur, true);
+                // A replace shows its toast once the third-party copy is gone.
+                if (d.Replaces != null)
+                    Replaced(d.Replaces, cur, ok, ok && cur.Error == null ? shown : null);
+                if (!ok || d.Replaces != null && cur.Error == null)
+                    return;
                 if (cur.Error != null)
                     Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
-                else if (d.Replaces != null)
-                    Notifications.AddGrouped("replaced", "Plugin replaced", "{0} plugins replaced", shown, kind: NotifyKind.Success, key: m.InternalName);
                 else if (fresh)
                     Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", shown, kind: NotifyKind.Success, key: m.InternalName);
                 else
                     Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", shown, kind: NotifyKind.Success, key: m.InternalName);
             }, expectTree: d.Third != null ? d.Tree : d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true,
-                origin: d.Third == null ? d.Entry : null, third: d.Third, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null);
+                origin: d.Third == null ? d.Entry : null, third: d.Third, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null,
+                settingsAside: d.Replaces != null && string.Equals(d.Replaces, name, StringComparison.OrdinalIgnoreCase));
         }
         finally
         {

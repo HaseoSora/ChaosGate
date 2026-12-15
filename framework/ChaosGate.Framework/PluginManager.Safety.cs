@@ -199,7 +199,7 @@ internal static partial class PluginManager
                 continue;
             Host.Log($"{e.InternalName} {e.Installed!.Version}: stopped: {h.Text}");
             Unload(e);
-            Notifications.Add(h.Bad ? "Plugin revoked" : "Plugin paused", $"{e.Display.Name}: {h.Text}", NotifyKind.Error);
+            Notifications.Add(h.Bad ? "Plugin revoked" : h.Badge == "CONFLICT" ? "Plugin held" : "Plugin paused", $"{e.Display.Name}: {h.Text}", NotifyKind.Error);
         }
     }
 
