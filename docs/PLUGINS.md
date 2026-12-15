@@ -155,6 +155,7 @@ The list is a JSON file at any `https://` address on the default port, in the sa
 - `Size` and `Sha256` must match the zip exactly, or nothing is installed. `TreeSha256` is optional; when given, the unpacked files must match it.
 - The download must be `https://` too, on every redirect. The limits are the official ones: list 1 MB, zip 32 MB, 64 MB unpacked, 256 files, 200 entries per list.
 - A name that is in the official list is refused, and so is a version the official list revokes.
+- If the official list later takes the name of an installed plugin, that plugin stops and shows CONFLICT. It does not update. The player can uninstall it, or press "Replace with the official plugin": its settings folder is renamed to `<InternalName>.third-party` and the official plugin is installed.
 - A plugin updates only from the repository it was installed from. Updates are announced, never installed automatically. Removing a repository keeps its plugins installed, without updates.
 
 ## Official plugins
