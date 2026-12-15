@@ -250,9 +250,20 @@ try {
     [IO.File]::WriteAllText("$archive.sha256", $sha)
     $dlls = $sorted | Where-Object { $_.Rel -like '*.dll' } | ForEach-Object { "$($_.Rel)=$((Get-FileHash $_.Full -Algorithm SHA256).Hash.ToLower())" }
     [IO.File]::WriteAllText((Join-Path $staged 'crt-runtime.dlls.sha256'), ($dlls -join "`n"))
-    if (Test-Path $Out) { Remove-Item -Recurse -Force $Out }
+    # The old runtime stays as .old until the copy is complete and comes back if the copy fails.
+    $Out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out).TrimEnd('\')
+    $old = "$Out.old"
+    if ((Test-Path $old) -and -not (Test-Path $Out)) { Rename-Item $old (Split-Path $Out -Leaf) }
+    if (Test-Path $old) { Remove-Item -Recurse -Force $old }
     New-Item -ItemType Directory -Force (Split-Path $Out) | Out-Null
-    Copy-Item $staged $Out -Recurse
+    if (Test-Path $Out) { Rename-Item $Out (Split-Path $old -Leaf) }
+    try { Copy-Item $staged $Out -Recurse }
+    catch {
+        Remove-Item -Recurse -Force $Out -ErrorAction SilentlyContinue
+        if (Test-Path $old) { Rename-Item $old (Split-Path $Out -Leaf) }
+        throw
+    }
+    Remove-Item -Recurse -Force $old -ErrorAction SilentlyContinue
     $size = ($sorted | Measure-Object Size -Sum).Sum
     "crt-runtime.zip ($MegaBezel Mega Bezel): $($sorted.Count) files, $([Math]::Round($size / 1MB, 1)) MB unpacked, $([Math]::Round($bytes / 1MB, 1)) MB, SHA-256 $sha"
 }
