@@ -152,8 +152,10 @@ void MinuteTick()
     const uint64_t rejects = Take(prefixRejects);
     const Snap pc = Take(postCopyNs), pf = Take(postFilterNs), pt = Take(postTotalNs);
     const Snap sw = Take(submitWait), pr = Take(presetRecord), cf = Take(chainFrame);
-    if (due == 0)
+    if (due == 0) {
+        firstPresentMs.store(now, std::memory_order_relaxed);
         return;
+    }
     if (dp)
         Log("perf: overlay in the last minute: %llu presents, %llu drawn, %.1f game submits per present; avg/max us: frame %llu/%llu, "
             "build %llu/%llu, plugins %llu/%llu, outside windows %llu/%llu, submit %llu/%llu",

@@ -61,6 +61,23 @@ uint8_t State();
 // State and the line the plugin shows (empty when there is nothing to say).
 uint8_t Message(char* out, uint32_t size);
 
+// Render thread, before starting a compile. False until the game has presented for a few seconds, so a compile does
+// not add to the start-up load; the request stays current and is started once this turns true.
+bool MayCompile(uint32_t gen);
+
+// Worker thread, around the parse and chain create. librashader's rayon pool sizes itself from RAYON_NUM_THREADS on
+// first use. The client links rayon too, so the variable is set only for the process's first compile, then restored.
+class FirstCompileThreads {
+public:
+    FirstCompileThreads();
+    ~FirstCompileThreads();
+    FirstCompileThreads(const FirstCompileThreads&) = delete;
+    FirstCompileThreads& operator=(const FirstCompileThreads&) = delete;
+
+private:
+    bool held_ = false, set_ = false;
+};
+
 // Worker thread. The library (loaded once), or nullptr with *why set; dx12 also loads dxcompiler.dll.
 const Lib* Load(const std::string& library, bool dx12, std::string* why);
 // Worker thread. Parses the preset; false with *why set.

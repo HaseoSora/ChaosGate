@@ -789,6 +789,7 @@ void RunJob(PresetJob* j)
 {
     std::string why;
     j->lib = preset::Load(j->library, false, &why);
+    const preset::FirstCompileThreads threads;
     libra_shader_preset_t pre = nullptr;
     if (j->lib && preset::Parse(*j->lib, j->path, &pre, &why)) {
         const Fns& f = j->f;
@@ -1023,7 +1024,7 @@ DeviceChain* ReadyChain(Swap& s, const Target& t, uint32_t index)
         c->completed = c->frames;
     }
     if (!c->chain) {
-        if (!c->job && preset::State() != preset::kFailed)
+        if (!c->job && preset::State() != preset::kFailed && preset::MayCompile(req.gen))
             Start(*c, t, req);
         return nullptr;
     }
