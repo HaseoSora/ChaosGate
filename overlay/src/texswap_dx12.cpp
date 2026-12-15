@@ -4414,6 +4414,7 @@ struct RelSlot {
     std::atomic<bool> failed{false};
 };
 RelSlot g_relSlots[4];
+thread_local bool t_inRelease = false;
 #ifdef CG_TEST
 thread_local int64_t t_relOrigTicks = 0;
 #endif
@@ -4462,6 +4463,13 @@ ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
     const ReleaseFn orig = ReleaseOrig(vt);
     if (!orig)
         return 0;
+    // A Release made from inside one (a resource freeing another) goes straight through.
+    if (t_inRelease)
+        return CG_REL_ORIG(orig(u));
+    struct Inside {
+        Inside() { t_inRelease = true; }
+        ~Inside() { t_inRelease = false; }
+    } inside;
     g_relFast.fetch_add(1);
     if (!g_marking.load() && !g_busyCount.load()) {
         const ULONG n = CG_REL_ORIG(orig(u));
@@ -4781,24 +4789,81 @@ void STDMETHODCALLTYPE HkCopyResource(ID3D12GraphicsCommandList* list, ID3D12Res
 }
 
 // Evict and MakeResident of candidates, and of heaps, whose placed textures are not known.
-void NoteResidency(UINT n, ID3D12Pageable* const* objs, bool evict)
+constexpr GUID kHeapTagGuid = {0x3f6a91c2, 0x7d58, 0x4e0b, {0x9c, 0x21, 0x5a, 0x84, 0xe3, 0x1f, 0x60, 0xd7}};
+
+// Private data of an evicted heap: its destruction takes the heap off the evicted list.
+struct HeapTag final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    ID3D12Pageable* heap = nullptr;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
+    {
+        if (!out)
+            return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown))) {
+            AddRef();
+            *out = static_cast<IUnknown*>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG n = --refs;
+        if (n)
+            return n;
+        {
+            Excl cl(&g_candLock);
+            auto h = std::find(g_evictedHeaps.begin(), g_evictedHeaps.end(), heap);
+            if (h != g_evictedHeaps.end()) {
+                *h = g_evictedHeaps.back();
+                g_evictedHeaps.pop_back();
+                g_heapsEvicted = (uint32_t)g_evictedHeaps.size();
+            }
+        }
+        delete this;
+        return 0;
+    }
+};
+
+// Evict and MakeResident of candidates, and of heaps, whose placed textures are not known. Returns whether a heap or a
+// candidate was named.
+bool NoteResidency(UINT n, ID3D12Pageable* const* objs, bool evict, bool* anyHeap)
 {
-    Excl cl(&g_candLock);
+    bool named = false;
     for (UINT i = 0; i < n; ++i) {
         ID3D12Pageable* o = objs[i];
         if (!o)
             continue;
-        auto it = g_cands.find(reinterpret_cast<ID3D12Resource*>(o));
-        if (it != g_cands.end()) {
-            it->second.evicted = evict;
-            if (evict)
-                it->second.known = false;
-            continue;
+        {
+            Excl cl(&g_candLock);
+            auto it = g_cands.find(reinterpret_cast<ID3D12Resource*>(o));
+            if (it != g_cands.end()) {
+                it->second.evicted = evict;
+                if (evict)
+                    it->second.known = false;
+                named = true;
+                continue;
+            }
         }
         ID3D12Heap* heap = nullptr;
         if (FAILED(o->QueryInterface(IID_PPV_ARGS(&heap))) || !heap)
             continue;
         heap->Release();
+        named = true;
+        *anyHeap = true;
+        // Tagged once; outside g_candLock, as a replaced tag's release takes it.
+        UINT size = 0;
+        if (evict && o->GetPrivateData(kHeapTagGuid, &size, nullptr) != S_OK) {
+            HeapTag* t = new (std::nothrow) HeapTag();
+            if (t) {
+                t->heap = o;
+                o->SetPrivateDataInterface(kHeapTagGuid, t);
+                t->Release();
+            }
+        }
+        Excl cl(&g_candLock);
         auto h = std::find(g_evictedHeaps.begin(), g_evictedHeaps.end(), o);
         if (evict && h == g_evictedHeaps.end()) {
             try {
@@ -4813,6 +4878,35 @@ void NoteResidency(UINT n, ID3D12Pageable* const* objs, bool evict)
         }
         g_heapsEvicted = (uint32_t)g_evictedHeaps.size();
     }
+    return named;
+}
+
+// Before an Evict: layer work already submitted on the named textures, or on any texture when a heap is named, finishes
+// first (2 s at most).
+void WaitEvicted(UINT n, ID3D12Pageable* const* objs, bool anyHeap)
+{
+    if (!g_busyCount.load() || !Take(&g_relLock))
+        return;
+    uint64_t wait = 0;
+    for (const auto& b : g_busy) {
+        bool named = anyHeap;
+        for (UINT i = 0; i < n && !named; ++i)
+            named = objs[i] == static_cast<ID3D12Pageable*>(b.first);
+        if (named)
+            wait = std::max(wait, b.second);
+    }
+    ID3D12Fence* f = wait && g_fence && g_fence->GetCompletedValue() < wait ? g_fence : nullptr;
+    if (f)
+        f->AddRef();
+    ReleaseSRWLockExclusive(&g_relLock);
+    if (!f)
+        return;
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (ev && SUCCEEDED(f->SetEventOnCompletion(wait, ev)))
+        WaitForSingleObject(ev, 2000);
+    if (ev)
+        CloseHandle(ev);
+    f->Release();
 }
 
 void RefuseLate(const char* why);
@@ -4830,7 +4924,10 @@ HRESULT STDMETHODCALLTYPE HkMakeResident(ID3D12Device* dev, UINT n, ID3D12Pageab
 {
     const HRESULT hr = ((ResidencyFn)g_resident.orig)(dev, n, objs);
     if (SUCCEEDED(hr) && n && objs && (g_candCount.load(std::memory_order_relaxed) || g_heapsEvicted.load(std::memory_order_relaxed)))
-        Run("MakeResident", [&] { NoteResidency(n, objs, false); });
+        Run("MakeResident", [&] {
+            bool heap = false;
+            NoteResidency(n, objs, false, &heap);
+        });
     return hr;
 }
 
@@ -4838,7 +4935,11 @@ HRESULT STDMETHODCALLTYPE HkMakeResident(ID3D12Device* dev, UINT n, ID3D12Pageab
 HRESULT STDMETHODCALLTYPE HkEvict(ID3D12Device* dev, UINT n, ID3D12Pageable* const* objs)
 {
     if (n && objs && g_candCount.load(std::memory_order_relaxed))
-        Run("Evict", [&] { NoteResidency(n, objs, true); });
+        Run("Evict", [&] {
+            bool heap = false;
+            if (NoteResidency(n, objs, true, &heap))
+                WaitEvicted(n, objs, heap);
+        });
     return ((ResidencyFn)g_evict.orig)(dev, n, objs);
 }
 
