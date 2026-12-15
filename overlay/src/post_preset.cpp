@@ -1,6 +1,7 @@
 #include "post_preset.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,7 @@
 #include <mutex>
 
 #include "log.h"
+#include "perf.h"
 
 namespace cg::post::preset {
 namespace {
@@ -165,6 +167,67 @@ uint8_t State()
 {
     std::lock_guard<std::mutex> lk(g_lock);
     return g_state;
+}
+
+bool MayCompile(uint32_t gen)
+{
+    constexpr uint64_t kCompileDelayMs = 5000;
+    static std::atomic<bool> open{false};
+    static std::atomic<uint64_t> waitedFrom{0};
+    static std::atomic<uint32_t> shownGen{0};
+    if (open.load(std::memory_order_relaxed))
+        return true;
+    const uint64_t now = GetTickCount64();
+    const uint64_t first = perf::firstPresentMs.load(std::memory_order_relaxed);
+    if (first != 0 && now - first >= kCompileDelayMs) {
+        open.store(true, std::memory_order_relaxed);
+        if (const uint64_t from = waitedFrom.load(std::memory_order_relaxed))
+            Log("post filter: preset compile delayed %llu ms", (unsigned long long)(now - from));
+        return true;
+    }
+    uint64_t none = 0;
+    waitedFrom.compare_exchange_strong(none, now, std::memory_order_relaxed);
+    if (shownGen.exchange(gen, std::memory_order_relaxed) != gen)
+        Report(gen, kLoading, "Loading the preset.");
+    return false;
+}
+
+namespace {
+std::mutex g_threadsLock;
+bool g_threadsDone = false;
+
+bool EnvSet(const wchar_t* name) { return GetEnvironmentVariableW(name, nullptr, 0) > 0; }
+} // namespace
+
+FirstCompileThreads::FirstCompileThreads()
+{
+    g_threadsLock.lock();
+    if (g_threadsDone) {
+        g_threadsLock.unlock();
+        return;
+    }
+    held_ = true;
+    const DWORD cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (EnvSet(L"RAYON_NUM_THREADS") || EnvSet(L"RAYON_RS_NUM_CPUS")) {
+        Log("post filter: librashader threads left to the RAYON_NUM_THREADS already set");
+        return;
+    }
+    const DWORD n = cores / 2 > 0 ? cores / 2 : 1;
+    wchar_t text[16];
+    swprintf(text, 16, L"%lu", (unsigned long)n);
+    set_ = SetEnvironmentVariableW(L"RAYON_NUM_THREADS", text) != 0;
+    if (set_)
+        Log("post filter: librashader uses %lu of %lu threads for its first compile", (unsigned long)n, (unsigned long)cores);
+}
+
+FirstCompileThreads::~FirstCompileThreads()
+{
+    if (!held_)
+        return;
+    if (set_)
+        SetEnvironmentVariableW(L"RAYON_NUM_THREADS", nullptr);
+    g_threadsDone = true;
+    g_threadsLock.unlock();
 }
 
 uint8_t Message(char* out, uint32_t size)

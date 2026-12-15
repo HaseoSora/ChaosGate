@@ -82,6 +82,8 @@ inline std::atomic<uint64_t> prefixRejects{0};
 inline Timer postCopyNs, postFilterNs, postTotalNs;
 // Inside submit: the wait for the overlay's own frame slot, the preset's whole record and librashader's frame call.
 inline Timer submitWait, presetRecord, chainFrame;
+// GetTickCount64 of the first present, set once by MinuteTick.
+inline std::atomic<uint64_t> firstPresentMs{0};
 
 struct Scoped {
     Timer& t;
