@@ -22,9 +22,57 @@ The overlay, plugins and auto login are built for Windows. On Linux (Wine or Pro
 
 ChaosGate and its plugins update from GitHub. Every release is signed and checked before it installs. Your settings, login and plugins are kept.
 
+## Features
+
+- Plugin manager in game (Insert). It minimizes to its title bar, fades while you hold a slider so the HUD behind it shows, and scales with the game window.
+- Official plugins come from a signed list. You can add third-party plugin lists under Settings, General, Sources. Their plugins show a THIRD-PARTY badge and update only from their own list.
+- A third-party plugin whose name the official list takes is held and shows CONFLICT. You can uninstall it or replace it with the official plugin.
+- Uninstalling a plugin can delete its settings too.
+- Text boxes copy and paste through the Windows clipboard.
+- HD texture packs, including BC1 and BC3 art, through the TexturePacks plugin. Textures the game loaded before a swap was registered are swapped without a restart.
+- CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. The option "Filter plugin windows too" filters plugin windows as well; ChaosGate's own windows stay sharp.
+- ItemIcons shows armour slot and weight (light, medium, heavy) on armour icons.
+- Plugin API levels 17 to 20: CRT post filter and presets, code caves, texture pack formats.
+
+## Changelog
+
+### 0.8.33
+
+- New CRT plugin: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and custom .slangp presets, on Vulkan and DX12.
+- Mega Bezel comes in four versions (Potato, STD, STD without reflection, ADV) with settings you can adjust and paste, and a warning that it is heavy.
+- Fixed the black block and corner garbage with 3D 1 curvature on Vulkan.
+- New option "Filter plugin windows too" in the CRT plugin. ChaosGate's own windows, the plugin manager and toasts stay sharp above the filter.
+- Copy and paste work in ChaosGate text boxes.
+- Third-party plugin repositories, under Settings, General, Sources.
+- A third-party plugin whose name the official list takes is held, and can be replaced with the official one.
+- Names that only look like an official plugin's name are refused.
+- Uninstalling a plugin can delete its settings.
+- Texture packs: BC1 and BC3 art. New TexturePacks plugin.
+- Textures that were already loaded when their swap was registered are found without a restart, on Vulkan and DX12.
+- The plugin manager minimizes, fades while a slider is held and scales with the window.
+- Plugin cards no longer catch the mouse wheel.
+- Plugin API levels 17 to 20. Code caves for plugins (level 18); ItemIcons uses them for armour weight icons.
+- Plugins can carry their pictures in an art folder.
+- Third-party notices cover the CRT shaders, librashader and DXC.
+
 ## Plugins
 
 See [docs/PLUGINS.md](docs/PLUGINS.md) to write one. To build ChaosGate, see [docs/BUILDING.md](docs/BUILDING.md).
+
+## Third-party code
+
+THIRD-PARTY-NOTICES.txt in the release lists the code and data inside the program: Dear ImGui, the stb headers, ProggyClean and ProggyForever, bcdec, CRT Lottes Fast, Vulkan-Headers, librashader.h, the MinGW-w64 runtime, the Vulkan loader and Unicode confusables.txt. The sources and licences of everything else are in `third_party/`.
+
+The CRT plugin carries its shaders and libraries in its own package, each with its licence and source note:
+
+- Mega Bezel 1.17.1 by HyperspaceMadness, GPL 3. Some of its shaders are GPL 2 or later, as their headers say.
+- crt-royale by TroggleMonkey, GPL 2 or later, and the other shaders from libretro/slang-shaders at commit 5abc837. CRT Lottes Fast is public domain.
+- librashader 0.12.0 by chyyran, MPL 2.0. It is loaded at run time, not linked.
+- DirectX Shader Compiler 1.10.2611 by Microsoft, unmodified, NCSA and MIT licences.
+
+ChaosGate changed two shader files, each marked in its header: `royale-geometry-functions.inc` in Mega Bezel and `geometry-functions.h` in crt-royale. Both got a guard against NaN in the sphere mapping, which broke 3D 1 curvature on Vulkan. Every other shader file is unmodified.
+
+bcdec (MIT or Unlicense) decodes BC1 to BC7 in the overlay. rgbcx (MIT or public domain) is used only by `tools/texpack-bc`, which converts texture packs; it is not part of the release.
 
 ## License
 
