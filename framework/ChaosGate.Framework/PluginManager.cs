@@ -23,6 +23,8 @@ internal sealed class PluginState
     public List<string> TextureSwap { get; set; } = new();
     // Per plugin, textures it asked the overlay to prepare for live changes ("WxH exact|mask hash xK").
     public Dictionary<string, List<string>> TextureKeys { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    // Third-party plugin list addresses, in the order they were added.
+    public List<string> Repos { get; set; } = new();
 }
 
 // Plugin assemblies load from memory into a collectible context, so their files stay unlocked and can be replaced
@@ -183,13 +185,16 @@ internal sealed class PluginEntry
 {
     private PluginManifest? _installed, _available, _last;
     private RemotePlugin? _remote;
+    private ThirdPartyOffer? _third;
 
     public PluginManifest? Installed { get => _installed; set { _installed = value; _last = value ?? _last; PluginManager.StatusChanged(); } }
     public PluginManifest? Available { get => _available; set { _available = value; _last = value ?? _last; } }
     public RemotePlugin? Remote { get => _remote; set { _remote = value; _last = value?.Manifest ?? _last; } }
+    // The third-party repository entry offered for this plugin; never set for an official name.
+    public ThirdPartyOffer? ThirdParty { get => _third; set { _third = value; _last = value?.Manifest ?? _last; } }
 
     // Falls back to the last manifest seen, so a plugin whose folder vanished can still be named and unloaded.
-    public PluginManifest Display => _installed ?? Offer ?? _available ?? _remote?.Manifest ?? _last!;
+    public PluginManifest Display => _installed ?? Offer ?? _available ?? _remote?.Manifest ?? _third?.Manifest ?? _last!;
     public string InternalName => Display.InternalName;
 
     public PluginLoadContext? Context;
@@ -239,6 +244,8 @@ internal sealed class PluginEntry
 
     public bool Busy => Downloading || Installing;
     public bool InstalledOfficial, AvailableOfficial, InstalledTesting;
+    // "Third-party: repo" while the installed files are the ones a third-party repository sent.
+    public string? InstalledThirdParty;
     // Both list entries for this plugin while the GitHub source is on; Remote is the one offered.
     public RemotePlugin? StableRemote, TestingRemote;
     public string NotifiedRemote = "", TriedRemote = "";
@@ -252,13 +259,16 @@ internal sealed class PluginEntry
     public PluginManifest? Offer => Offers.Offer;
 
     public bool OfferIsRemote => Offers.IsRemote;
+    public bool OfferIsThirdParty => Offers.IsThirdParty;
+    public bool OfferIsDownload => OfferIsRemote || OfferIsThirdParty;
     public bool OfferOfficial => OfferIsRemote || (Offer != null && ReferenceEquals(Offer, _available) && AvailableOfficial);
 
-    private readonly record struct OfferState(PluginManifest? Offer, PluginManifest? Newest, bool IsRemote, bool UpdateAvailable, bool UpdateBlocked);
+    private readonly record struct OfferState(PluginManifest? Offer, PluginManifest? Newest, bool IsRemote, bool IsThirdParty, bool UpdateAvailable, bool UpdateBlocked);
 
     private OfferState _offers;
     private PluginManifest? _keyInstalled, _keyAvailable;
     private RemotePlugin? _keyRemote;
+    private ThirdPartyOffer? _keyThird;
     private bool _keyOfficial;
     private int _keyEpoch = -1;
 
@@ -271,13 +281,14 @@ internal sealed class PluginEntry
                 return Compute();
             var epoch = PluginManager.OfferEpoch;
             if (epoch != _keyEpoch || !ReferenceEquals(_keyInstalled, _installed) || !ReferenceEquals(_keyAvailable, _available)
-                || !ReferenceEquals(_keyRemote, _remote) || _keyOfficial != AvailableOfficial)
+                || !ReferenceEquals(_keyRemote, _remote) || !ReferenceEquals(_keyThird, _third) || _keyOfficial != AvailableOfficial)
             {
                 _offers = Compute();
                 _keyEpoch = epoch;
                 _keyInstalled = _installed;
                 _keyAvailable = _available;
                 _keyRemote = _remote;
+                _keyThird = _third;
                 _keyOfficial = AvailableOfficial;
             }
             return _offers;
@@ -287,11 +298,14 @@ internal sealed class PluginEntry
     private OfferState Compute()
     {
         var signed = Signed;
-        var newest = Pick(_available, signed, _ => true);
-        var offer = Pick(_available, signed, m => PluginManager.Offerable(this, m));
+        // An official copy always wins; a third-party one is only assigned to names no official list uses.
+        var third = signed == null ? _third?.Manifest : null;
+        var remote = signed ?? third;
+        var newest = Pick(_available, remote, _ => true);
+        var offer = Pick(_available, remote, m => PluginManager.Offerable(this, m));
         var update = _installed != null && offer != null && offer.ParsedVersion > _installed.ParsedVersion;
         var blocked = _installed != null && !update && newest != null && newest.ParsedVersion > _installed.ParsedVersion;
-        return new OfferState(offer, newest, offer != null && ReferenceEquals(offer, signed), update, blocked);
+        return new OfferState(offer, newest, offer != null && ReferenceEquals(offer, signed), offer != null && ReferenceEquals(offer, third), update, blocked);
     }
 
     // HoldOf's last answer and what it was computed from.
@@ -405,6 +419,7 @@ internal static partial class PluginManager
         times.Phase("staging");
         _signatureTicks = 0;
         LoadOrigins();
+        LoadThirdOrigins();
         times.Phase("origins", $"signatures {Perf.Ms(_signatureTicks)} ms");
         LoadListCache();
         times.Phase("list cache");
@@ -415,7 +430,7 @@ internal static partial class PluginManager
         times.Phase("rescan", $"tree hashes {Perf.Ms(_treeTicks)} ms");
         // Versions published while the game was closed never raise a watcher event.
         if (State.AutoUpdate)
-            w.Updates.AddRange(Entries.Values.Where(e => e.UpdateAvailable && !e.OfferIsRemote));
+            w.Updates.AddRange(Entries.Values.Where(e => e.UpdateAvailable && !e.OfferIsDownload));
         foreach (var e in Entries.Values.Where(e => !e.Loaded && !w.Updates.Contains(e) && e.Installed != null && IsEnabled(e)))
         {
             w.Loads.Add(e);
@@ -512,8 +527,7 @@ internal static partial class PluginManager
         {
             _startLoads = null;
             var t = Perf.Now;
-            if (RemoteActive)
-                CheckForUpdates();
+            CheckForUpdates();
             check = Perf.Now - t;
         }
         var ticks = Perf.Now - frame;
@@ -613,6 +627,7 @@ internal static partial class PluginManager
             e.Remote = null;
             e.StableRemote = null;
             e.TestingRemote = null;
+            e.ThirdParty = null;
         }
         foreach (var m in installed)
             Get(m.InternalName).Installed = m;
@@ -620,7 +635,8 @@ internal static partial class PluginManager
             Get(m.InternalName).Available = m;
         if (RemoteActive)
             AssignRemote();
-        foreach (var (key, e) in Entries.Where(kv => kv.Value.Installed == null && kv.Value.Available == null && kv.Value.Remote == null).ToList())
+        AssignThirdParty();
+        foreach (var (key, e) in Entries.Where(kv => kv.Value.Installed == null && kv.Value.Available == null && kv.Value.Remote == null && kv.Value.ThirdParty == null).ToList())
         {
             if (e.Loaded)
             {
@@ -746,6 +762,7 @@ internal static partial class PluginManager
         State.TextureKeys.Remove(e.InternalName);
         SaveState();
         ForgetOrigin(e.InternalName);
+        ForgetThirdOrigin(e.InternalName);
         try
         {
             // A tagged old copy left behind would be restored at the next start.
@@ -1098,6 +1115,8 @@ internal static partial class PluginManager
             s.Enabled = (s.Enabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TextureSwap = (s.TextureSwap ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TestingPlugins = (s.TestingPlugins ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
+            s.Repos = (s.Repos ?? new List<string>()).Select(u => ThirdParty.NormalizeUrl(u ?? "", out _)).OfType<string>()
+                .Where(u => !PluginSignature.PluginUrl(u) && !PluginSignature.AppUrl(u)).Distinct(StringComparer.Ordinal).Take(ThirdParty.MaxRepos).ToList();
             s.RemoteUrl = PluginSignature.SavedPluginListUrl(s.RemoteUrl, DefaultRemoteUrl);
             var profiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var (name, list) in s.Profiles ?? new Dictionary<string, List<string>>())
