@@ -190,7 +190,7 @@ internal unsafe struct NativePostFilter
     public uint Kind, Resolution;
     public float Thickness, Scanline, Mask, Curvature, Sharpness, Corners, Gain, Saturation;
     public byte* Preset, Library;
-    public uint Area, Reserved;
+    public uint Area, Overlay;
     public byte* Params;
 }
 

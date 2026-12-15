@@ -23,7 +23,7 @@ struct Target {
     VkQueue queue;
 };
 
-// After the overlay's pass, in the same command buffer, with the image back in the present layout. Copies the
+// Before or after the overlay's pass, in the same command buffer, with the image in the present layout. Copies the
 // picture out of the swapchain image (or, for Lottes on a sampled swapchain, reads it into the grid) and draws the
 // filter back into it through the overlay's pass.
 void Record(Swap*& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer);

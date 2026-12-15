@@ -65,10 +65,13 @@ public struct PostFilterSettings
     /// have are skipped.</summary>
     public IReadOnlyDictionary<string, float>? PresetParameters { get; set; }
     public PostFilterArea Area { get; set; } = PostFilterArea.Picture;
+    /// <summary>Draws the filter after the plugin windows, so they are filtered too. Off (the default) draws it under
+    /// them, over the game's picture only, as the game's own filter does. Any kind; API level 19.</summary>
+    public bool FilterPluginWindows { get; set; }
 }
 
-/// <summary>A filter over the whole finished frame, game picture and every plugin window, drawn last (API level 17;
-/// presets level 19).
+/// <summary>A filter over the game's frame, drawn under the plugin windows unless
+/// <see cref="PostFilterSettings.FilterPluginWindows"/> is set (API level 17; presets and window order level 19).
 /// One plugin owns it at a time: the first to set it keeps it until it sets <see cref="PostFilterKind.Off"/>, calls
 /// <see cref="Clear"/> or unloads. It never runs while the game's own CRT filter is on (<see cref="GameInfo.Crt"/>).</summary>
 public static unsafe class PostFilter
@@ -107,6 +110,7 @@ public static unsafe class PostFilter
                 Gain = settings.Gain,
                 Saturation = settings.Saturation,
                 Area = (uint)settings.Area,
+                Overlay = settings.FilterPluginWindows ? 1u : 0u,
             };
             _preset = off ? null : settings.PresetPath;
             _library = off ? null : settings.LibraryFolder;

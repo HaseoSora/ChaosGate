@@ -45,13 +45,14 @@ struct CrtState {
 // Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast, 3 a .slangp preset; resolution 0 512x448,
 // 1 1024x896, 2 the picture's own size. A 40-byte struct (API level 17) stops after saturation. For kind 3: the preset's
 // path, the librashader folder (empty: <app>\librashader) and parameter overrides "name=value;..." (UTF-8, copied during
-// the call), and the area it draws: 0 the picture, 1 the whole window.
+// the call), and the area it draws: 0 the picture, 1 the whole window. overlay (every kind): 0 draws the filter before
+// the overlay's windows, over the game's picture only; 1 after them, over both.
 struct PostFilterParams {
     uint32_t kind, resolution;
     float thickness, scanline, mask, curvature, sharpness, corners, gain, saturation;
     const char* preset;
     const char* library;
-    uint32_t area, reserved;
+    uint32_t area, overlay;
     const char* params;
 };
 

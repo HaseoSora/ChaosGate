@@ -16,7 +16,7 @@ struct Target {
     ID3D12DescriptorHeap* srvHeap; // the overlay's, bound again after a preset chain bound its own
 };
 
-// After the overlay's draws: back buffer in RENDER_TARGET, bound as rtv, the overlay's SRV heap set. Leaves both so.
+// Before or after the overlay's draws: back buffer in RENDER_TARGET, bound as rtv, the overlay's SRV heap set. Leaves both so.
 void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* backBuffer, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
             int slot);
 // The slot's list has finished on the GPU.

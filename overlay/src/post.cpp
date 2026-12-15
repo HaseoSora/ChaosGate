@@ -27,6 +27,7 @@ bool g_gameRead = false, g_gameOn = false;
 uint8_t g_aspect = 2;
 uint8_t g_loggedStatus = 0xFF;
 uint32_t g_loggedKind = 0xFFFFFFFF;
+uint32_t g_loggedOverlay = 0;
 ULONGLONG g_loggedAt = 0;
 char g_why[96] = "";
 
@@ -40,7 +41,7 @@ const char* KindName(uint32_t k)
 // One line per change of what the filter does, at most one a second; a later change is logged once the second has passed.
 void LogStatus()
 {
-    if (g_status == g_loggedStatus && g_req.kind == g_loggedKind)
+    if (g_status == g_loggedStatus && g_req.kind == g_loggedKind && g_req.overlay == g_loggedOverlay)
         return;
     const ULONGLONG now = GetTickCount64();
     if (g_loggedAt && now - g_loggedAt < 1000)
@@ -48,9 +49,12 @@ void LogStatus()
     g_loggedAt = now;
     g_loggedStatus = g_status;
     g_loggedKind = g_req.kind;
+    g_loggedOverlay = g_req.overlay;
     switch (g_status) {
     case kStatusOff: Log("post filter: off"); break;
-    case kStatusRunning: Log("post filter: %s on", KindName(g_req.kind)); break;
+    case kStatusRunning:
+        Log("post filter: %s on, %s", KindName(g_req.kind), g_req.overlay ? "over the overlay's windows" : "under the overlay's windows");
+        break;
     case kStatusGameFilter: Log("post filter: %s waits, the game's CRT filter is on", KindName(g_req.kind)); break;
     case kStatusUnsupported: Log("post filter: %s requested, not available on this renderer (%s)", KindName(g_req.kind), g_why); break;
     case kStatusGameUnknown: Log("post filter: %s waits, the game's CRT setting cannot be read", KindName(g_req.kind)); break;
@@ -111,6 +115,7 @@ void Set(const Params& in, const char* presetPath, const char* library, const ch
     p.kind = in.kind <= kPreset ? in.kind : kOff;
     p.resolution = in.resolution <= 2 ? in.resolution : 0;
     p.area = in.area <= 1 ? in.area : 0;
+    p.overlay = in.overlay ? 1 : 0;
     p.thickness = Clamp(in.thickness, 0.0f, 1.0f, 0.35f);
     p.scanline = Clamp(in.scanline, 0.0f, 1.0f, 0.5f);
     p.mask = Clamp(in.mask, 0.0f, 1.0f, 0.5f);
@@ -288,6 +293,11 @@ void Describe(char* out, unsigned size)
             snprintf(out, size, "%s, %ux%u grid, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.gridW, g_plan.gridH, g_plan.pw, g_plan.ph);
         else
             snprintf(out, size, "%s, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.pw, g_plan.ph);
+        if (g_plan.p.overlay) {
+            const size_t n = strlen(out);
+            if (n < size)
+                snprintf(out + n, size - n, ", over the overlay");
+        }
         break;
     case kStatusGameFilter: snprintf(out, size, "waiting (the game's CRT filter is on)"); break;
     case kStatusUnsupported: snprintf(out, size, "not available on this renderer (%s)", g_why); break;

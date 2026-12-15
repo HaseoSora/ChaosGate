@@ -68,6 +68,11 @@ function Build-Overlay {
     if ($LASTEXITCODE) { throw 'overlay build failed' }
 }
 
+# librashader and the CRT shaders (full Mega Bezel), pinned downloads; the D3DX9 stub comes from the overlay build in $buildDir.
+function Add-CrtRuntime([string]$target, [string]$buildDir) {
+    & (Join-Path $root 'tools\crt-runtime.ps1') -Dest $target -Stub (Join-Path $root "overlay\$buildDir\compat\d3dx9_43.dll") -MegaBezel Full | Out-Host
+}
+
 function Test-LocalOnly([string]$name) {
     return ($name -in $LocalOnly) -or (Test-Path (Join-Path $root "plugins\$name\LOCAL-ONLY"))
 }
@@ -174,6 +179,7 @@ function Build-PackageStaging([string[]]$needles) {
         Build-Overlay
         Publish-Core $staging
         Copy-Item (Join-Path $root 'overlay\build-public\chaosgate_overlay.dll') (Join-Path $staging 'overlay') -Force
+        Add-CrtRuntime $staging 'build-public'
         if ($Shared.Count) { Publish-Plugins $staging $Shared }
     }
     finally {
@@ -516,6 +522,7 @@ if (Get-Process Epitaph, Re-Fragment, ChaosGate, 'ChaosGate Launcher' -ErrorActi
 
 Build-Overlay
 Publish-Core $Out
+Add-CrtRuntime $Out 'build'
 Publish-Plugins $Out
 
 Get-FileHash (Join-Path $Out 'ChaosGate.exe'), (Join-Path $Out 'overlay\chaosgate_overlay.dll') |

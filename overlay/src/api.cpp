@@ -406,13 +406,14 @@ uint8_t CrtState_(CrtState* out, uint32_t size)
     memcpy(out, &a, size < sizeof(a) ? size : sizeof(a));
     return s.available;
 }
-static_assert(sizeof(PostFilterParams) == 72 && offsetof(PostFilterParams, preset) == 40 && offsetof(PostFilterParams, params) == 64);
+static_assert(sizeof(PostFilterParams) == 72 && offsetof(PostFilterParams, preset) == 40 && offsetof(PostFilterParams, overlay) == 60 &&
+              offsetof(PostFilterParams, params) == 64);
 void PostFilterSet(const PostFilterParams* p, uint32_t size)
 {
     PostFilterParams a{};
     if (p)
         memcpy(&a, p, size < sizeof(a) ? size : sizeof(a));
-    post::Set({a.kind, a.resolution, a.thickness, a.scanline, a.mask, a.curvature, a.sharpness, a.corners, a.gain, a.saturation, a.area},
+    post::Set({a.kind, a.resolution, a.thickness, a.scanline, a.mask, a.curvature, a.sharpness, a.corners, a.gain, a.saturation, a.area, a.overlay},
               a.preset, a.library, a.params);
 }
 uint8_t PostFilterStatus() { return post::Status(); }
