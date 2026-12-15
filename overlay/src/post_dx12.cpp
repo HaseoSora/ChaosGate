@@ -11,11 +11,7 @@
 #include "log.h"
 #include "perf.h"
 #include "post.h"
-#include "post_hlsl.h"
-
-extern "C" HRESULT WINAPI cg_D3DCompile(const void* data, SIZE_T size, const char* name, const D3D_SHADER_MACRO* defines,
-                                        ID3DInclude* include, const char* entry, const char* target, UINT flags1, UINT flags2,
-                                        ID3DBlob** code, ID3DBlob** errors);
+#include "post_dxbc.h"
 
 namespace cg::post::dx12 {
 namespace {
@@ -24,15 +20,12 @@ constexpr int kMaxRing = 8;
 constexpr UINT kQueries = 3;
 constexpr DXGI_FORMAT kGridFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
-// post.vert: a triangle over the viewport.
-const char kVs[] = "float4 main(uint id : SV_VertexID) : SV_Position\n"
-                   "{ return float4(float((id & 1) * 4) - 1.0, float((id >> 1) * 4) - 1.0, 0.0, 1.0); }\n";
-
 struct State {
     ID3D12Device* device = nullptr;
     DXGI_FORMAT rtvFormat = DXGI_FORMAT_UNKNOWN, copyFormat = DXGI_FORMAT_UNKNOWN;
     UINT width = 0, height = 0;
     bool failed = false, made = false;
+    uint32_t gen = 0;
     ID3D12RootSignature* root = nullptr;
     ID3D12PipelineState* scanlines = nullptr;
     ID3D12PipelineState* lottes = nullptr;
@@ -118,21 +111,6 @@ void Fail(const char* why)
     post::BackendFailed(why);
 }
 
-ID3DBlob* Compile(const char* src, size_t size, const char* target)
-{
-    ID3DBlob* code = nullptr;
-    ID3DBlob* errors = nullptr;
-    const HRESULT r = cg_D3DCompile(src, size, nullptr, nullptr, nullptr, "main", target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                                    &code, &errors);
-    if (FAILED(r) || !code) {
-        Log("post filter: %s shader did not compile (0x%08lX): %.300s", target, (unsigned long)r,
-            errors ? (const char*)errors->GetBufferPointer() : "no message");
-        SafeRelease(code);
-    }
-    SafeRelease(errors);
-    return code;
-}
-
 bool MakeRoot()
 {
     using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
@@ -180,15 +158,12 @@ bool MakeRoot()
     return ok;
 }
 
-ID3D12PipelineState* MakePipeline(ID3DBlob* vs, const char* ps, size_t psSize, bool multiply, DXGI_FORMAT format)
+ID3D12PipelineState* MakePipeline(const unsigned char* ps, size_t psSize, bool multiply, DXGI_FORMAT format)
 {
-    ID3DBlob* code = Compile(ps, psSize, "ps_5_0");
-    if (!code)
-        return nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
     d.pRootSignature = g.root;
-    d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-    d.PS = {code->GetBufferPointer(), code->GetBufferSize()};
+    d.VS = {kPostVs, sizeof(kPostVs)};
+    d.PS = {ps, psSize};
     D3D12_RENDER_TARGET_BLEND_DESC& b = d.BlendState.RenderTarget[0];
     b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     b.SrcBlend = b.SrcBlendAlpha = D3D12_BLEND_ONE;
@@ -213,7 +188,6 @@ ID3D12PipelineState* MakePipeline(ID3DBlob* vs, const char* ps, size_t psSize, b
     ID3D12PipelineState* out = nullptr;
     if (FAILED(g.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out))))
         out = nullptr;
-    code->Release();
     return out;
 }
 
@@ -241,14 +215,10 @@ bool MakeObjects()
 {
     if (!MakeRoot())
         return false;
-    ID3DBlob* vs = Compile(kVs, sizeof(kVs) - 1, "vs_5_0");
-    if (!vs)
-        return false;
-    g.scanlines = MakePipeline(vs, kPostScanlinesPs, sizeof(kPostScanlinesPs) - 1, false, g.rtvFormat);
-    g.lottes = MakePipeline(vs, kPostLottesPs, sizeof(kPostLottesPs) - 1, false, g.rtvFormat);
-    g.scanmul = MakePipeline(vs, kPostScanMulPs, sizeof(kPostScanMulPs) - 1, true, g.rtvFormat);
-    g.gridPso = MakePipeline(vs, kPostGridPs, sizeof(kPostGridPs) - 1, false, kGridFormat);
-    vs->Release();
+    g.scanlines = MakePipeline(kPostScanlinesPs, sizeof(kPostScanlinesPs), false, g.rtvFormat);
+    g.lottes = MakePipeline(kPostLottesPs, sizeof(kPostLottesPs), false, g.rtvFormat);
+    g.scanmul = MakePipeline(kPostScanMulPs, sizeof(kPostScanMulPs), true, g.rtvFormat);
+    g.gridPso = MakePipeline(kPostGridPs, sizeof(kPostGridPs), false, kGridFormat);
     if (!g.scanlines || !g.lottes || !g.scanmul || !g.gridPso)
         return false;
     if (!cg::dx12::SrvAlloc(&g.srvCpu, &g.srvGpu, false))
@@ -326,25 +296,31 @@ bool Ensure(const Target& t)
         Fail("the device changed under it");
         return false;
     }
+    if ((g.failed && g.gen != post::Generation()) || (g.made && !g.failed && g.rtvFormat != t.rtvFormat)) {
+        // A retry or a new back buffer format: earlier overlay lists finish before the objects go.
+        if (!t.waitIdle(1000))
+            return false;
+        ReleaseAll();
+    }
     if (g.failed)
         return false;
     if (!g.made) {
         g.made = true;
+        g.gen = post::Generation();
         g.device = t.device;
         g.rtvFormat = t.rtvFormat;
         g.copyFormat = CopyFormat(t.rtvFormat);
         if (g.copyFormat == DXGI_FORMAT_UNKNOWN || t.ring > kMaxRing) {
-            Fail("the back buffer format is not supported");
+            g.failed = true;
+            post::BackendUnsupported("the back buffer format is not supported");
             return false;
         }
+        const ULONGLONG t0 = GetTickCount64();
         if (!MakeObjects()) {
             Fail("its DX12 resources could not be made");
             return false;
         }
-    }
-    if (g.rtvFormat != t.rtvFormat) {
-        Fail("the back buffer format changed");
-        return false;
+        Log("post filter: DX12 objects made in %llu ms", GetTickCount64() - t0);
     }
     if (!g.timingTried)
         MakeQueries(t);
@@ -371,10 +347,10 @@ bool EnsureCopy(const Target& t)
     return true;
 }
 
-// A grid of at least w x h.
+// The grid of exactly w x h: the Lottes pass addresses it in its own texels.
 bool EnsureGrid(const Target& t, UINT w, UINT h)
 {
-    if (g.grid && g.gridW >= w && g.gridH >= h)
+    if (g.grid && g.gridW == w && g.gridH == h)
         return true;
     if (g.grid) {
         // Earlier overlay lists may still read the old grid.
@@ -382,8 +358,8 @@ bool EnsureGrid(const Target& t, UINT w, UINT h)
             return false;
         SafeRelease(g.grid);
     }
-    g.gridW = std::max(w, g.gridW);
-    g.gridH = std::max(h, g.gridH);
+    g.gridW = w;
+    g.gridH = h;
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC d{};
@@ -573,6 +549,10 @@ void SlotDone(int slot)
     perf::postTotalNs.Add(ns(s[0], s[2]));
 }
 
-void Release() { ReleaseAll(); }
+void Release()
+{
+    ReleaseAll();
+    post::BackendReset();
+}
 
 } // namespace cg::post::dx12

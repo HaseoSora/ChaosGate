@@ -11,6 +11,7 @@
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "log.h"
+#include "post.h"
 #include "post_vk.h"
 #include "memory.h"
 #include "overlay.h"
@@ -52,6 +53,8 @@ struct DeviceData {
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
     PFN_vkSetDeviceLoaderData setLoaderData = nullptr;
     VkPhysicalDeviceProperties props{};
+    // MoltenVK: extra swapchain usage turns off Metal's framebufferOnly, so the post filter adds none.
+    bool portability = false;
     std::vector<VkQueueFamilyProperties> families;
     std::unordered_map<VkQueue, uint32_t> queueFamily;
     CG_DEVICE_FUNCS(CG_DECLARE)
@@ -245,6 +248,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateDevice(VkPhysicalDevice physical, const 
     CG_DEVICE_FUNCS(CG_LOAD)
 #undef CG_LOAD
     inst->GetPhysicalDeviceProperties(physical, &d->props);
+    d->portability = d->props.vendorID == 0x106B;
+    for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i)
+        d->portability = d->portability || strcmp(ci->ppEnabledExtensionNames[i], "VK_KHR_portability_subset") == 0;
     uint32_t n = 0;
     inst->GetPhysicalDeviceQueueFamilyProperties(physical, &n, nullptr);
     d->families.resize(n);
@@ -353,25 +359,34 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateSwapchainKHR(VkDevice device, const VkSw
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
 
-    // Transfer source lets the post filter copy the finished frame, sampled lets its Lottes grid read the frame without a
-    // copy; without them only the filter is unavailable or slower.
+    // Transfer source lets the post filter copy the finished frame, sampled lets its Lottes grid read it without a copy.
+    // Only what the surface and format support is added; without them only the filter is unavailable or slower.
     VkSwapchainCreateInfoKHR patched = *ci;
-    patched.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    patched.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkImageUsageFlags extra = 0;
+#ifdef CG_TEST
+    const bool plainUsage = GetEnvironmentVariableA("CHAOSGATE_TEST_PLAIN_USAGE", nullptr, 0) != 0;
+#else
+    const bool plainUsage = false;
+#endif
     auto caps = d->inst ? (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)d->inst->gipa(d->inst->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR")
                         : nullptr;
     VkSurfaceCapabilitiesKHR sc{};
-    if (caps && caps(d->physical, ci->surface, &sc) == VK_SUCCESS)
-        patched.imageUsage |= sc.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!d->portability && !plainUsage && caps && d->inst->GetPhysicalDeviceFormatProperties &&
+        caps(d->physical, ci->surface, &sc) == VK_SUCCESS) {
+        VkFormatProperties fp{};
+        d->inst->GetPhysicalDeviceFormatProperties(d->physical, ci->imageFormat, &fp);
+        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
+            extra |= sc.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+            extra |= sc.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
+    patched.imageUsage |= extra;
     VkResult r = d->CreateSwapchainKHR(device, &patched, alloc, out);
-    if (r != VK_SUCCESS && (patched.imageUsage & ~ci->imageUsage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
-        patched.imageUsage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
-        r = d->CreateSwapchainKHR(device, &patched, alloc, out);
-    }
-    if (r != VK_SUCCESS && patched.imageUsage != (ci->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-        patched.imageUsage = ci->imageUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        r = d->CreateSwapchainKHR(device, &patched, alloc, out);
-    }
-    if (r != VK_SUCCESS && patched.imageUsage != ci->imageUsage) {
+    // A failed create retires oldSwapchain, so only a first swapchain may be retried as the game asked for it.
+    if (r != VK_SUCCESS && patched.imageUsage != ci->imageUsage && ci->oldSwapchain == VK_NULL_HANDLE) {
+        cg::Log("vkCreateSwapchainKHR with usage 0x%X failed result=%d; retrying with the game's 0x%X", patched.imageUsage, r,
+                ci->imageUsage);
         patched.imageUsage = ci->imageUsage;
         r = d->CreateSwapchainKHR(device, ci, alloc, out);
     }
@@ -380,6 +395,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateSwapchainKHR(VkDevice device, const VkSw
         return r;
     }
 
+    cg::post::BackendReset();
     auto* s = new SwapchainData();
     s->handle = *out;
     s->dev = d;
@@ -481,7 +497,8 @@ bool CreateSwapchainResources(SwapchainData* s, uint32_t family)
     deps[0].dstSubpass = 0;
     deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    deps[0].srcAccessMask = 0;
+    // Write access: the post filter begins this pass again right after the overlay's own instance wrote the image.
+    deps[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     deps[1].srcSubpass = 0;
     deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
@@ -637,7 +654,7 @@ VkSemaphore RenderOverlay(DeviceData* d, VkQueue queue, SwapchainData* s, uint32
         ImGui_ImplVulkan_RenderDrawData(dd, cmd);
         d->CmdEndRenderPass(cmd);
         const cg::post::vk::Target pt{d, dev, d->physical, family, s->renderPass, s->format, s->extent, (uint32_t)s->images.size(), s->usage,
-                                      s->views.data()};
+                                      s->views.data(), s->fences.data()};
         cg::post::vk::Record(s->post, pt, cmd, index, s->images[index], s->framebuffers[index]);
         if (d->EndCommandBuffer(cmd) != VK_SUCCESS) {
             cg::Log("overlay: vkEndCommandBuffer failed");

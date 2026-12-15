@@ -23,7 +23,7 @@ namespace {
     X(CreateGraphicsPipelines) X(DestroyPipeline) X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) \
     X(CmdResetQueryPool) X(CmdWriteTimestamp) X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdBeginRenderPass) \
     X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport) X(CmdSetScissor) \
-    X(CmdDraw) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer)
+    X(CmdDraw) X(CreateRenderPass) X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(FreeDescriptorSets) X(WaitForFences)
 
 struct Fns {
 #define CG_DECL(n) PFN_vk##n n = nullptr;
@@ -33,6 +33,8 @@ struct Fns {
 
 constexpr uint32_t kQueries = 3;
 constexpr uint32_t kSets = 8;
+// Grids of different sizes kept at once; more frees them all after the overlay's earlier frames have finished.
+constexpr uint32_t kMaxGrids = 4;
 constexpr uint32_t kMaxImages = 16;
 constexpr VkFormat kGridFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
@@ -68,6 +70,7 @@ struct Swap {
     VkRenderPass mainPass = VK_NULL_HANDLE;
     uint32_t images = 0;
     bool failed = false, made = false;
+    uint32_t gen = 0;
 
     VkImage copy = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -79,13 +82,14 @@ struct Swap {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline scanlines = VK_NULL_HANDLE, lottes = VK_NULL_HANDLE, scanmul = VK_NULL_HANDLE, grid = VK_NULL_HANDLE;
     VkRenderPass gridPass = VK_NULL_HANDLE;
-    // Lottes input grid. A larger one replaces it with its own descriptor set; the old one is kept until the swapchain goes,
-    // as earlier frames may still read it.
+    // Lottes input grids, each exactly its size (the Lottes pass addresses the grid in its own texels), with a descriptor
+    // set whose second binding is the grid.
     struct Grid {
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
         VkFramebuffer fb = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
         uint32_t w = 0, h = 0;
     };
     std::vector<Grid> grids;
@@ -113,6 +117,21 @@ bool LoadFns(Swap& s, void* deviceKey)
     return true;
 }
 
+void DestroyGrids(Swap& s)
+{
+    const Fns& f = s.f;
+    VkDevice d = s.device;
+    for (auto& g : s.grids) {
+        if (g.fb) f.DestroyFramebuffer(d, g.fb, nullptr);
+        if (g.view) f.DestroyImageView(d, g.view, nullptr);
+        if (g.image) f.DestroyImage(d, g.image, nullptr);
+        if (g.memory) f.FreeMemory(d, g.memory, nullptr);
+        if (g.set && f.FreeDescriptorSets(d, s.pool, 1, &g.set) == VK_SUCCESS)
+            s.setsUsed--;
+    }
+    s.grids.clear();
+}
+
 void DestroyObjects(Swap& s)
 {
     const Fns& f = s.f;
@@ -121,13 +140,7 @@ void DestroyObjects(Swap& s)
     if (s.lottes) f.DestroyPipeline(d, s.lottes, nullptr);
     if (s.scanmul) f.DestroyPipeline(d, s.scanmul, nullptr);
     if (s.grid) f.DestroyPipeline(d, s.grid, nullptr);
-    for (auto& g : s.grids) {
-        if (g.fb) f.DestroyFramebuffer(d, g.fb, nullptr);
-        if (g.view) f.DestroyImageView(d, g.view, nullptr);
-        if (g.image) f.DestroyImage(d, g.image, nullptr);
-        if (g.memory) f.FreeMemory(d, g.memory, nullptr);
-    }
-    s.grids.clear();
+    DestroyGrids(s);
     if (s.gridPass) f.DestroyRenderPass(d, s.gridPass, nullptr);
     s.gridPass = VK_NULL_HANDLE;
     s.grid = VK_NULL_HANDLE;
@@ -287,7 +300,7 @@ VkPipeline MakePipeline(Swap& s, const uint32_t* frag, size_t fragSize, VkRender
     return out;
 }
 
-bool NewSet(Swap& s, VkImageView gridView)
+bool NewSet(Swap& s, VkImageView gridView, VkDescriptorSet* out)
 {
     const Fns& f = s.f;
     if (s.setsUsed == kSets)
@@ -312,7 +325,7 @@ bool NewSet(Swap& s, VkImageView gridView)
         w[i].pImageInfo = &img[i];
     }
     f.UpdateDescriptorSets(s.device, 2, w, 0, nullptr);
-    s.set = set;
+    *out = set;
     return true;
 }
 
@@ -390,14 +403,31 @@ void MakeSourceSets(Swap& s, const VkImageView* views)
 }
 
 // A grid of at least w x h, with its descriptor set current.
-bool EnsureGrid(Swap& s, uint32_t w, uint32_t h)
+// This frame's fence was waited before recording; the others cover every earlier frame of the overlay.
+bool WaitOthers(Swap& s, const Target& t, uint32_t index)
 {
-    if (!s.grids.empty() && s.grids.back().w >= w && s.grids.back().h >= h)
-        return true;
+    std::vector<VkFence> wait;
+    for (uint32_t i = 0; i < t.images; i++)
+        if (i != index && t.fences[i])
+            wait.push_back(t.fences[i]);
+    return wait.empty() || s.f.WaitForFences(s.device, (uint32_t)wait.size(), wait.data(), VK_TRUE, 2000000000ull) == VK_SUCCESS;
+}
+
+// The grid of exactly w x h, or nullptr.
+const Swap::Grid* EnsureGrid(Swap& s, const Target& t, uint32_t index, uint32_t w, uint32_t h)
+{
+    for (const auto& g : s.grids)
+        if (g.w == w && g.h == h)
+            return &g;
     const Fns& f = s.f;
+    if (s.grids.size() >= kMaxGrids) {
+        if (!WaitOthers(s, t, index))
+            return nullptr;
+        DestroyGrids(s);
+    }
     Swap::Grid g;
-    g.w = std::max(w, s.grids.empty() ? 0u : s.grids.back().w);
-    g.h = std::max(h, s.grids.empty() ? 0u : s.grids.back().h);
+    g.w = w;
+    g.h = h;
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = kGridFormat;
@@ -434,8 +464,9 @@ bool EnsureGrid(Swap& s, uint32_t w, uint32_t h)
         if (!ok)
             g.fb = VK_NULL_HANDLE;
     }
+    ok = ok && NewSet(s, g.view, &g.set);
     s.grids.push_back(g);
-    return ok && NewSet(s, g.view);
+    return ok ? &s.grids.back() : nullptr;
 }
 
 bool MakePipelines(Swap& s)
@@ -473,6 +504,7 @@ bool MakePipelines(Swap& s)
     }
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * (kSets + kMaxImages)};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     pi.maxSets = kSets + kMaxImages;
     pi.poolSizeCount = 1;
     pi.pPoolSizes = &ps;
@@ -481,7 +513,7 @@ bool MakePipelines(Swap& s)
         return false;
     }
     // Until a grid exists the second binding shows the copy; only the Lottes pass reads it.
-    if (!NewSet(s, s.view))
+    if (!NewSet(s, s.view, &s.set))
         return false;
     VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants)};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -550,23 +582,29 @@ Swap* Ensure(Swap*& s, const Target& t)
         s->mainPass = t.mainPass;
         s->images = t.images;
         s->physical = t.physical;
+        s->gen = post::Generation();
         bool srgb = false;
         s->stored = StoredFormat(t.format, &srgb);
         s->srgb = srgb;
-        if (!(t.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
-            Fail(*s, "the swapchain images cannot be copied");
-        else if (s->stored == VK_FORMAT_UNDEFINED)
-            Fail(*s, "the swapchain format is not supported");
-        else if (!LoadFns(*s, t.deviceKey))
+        if (!(t.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+            s->failed = true;
+            post::BackendUnsupported("the swapchain images cannot be copied");
+        } else if (s->stored == VK_FORMAT_UNDEFINED) {
+            s->failed = true;
+            post::BackendUnsupported("the swapchain format is not supported");
+        } else if (!LoadFns(*s, t.deviceKey))
             Fail(*s, "Vulkan functions missing");
     }
     if (!s->failed && !s->made) {
         s->made = true;
+        const ULONGLONG t0 = GetTickCount64();
         if (!MakeCopy(*s, t.physical) || !MakePipelines(*s)) {
             DestroyObjects(*s);
             Fail(*s, "its Vulkan resources could not be made");
-        } else if ((t.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && t.views && t.images <= kMaxImages) {
-            MakeSourceSets(*s, t.views);
+        } else {
+            if ((t.usage & VK_IMAGE_USAGE_SAMPLED_BIT) && t.views && t.images <= kMaxImages)
+                MakeSourceSets(*s, t.views);
+            Log("post filter: Vulkan objects made in %llu ms (%s read)", GetTickCount64() - t0, s->sourceSets.empty() ? "copy" : "direct");
         }
     }
     return s->failed ? nullptr : s;
@@ -655,6 +693,12 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     const Plan& plan = post::Current();
     if (!plan.active)
         return;
+    if (slot && slot->failed && slot->gen != post::Generation()) {
+        // A retry: earlier frames that used its objects finish first.
+        if (slot->f.WaitForFences && !WaitOthers(*slot, t, index))
+            return;
+        Destroy(slot);
+    }
     Swap* s = Ensure(slot, t);
     if (!s || index >= s->images)
         return;
@@ -671,6 +715,14 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     }
     const int32_t W = (int32_t)s->extent.width, H = (int32_t)s->extent.height;
     const bool direct = plan.kind == kLottes && !plan.multiply && !s->sourceSets.empty();
+    if (plan.multiply) {
+        // The blend reads what the overlay's pass wrote.
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 1,
+                             &mb, 0, nullptr, 0, nullptr);
+    }
     if (!plan.multiply && !direct && !CopyPicture(*s, cmd, image, plan)) {
         if (timing)
             s->timed[index] = 0;
@@ -681,8 +733,10 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
 
     Constants push;
     Fill(push, plan, s->extent.width, s->extent.height);
+    const Swap::Grid* grid = nullptr;
     if (plan.kind == kLottes && !plan.multiply) {
-        if (!EnsureGrid(*s, plan.gridW, plan.gridH)) {
+        grid = EnsureGrid(*s, t, index, plan.gridW, plan.gridH);
+        if (!grid) {
             Fail(*s, "its Lottes grid could not be made");
             return;
         }
@@ -696,7 +750,7 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
         }
         VkRenderPassBeginInfo gbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         gbi.renderPass = s->gridPass;
-        gbi.framebuffer = s->grids.back().fb;
+        gbi.framebuffer = grid->fb;
         gbi.renderArea.extent = {plan.gridW, plan.gridH};
         f.CmdBeginRenderPass(cmd, &gbi, VK_SUBPASS_CONTENTS_INLINE);
         f.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->grid);
@@ -722,7 +776,7 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     rbi.renderArea.extent = s->extent;
     f.CmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     f.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, plan.multiply ? s->scanmul : plan.kind == kLottes ? s->lottes : s->scanlines);
-    f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, 0, 1, &s->set, 0, nullptr);
+    f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s->layout, 0, 1, grid ? &grid->set : &s->set, 0, nullptr);
     f.CmdPushConstants(cmd, s->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants), &push);
     const int32_t sx0 = std::clamp((int32_t)std::floor(plan.px), 0, W), sy0 = std::clamp((int32_t)std::floor(plan.py), 0, H);
     const int32_t sx1 = std::clamp((int32_t)std::ceil(plan.px + plan.pw), 0, W), sy1 = std::clamp((int32_t)std::ceil(plan.py + plan.ph), 0, H);

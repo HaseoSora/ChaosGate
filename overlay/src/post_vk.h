@@ -17,6 +17,7 @@ struct Target {
     uint32_t images;
     VkImageUsageFlags usage;
     const VkImageView* views; // the overlay's views of the swapchain images, one per image
+    const VkFence* fences;    // the overlay's per-image fences
 };
 
 // After the overlay's pass, in the same command buffer, with the image back in the present layout. Copies the

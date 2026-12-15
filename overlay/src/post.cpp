@@ -3,8 +3,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 #include "crt.h"
 #include "log.h"
@@ -15,8 +17,11 @@ namespace {
 Params g_req{};
 Plan g_plan;
 uint8_t g_status = kStatusOff;
-bool g_failed = false;
-bool g_loggedBlind = false;
+bool g_failed = false, g_unsupported = false;
+uint32_t g_generation = 1;
+std::atomic<bool> g_resetPending{false};
+// The game's CRT filter as last read. Reads have gaps (no renderer yet, values mid-change); the last state holds across them.
+bool g_gameRead = false, g_gameOn = false;
 // Picture shape to use while the game's state cannot be read: the last one read, else the whole frame.
 uint8_t g_aspect = 2;
 uint8_t g_loggedStatus = 0xFF;
@@ -43,10 +48,50 @@ void LogStatus()
     case kStatusOff: Log("post filter: off"); break;
     case kStatusRunning: Log("post filter: %s on", KindName(g_req.kind)); break;
     case kStatusGameFilter: Log("post filter: %s waits, the game's CRT filter is on", KindName(g_req.kind)); break;
-    case kStatusUnsupported: Log("post filter: %s requested, not available on this renderer", KindName(g_req.kind)); break;
+    case kStatusUnsupported: Log("post filter: %s requested, not available on this renderer (%s)", KindName(g_req.kind), g_why); break;
+    case kStatusGameUnknown: Log("post filter: %s waits, the game's CRT setting cannot be read", KindName(g_req.kind)); break;
     default: Log("post filter: %s requested, off after a renderer error (%s)", KindName(g_req.kind), g_why); break;
     }
 }
+
+#ifdef CG_TEST
+// CHAOSGATE_TEST_POST_STEPS="sec resolution aspect|..." (or ;) switches the Lottes grid and the picture shape during a run.
+void TestSteps()
+{
+    struct Step { float at; unsigned res, aspect; };
+    static Step steps[16];
+    static int count = -1, current = -1;
+    static ULONGLONG start = 0;
+    if (count < 0) {
+        count = 0;
+        start = GetTickCount64();
+        char v[256] = "";
+        if (!GetEnvironmentVariableA("CHAOSGATE_TEST_POST_STEPS", v, sizeof(v)))
+            return;
+        for (char* p = v; *p && count < 16;) {
+            Step s{};
+            if (sscanf(p, "%f %u %u", &s.at, &s.res, &s.aspect) == 3)
+                steps[count++] = s;
+            char* semi = strpbrk(p, ";|");
+            if (!semi)
+                break;
+            p = semi + 1;
+        }
+    }
+    int at = -1;
+    for (int i = 0; i < count; i++)
+        if ((GetTickCount64() - start) / 1000.0f >= steps[i].at)
+            at = i;
+    if (at < 0)
+        return;
+    g_req.resolution = steps[at].res <= 2 ? steps[at].res : 0;
+    g_aspect = (uint8_t)(steps[at].aspect <= 2 ? steps[at].aspect : 1);
+    if (at != current) {
+        current = at;
+        Log("post: test: step %d resolution %u aspect %u", at, g_req.resolution, g_aspect);
+    }
+}
+#endif
 
 } // namespace
 
@@ -63,6 +108,10 @@ void Set(const Params& in)
     p.corners = Clamp(in.corners, 0.0f, 11.0f, 3.0f);
     p.gain = Clamp(in.gain, 0.5f, 2.0f, 1.0f);
     p.saturation = Clamp(in.saturation, 0.0f, 2.0f, 1.0f);
+    if (g_req.kind == kOff && p.kind != kOff && (g_failed || g_unsupported)) {
+        g_failed = g_unsupported = false;
+        g_generation++;
+    }
     g_req = p;
 }
 
@@ -73,22 +122,32 @@ uint8_t Status() { return g_status; }
 void Build(const FrameFacts& f)
 {
     g_plan.active = false;
-    const crt::State c = crt::Get();
-    if (c.available)
-        g_aspect = c.aspect;
-    if (g_req.kind == kOff) {
-        g_status = kStatusOff;
-    } else if (c.available && c.kind != crt::kOff) {
-        g_status = kStatusGameFilter;
-    } else if (g_failed) {
-        g_status = kStatusFailed;
-    } else {
-        g_status = kStatusRunning;
-        if (!c.available && !g_loggedBlind) {
-            g_loggedBlind = true;
-            Log("post filter: the game's CRT setting cannot be read; the filter runs without checking it");
-        }
+    if (g_resetPending.exchange(false) && (g_failed || g_unsupported)) {
+        g_failed = g_unsupported = false;
+        g_generation++;
     }
+    const crt::State c = crt::Get();
+    if (c.available) {
+        g_aspect = c.aspect;
+        g_gameRead = true;
+        g_gameOn = c.kind != crt::kOff;
+    }
+#ifdef CG_TEST
+    TestSteps();
+#endif
+    // Never both filters at once: without a single read of the game's setting ours stays off.
+    if (g_req.kind == kOff)
+        g_status = kStatusOff;
+    else if (!g_gameRead)
+        g_status = kStatusGameUnknown;
+    else if (g_gameOn)
+        g_status = kStatusGameFilter;
+    else if (g_unsupported)
+        g_status = kStatusUnsupported;
+    else if (g_failed)
+        g_status = kStatusFailed;
+    else
+        g_status = kStatusRunning;
     LogStatus();
     if (g_status != kStatusRunning || f.width == 0 || f.height == 0)
         return;
@@ -169,12 +228,25 @@ void Fill(Constants& p, const Plan& plan, uint32_t width, uint32_t height)
 void BackendFailed(const char* why)
 {
     g_plan.active = false;
-    if (g_failed)
+    if (g_failed || g_unsupported)
         return;
     g_failed = true;
     snprintf(g_why, sizeof(g_why), "%s", why);
-    Log("post filter: %s; off for this session", why);
+    Log("post filter: %s; off until it is turned on again or the swapchain is remade", why);
 }
+
+void BackendUnsupported(const char* why)
+{
+    g_plan.active = false;
+    if (g_failed || g_unsupported)
+        return;
+    g_unsupported = true;
+    snprintf(g_why, sizeof(g_why), "%s", why);
+}
+
+void BackendReset() { g_resetPending = true; }
+
+uint32_t Generation() { return g_generation; }
 
 void Describe(char* out, unsigned size)
 {
@@ -187,7 +259,8 @@ void Describe(char* out, unsigned size)
             snprintf(out, size, "%s, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.pw, g_plan.ph);
         break;
     case kStatusGameFilter: snprintf(out, size, "waiting (the game's CRT filter is on)"); break;
-    case kStatusUnsupported: snprintf(out, size, "not available on this renderer"); break;
+    case kStatusUnsupported: snprintf(out, size, "not available on this renderer (%s)", g_why); break;
+    case kStatusGameUnknown: snprintf(out, size, "off (the game's CRT setting cannot be read)"); break;
     default: snprintf(out, size, "off (%s)", g_why); break;
     }
 }
