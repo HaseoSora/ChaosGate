@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -71,7 +72,8 @@ VkFormat StoredFormat(VkFormat f, bool* srgb)
     }
 }
 
-// A librashader chain built on a worker thread: preset parsed, shaders compiled, LUT uploads recorded into cb.
+// A librashader chain built on a detached worker thread: preset parsed, shaders compiled, LUT uploads recorded into
+// cb. The render thread frees it once done is set; one still running at exit is leaked.
 struct PresetJob {
     uint32_t gen = 0;
     std::string path, library, why;
@@ -86,15 +88,25 @@ struct PresetJob {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     std::atomic<bool> done{false};
-    std::thread thread;
 };
+
+// A chain dropped while its LUT upload was still on the GPU: freed once the fence signals, or when its device goes.
+struct Parked {
+    VkDevice device;
+    Fns f;
+    const preset::Lib* lib;
+    libra_vk_filter_chain_t chain;
+    VkCommandPool pool;
+    VkFence fence;
+};
+std::vector<Parked> g_parked;
 
 // A device's chain. It does not depend on the swapchain, so a resize keeps it.
 struct DeviceChain {
     void* deviceKey = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     Fns f;
-    std::unique_ptr<PresetJob> job;
+    PresetJob* job = nullptr;
     const preset::Lib* lib = nullptr;
     libra_vk_filter_chain_t chain = nullptr;
     uint32_t gen = 0, paramGen = 0;
@@ -811,23 +823,51 @@ void RunJob(PresetJob* j)
     j->done.store(true, std::memory_order_release);
 }
 
-// The job's chain is never used: its upload was not submitted.
-void DiscardJob(const Fns& f, VkDevice device, PresetJob& j)
+// Render thread, once done is set. The job's chain is never used: its upload was not submitted.
+void FreeJob(PresetJob*& j)
 {
-    if (j.chain)
-        j.lib->vkFree(&j.chain);
-    if (j.pool)
-        f.DestroyCommandPool(device, j.pool, nullptr);
-    j.pool = VK_NULL_HANDLE;
+    if (j->chain)
+        j->lib->vkFree(&j->chain);
+    if (j->pool)
+        j->f.DestroyCommandPool(j->device, j->pool, nullptr);
+    delete j;
+    j = nullptr;
 }
 
-// The GPU is done with the chain.
+// Render thread. device: free its parked chains whatever their fences say (the device is idle).
+void FreeParked(VkDevice device = VK_NULL_HANDLE)
+{
+    for (size_t i = 0; i < g_parked.size();) {
+        Parked& k = g_parked[i];
+        if (k.device != device && k.f.GetFenceStatus(k.device, k.fence) == VK_NOT_READY) {
+            i++;
+            continue;
+        }
+        k.f.DestroyFence(k.device, k.fence, nullptr);
+        if (k.pool)
+            k.f.DestroyCommandPool(k.device, k.pool, nullptr);
+        if (k.chain)
+            k.lib->vkFree(&k.chain);
+        g_parked[i] = g_parked.back();
+        g_parked.pop_back();
+    }
+}
+
+// The GPU is done with the chain's frames; an upload still running parks the chain instead of waiting.
 void DropChain(DeviceChain& c)
 {
-    if (c.fence) {
-        c.f.WaitForFences(c.device, 1, &c.fence, VK_TRUE, 2000000000ull);
-        c.f.DestroyFence(c.device, c.fence, nullptr);
+    if (c.fence && c.f.GetFenceStatus(c.device, c.fence) == VK_NOT_READY) {
+        try {
+            g_parked.push_back({c.device, c.f, c.lib, c.chain, c.pool, c.fence});
+        } catch (...) {
+            // Without memory to park it the chain leaks rather than go under the GPU.
+        }
+        c.fence = VK_NULL_HANDLE;
+        c.pool = VK_NULL_HANDLE;
+        c.chain = nullptr;
     }
+    if (c.fence)
+        c.f.DestroyFence(c.device, c.fence, nullptr);
     if (c.pool)
         c.f.DestroyCommandPool(c.device, c.pool, nullptr);
     if (c.chain)
@@ -891,11 +931,9 @@ void DestroyPresetPass(Swap& s)
 void ReleasePreset(Swap& s, const Target& t, uint32_t index)
 {
     DeviceChain* c = FindChain(t.deviceKey);
-    if (c && c->job && c->job->done.load(std::memory_order_acquire)) {
-        c->job->thread.join();
-        DiscardJob(c->f, c->device, *c->job);
-        c->job.reset();
-    }
+    if (c && c->job && c->job->done.load(std::memory_order_acquire))
+        FreeJob(c->job);
+    FreeParked();
     PresetPass& p = *s.preset;
     if (!(c && c->chain) && !p.src.image && !p.dst.image)
         return;
@@ -910,7 +948,11 @@ void ReleasePreset(Swap& s, const Target& t, uint32_t index)
 
 void Start(DeviceChain& c, const Target& t, const preset::Request& req)
 {
-    auto j = std::make_unique<PresetJob>();
+    PresetJob* j = new (std::nothrow) PresetJob();
+    if (!j) {
+        preset::Report(req.gen, preset::kFailed, "No memory for the preset compile.");
+        return;
+    }
     j->gen = req.gen;
     j->path = req.path;
     j->library = req.library;
@@ -922,12 +964,13 @@ void Start(DeviceChain& c, const Target& t, const preset::Request& req)
     j->family = t.family;
     preset::Report(req.gen, preset::kLoading, "Loading the preset.");
     try {
-        j->thread = std::thread(RunJob, j.get());
+        std::thread(RunJob, j).detach();
     } catch (...) {
+        delete j;
         preset::Report(req.gen, preset::kFailed, "No thread for the preset compile.");
         return;
     }
-    c.job = std::move(j);
+    c.job = j;
 }
 
 // The device's chain for the current request once its uploads have finished, else nullptr (building or failed).
@@ -942,9 +985,9 @@ DeviceChain* ReadyChain(Swap& s, const Target& t, uint32_t index)
         c->f = s.f;
     }
     const preset::Request& req = preset::Current();
+    FreeParked();
     if (c->job && c->job->done.load(std::memory_order_acquire)) {
         PresetJob& j = *c->job;
-        j.thread.join();
         if (j.chain && j.gen == req.gen && !c->chain) {
             c->chain = j.chain;
             c->lib = j.lib;
@@ -956,8 +999,7 @@ DeviceChain* ReadyChain(Swap& s, const Target& t, uint32_t index)
             j.pool = VK_NULL_HANDLE;
         } else if (!j.chain)
             preset::Report(j.gen, preset::kFailed, j.why.c_str());
-        DiscardJob(c->f, c->device, j);
-        c->job.reset();
+        FreeJob(c->job);
     }
     if (c->chain && c->gen != req.gen) {
         if (!WaitOthers(s, t, index))
@@ -1397,6 +1439,16 @@ void Destroy(Swap*& s)
     s = nullptr;
 }
 
+void WaitCompile(void* deviceKey)
+{
+    DeviceChain* c = FindChain(deviceKey);
+    if (!c || !c->job || c->job->done.load(std::memory_order_acquire))
+        return;
+    Log("post filter: waiting for the preset compile before its device goes");
+    while (!c->job->done.load(std::memory_order_acquire))
+        Sleep(5);
+}
+
 void DeviceGone(void* deviceKey)
 {
     for (auto it = g_chains.begin(); it != g_chains.end(); ++it) {
@@ -1404,13 +1456,13 @@ void DeviceGone(void* deviceKey)
         if (c.deviceKey != deviceKey)
             continue;
         if (c.job) {
-            if (!c.job->done.load(std::memory_order_acquire))
-                Log("post filter: waiting for the preset compile before its device goes");
-            c.job->thread.join();
-            DiscardJob(c.f, c.device, *c.job);
-            c.job.reset();
+            // A VkDevice has no reference count: the compile must end before vkDestroyDevice.
+            while (!c.job->done.load(std::memory_order_acquire))
+                Sleep(5);
+            FreeJob(c.job);
         }
         DropChain(c);
+        FreeParked(c.device);
         g_chains.erase(it);
         return;
     }

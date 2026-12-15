@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <locale.h>
 #include <mutex>
 
 #include "log.h"
@@ -93,6 +94,13 @@ bool SystemHas(const wchar_t* dll)
     return m != nullptr; // kept: librashader imports it next
 }
 
+// Values always use '.', whatever locale the process set.
+_locale_t CLocale()
+{
+    static const _locale_t c = _create_locale(LC_NUMERIC, "C");
+    return c;
+}
+
 std::vector<Param> ParseParams(const std::string& text)
 {
     std::vector<Param> out;
@@ -107,7 +115,7 @@ std::vector<Param> ParseParams(const std::string& text)
         if (eq == std::string::npos || eq == 0 || eq > 63)
             continue;
         char* stop = nullptr;
-        const float v = strtof(item.c_str() + eq + 1, &stop);
+        const float v = _strtof_l(item.c_str() + eq + 1, &stop, CLocale());
         if (stop != item.c_str() + eq + 1 && std::isfinite(v))
             out.emplace_back(item.substr(0, eq), v);
     }
@@ -217,15 +225,14 @@ const Lib* Load(const std::string& library, std::string* why)
     }
     l.api = std::min<size_t>(apiV, LIBRASHADER_CURRENT_VERSION);
     l.folder = folder;
-    // DX12 compiles through DXIL when the DirectX Shader Compiler is present (beside librashader.dll or installed).
+    // Only the DirectX Shader Compiler beside librashader.dll, never one from the game folder or PATH.
     const std::wstring dxil = folder + L"\\dxil.dll", dxc = folder + L"\\dxcompiler.dll";
     if (Exists(dxil))
         LoadQuiet(dxil, LOAD_WITH_ALTERED_SEARCH_PATH);
-    l.dxil = GetModuleHandleW(L"dxcompiler.dll") || (Exists(dxc) && LoadQuiet(dxc, LOAD_WITH_ALTERED_SEARCH_PATH)) ||
-             LoadQuiet(L"dxcompiler.dll", 0);
+    l.dxil = Exists(dxc) && LoadQuiet(dxc, LOAD_WITH_ALTERED_SEARCH_PATH);
     g_lib = l;
     g_libLoaded = true;
-    Log("post filter: librashader loaded from %s (API %zu, DX12 %s)", ToUtf8(folder).c_str(), apiV, l.dxil ? "DXIL" : "HLSL");
+    Log("post filter: librashader loaded from %s (API %zu, DX12 %s)", ToUtf8(folder).c_str(), apiV, l.dxil ? "DXIL" : "off, no dxcompiler.dll");
     return &g_lib;
 }
 
