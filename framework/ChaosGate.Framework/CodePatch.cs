@@ -104,11 +104,80 @@ public sealed unsafe partial class GameMemory
         lock (_patches) { _patches.Remove(p); }
     }
 
+    // Last applied first, so a patch that depends on an earlier one is gone before it.
     partial void ReleasePatches()
     {
         CodePatch[] patches;
         lock (_patches) { patches = _patches.ToArray(); }
-        foreach (var p in patches)
-            p.Dispose();
+        for (var i = patches.Length - 1; i >= 0; i--)
+            patches[i].Dispose();
+    }
+
+    /// <summary>Largest code cave, in bytes (API level 18).</summary>
+    public const int MaxCodeCave = 4096;
+
+    private const int MaxCaveKey = 63;
+
+    /// <summary>Executable memory within 2 GB of the client exe, for code that a 5-byte jmp written with
+    /// <see cref="PatchCode"/> reaches (API level 18). <paramref name="build"/> gets the block's address and returns 1 to
+    /// <paramref name="capacity"/> bytes; the rest of the block is int3. It may be called twice. The block is written once
+    /// and never freed, because a thread may still run in it after its jump is removed: the same name and bytes get the
+    /// same block back after a reload, other bytes get a new block. Returns the address, or 0 when refused.</summary>
+    public nint WriteCodeCave(string name, int capacity, Func<nint, byte[]> build)
+    {
+        if (!Available || _released || string.IsNullOrEmpty(name) || capacity is < 1 or > MaxCodeCave)
+            return 0;
+        var key = $"{_owner}/{name}";
+        if (key.Length > MaxCaveKey || key.Any(c => c is < ' ' or > '~'))
+        {
+            Host.Log($"code cave {key}: name too long or not plain ASCII");
+            return 0;
+        }
+        var keyZ = Utf8.Z(key, stackalloc byte[256], out var rented);
+        try
+        {
+            byte fresh = 0;
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                ulong at;
+                fixed (byte* k = keyZ)
+                    at = Native.Api->CaveAt(k, (uint)capacity, fresh);
+                if (at == 0)
+                {
+                    Host.Log($"code cave {key}: no room within 2 GB of the client image");
+                    return 0;
+                }
+                var bytes = build((nint)at);
+                if (bytes == null || bytes.Length < 1 || bytes.Length > capacity)
+                {
+                    Host.Log($"code cave {key}: {bytes?.Length ?? 0} bytes do not fit {capacity}");
+                    return 0;
+                }
+                byte r;
+                fixed (byte* k = keyZ)
+                fixed (byte* b = bytes)
+                    r = Native.Api->CaveWrite(k, at, (uint)capacity, b, (uint)bytes.Length);
+                switch (r)
+                {
+                    case 0:
+                        return (nint)at;
+                    case 1:
+                        fresh = 1;
+                        break;
+                    case 2:
+                        Host.Log($"code cave {key}: VirtualProtect failed");
+                        return 0;
+                    default:
+                        fresh = 0;
+                        break;
+                }
+            }
+            Host.Log($"code cave {key}: refused");
+            return 0;
+        }
+        finally
+        {
+            Utf8.Return(rented);
+        }
     }
 }
