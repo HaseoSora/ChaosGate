@@ -23,8 +23,14 @@ $mbPin = @{
     Url = 'https://github.com/HyperspaceMadness/Mega_Bezel/releases/download/Mega_Bezel_V1.17.1_2024-04-14/Mega_Bezel_V1.17.1_2024-04-14.zip'
     Zip = '48ab0caef50b36134b2acc26fc70c401c5a61be19232aa34c6790934e2be09f8'
     Top = 'Mega_Bezel_V1.17.1_2024-04-14/Mega_Bezel/'
-    # Changed copies in third_party\shaders\Mega_Bezel and the SHA-256 of the upstream file each replaces.
-    Modified = @{ 'shaders/base/common/royale-geometry-functions.inc' = '5a2ebb51ac988bd325df0d0300d9248186b8ded7ae40078bb48fdc3874eeaa17' }
+    # Changed copies in third_party\shaders\Mega_Bezel: SHA-256 of the upstream file each replaces, then of ours.
+    Modified = @{
+        'shaders/base/common/royale-geometry-functions.inc' = @('5a2ebb51ac988bd325df0d0300d9248186b8ded7ae40078bb48fdc3874eeaa17', 'b53451aedaa9a34956c673a167fd103bd3e2774d1158b2b9b029f5210b6f0ecb')
+    }
+}
+# Changed files in third_party\shaders\slang-shaders: SHA-256 of the upstream file at the UPSTREAM.txt commit, then of ours.
+$slangModified = @{
+    'crt/shaders/crt-royale/src/geometry-functions.h' = @('8a6551d97c4a352b080681f665fed4a8ff82d717b75320f3b44c22d888052bae', '56c01911671f40b84c6c1d0d108ad49ba9dd5adbac1b49b79831e05148619905')
 }
 $dxcPin = @{
     Url = 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip'
@@ -161,6 +167,7 @@ try {
     $slang = Join-Path $work 'shaders\slang-shaders'
     New-Item -ItemType Directory -Force $slang | Out-Null
     Copy-Item (Join-Path $root 'third_party\shaders\slang-shaders\*') $slang -Recurse
+    foreach ($rel in $slangModified.Keys) { Test-Pinned (Join-Path $slang ($rel -replace '/', '\')) $slangModified[$rel][1] }
     $mb = Join-Path $slang 'bezel\Mega_Bezel'
     $zip = [IO.Compression.ZipFile]::OpenRead((Get-Pinned $mbPin))
     try {
@@ -183,8 +190,9 @@ try {
         if (-not $entries.ContainsKey($rel)) { throw "Mega Bezel $rel is not in the download." }
         $o = Join-Path $mb ($rel -replace '/', '\')
         if (-not (Test-Path $o)) { continue }
-        Test-Pinned $o $mbPin.Modified[$rel]
+        Test-Pinned $o $mbPin.Modified[$rel][0]
         Copy-Item (Join-Path $root "third_party\shaders\Mega_Bezel\$($rel -replace '/', '\')") $o -Force
+        Test-Pinned $o $mbPin.Modified[$rel][1]
     }
 
     Assert-NoNeedles $work
