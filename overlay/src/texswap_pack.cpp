@@ -27,6 +27,8 @@ constexpr int kReadTries = 3;
 constexpr ULONGLONG kLowMemoryWaitMs = 1500;
 constexpr uint8_t kMaxLowMemoryDrops = 5;
 
+const char* Plural(uint64_t n) { return n == 1 ? "" : "s"; }
+
 struct Row {
     StreamTexture atlas{};
     Entry entry;
@@ -763,9 +765,9 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
         if (blockRows)
             snprintf(blockNote, sizeof blockNote, ", %u as BC blocks", blockRows);
         if (overScale)
-            snprintf(overNote, sizeof overNote, "; %u textures with art over 8x skipped", overScale);
-        Log("texswap: texture pack %u opened: %zu textures in %zu sizes, up to %ux, %llu MB of art%s%s%s", handle, usable, sizes,
-            maxScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), blockNote, skipped ? "; textures over 1024 skipped" : "", overNote);
+            snprintf(overNote, sizeof overNote, "; %u texture%s with art over 8x skipped", overScale, Plural(overScale));
+        Log("texswap: texture pack %u opened: %zu texture%s in %zu size%s, up to %ux, %llu MB of art%s%s%s", handle, usable, Plural(usable),
+            sizes, Plural(sizes), maxScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), blockNote, skipped ? "; textures over 1024 skipped" : "", overNote);
         return handle;
     } catch (...) {
         return Refuse("out of memory");
@@ -835,10 +837,10 @@ void CloseStreamPack(uint32_t handle)
     }
     const uint64_t decodes = pack->decodes.load();
     if (decodes)
-        Log("texswap: texture pack %u closed after %llu loads, %llu decoded at %.2f ms each", handle,
-            (unsigned long long)pack->loads.load(), (unsigned long long)decodes, double(pack->decodeNs.load()) / double(decodes) / 1e6);
+        Log("texswap: texture pack %u closed after %llu load%s, %llu decoded at %.2f ms each", handle,
+            (unsigned long long)pack->loads.load(), Plural(pack->loads.load()), (unsigned long long)decodes, double(pack->decodeNs.load()) / double(decodes) / 1e6);
     else
-        Log("texswap: texture pack %u closed after %llu loads", handle, (unsigned long long)pack->loads.load());
+        Log("texswap: texture pack %u closed after %llu load%s", handle, (unsigned long long)pack->loads.load(), Plural(pack->loads.load()));
     DropOnWorker(freed, pack);
 }
 
