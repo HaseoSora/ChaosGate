@@ -392,6 +392,23 @@ Entry* Desired(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask
     return FindStreamArt(w, h, f, exact);
 }
 
+void LateKeys(std::vector<Key>* out)
+{
+    out->clear();
+    for (auto& e : g_entries)
+        if (e->enabled && !IsStream(*e))
+            out->push_back(e->key);
+}
+
+void NoteLateFound(uint32_t w, uint32_t h, uint32_t f, const Entry& e, const void* image, long long us)
+{
+    if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
+        Log("texswap: found %ux%u fmt=%u %s=%016llx uploaded before '%s' was registered (id %u, image=%p, read us=%lld); shows at "
+            "the texture's size%s",
+            w, h, f, e.key.match == AlphaMask ? "mask" : "exact", (unsigned long long)e.key.hash, e.name.c_str(), e.id, image, us,
+            e.scale > 1 ? " until the next game start" : "");
+}
+
 uint32_t PromoteScale(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask)
 {
     for (const PromoteKey& p : g_cfg.promote)
