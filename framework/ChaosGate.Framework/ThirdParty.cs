@@ -85,9 +85,15 @@ internal static class ThirdParty
     public static string? Refusal(SignedPlugin p, Func<string, bool> officialName, Func<string, bool> officialDisplayName,
         Func<string, string, Revocation?> revoked) =>
         CheckEntry(p)
-        ?? (officialName(p.InternalName) ? "an official plugin has this name" : null)
-        ?? (officialDisplayName(DisplayName(p)) ? "an official plugin has this display name" : null)
+        ?? NameTaken(p.InternalName, DisplayName(p), officialName, officialDisplayName)
         ?? (revoked(p.InternalName, p.Version) != null ? $"version {p.Version} was revoked" : null);
+
+    /// <summary>Why a third-party plugin's names clash with an official plugin, or null. Install refusal and the conflict hold both use it.</summary>
+    public static string? NameTaken(string internalName, string displayName, Func<string, bool> officialName, Func<string, bool> officialDisplayName) =>
+        officialName(internalName) ? "an official plugin has this name"
+        : officialDisplayName(internalName) ? "an official plugin has a name like this"
+        : officialDisplayName(displayName) ? "an official plugin has this display name"
+        : null;
 
     public static string DisplayName(SignedPlugin p) => p.Name.Length > 0 ? p.Name : p.InternalName;
 
@@ -139,23 +145,42 @@ internal static class ThirdParty
         return Skeleton(Case(t, true), raise: true);
     }
 
-    // An ASCII l beside a capital and no small letter is drawn about as tall as I in Segoe UI.
+    // A run of ASCII l beside a capital and no small letter is drawn about as tall as I in Segoe UI.
+    // A run that is a whole word is judged by the words around it.
     private static string CapitalL(string s)
     {
         if (!s.Contains('l'))
             return s;
         var c = s.ToCharArray();
-        for (var i = 0; i < c.Length; i++)
+        for (var i = 0; i < s.Length;)
         {
             if (s[i] != 'l')
+            {
+                i++;
                 continue;
-            var before = i > 0 && Rune.DecodeLastFromUtf16(s.AsSpan(0, i), out var b, out _) == OperationStatus.Done ? b : new Rune(' ');
-            var after = i + 1 < s.Length && Rune.DecodeFromUtf16(s.AsSpan(i + 1), out var a, out _) == OperationStatus.Done ? a : new Rune(' ');
+            }
+            var end = i;
+            while (end < s.Length && s[end] == 'l')
+                end++;
+            var before = Before(s, i);
+            var after = After(s, end);
+            if (before.Value == ' ' && after.Value == ' ')
+            {
+                before = i > 0 ? Before(s, i - 1) : before;
+                after = end < s.Length ? After(s, end + 1) : after;
+            }
             if ((Capital(before) || Capital(after)) && !Rune.IsLower(before) && !Rune.IsLower(after))
-                c[i] = 'I';
+                c.AsSpan(i, end - i).Fill('I');
+            i = end;
         }
         return new string(c);
     }
+
+    private static Rune Before(string s, int i) =>
+        i > 0 && Rune.DecodeLastFromUtf16(s.AsSpan(0, i), out var r, out _) == OperationStatus.Done ? r : new Rune(' ');
+
+    private static Rune After(string s, int i) =>
+        i < s.Length && Rune.DecodeFromUtf16(s.AsSpan(i), out var r, out _) == OperationStatus.Done ? r : new Rune(' ');
 
     // Mathematical capitals are left out: Segoe UI has no glyph for them.
     private static bool Capital(Rune r) =>
