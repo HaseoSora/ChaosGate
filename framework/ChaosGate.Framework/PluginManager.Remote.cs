@@ -46,7 +46,8 @@ internal static partial class PluginManager
     private const int MaxRemotePlugins = 500;
 
     private sealed record ListFetch(List<RemotePlugin>? Plugins, string? Error, PluginRepo? Repo = null, byte[]? Raw = null, bool Missing = false);
-    private sealed record DownloadResult(SignedPlugin Entry, bool Enable, string? Dir, string? Problem, ThirdPartyOffer? Third = null, string Tree = "");
+    private sealed record DownloadResult(SignedPlugin Entry, bool Enable, string? Dir, string? Problem, ThirdPartyOffer? Third = null, string Tree = "",
+        string? Replaces = null);
 
     private static readonly Dictionary<string, RemotePlugin> RemoteList = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, RemotePlugin> TestingList = new(StringComparer.OrdinalIgnoreCase);
@@ -171,6 +172,7 @@ internal static partial class PluginManager
             TickThirdParty();
             while (Downloaded.TryDequeue(out var d))
                 FinishDownload(d);
+            TickReplace();
         }
         catch (Exception ex)
         {
@@ -419,7 +421,7 @@ internal static partial class PluginManager
     public static void InstallOffer(PluginEntry e, bool enable)
     {
         var offer = e.Offer;
-        if (offer == null || e.Busy)
+        if (offer == null || e.Busy || e.NameConflict)
             return;
         if (e.OfferIsThirdParty)
         {
@@ -457,7 +459,7 @@ internal static partial class PluginManager
     }
 
     // Official entries are checked against their signature, third-party ones against their listed size and SHA-256.
-    private static void Download(PluginEntry e, SignedPlugin entry, bool enable, ThirdPartyOffer? third)
+    private static void Download(PluginEntry e, SignedPlugin entry, bool enable, ThirdPartyOffer? third, string? replaces = null)
     {
         InFlight.Add(entry.InternalName);
         e.InstallError = null;
@@ -495,7 +497,7 @@ internal static partial class PluginManager
                 try { File.Delete(zip); }
                 catch (Exception) { }
             }
-            Downloaded.Enqueue(new DownloadResult(entry, enable, dir, problem, third, tree));
+            Downloaded.Enqueue(new DownloadResult(entry, enable, dir, problem, third, tree, replaces));
         });
     }
 
@@ -533,8 +535,13 @@ internal static partial class PluginManager
                 return;
             }
             // An update that finishes after an uninstall, or after a newer copy arrived, is dropped.
-            if (e.Installed == null ? !d.Enable : e.Installed.ParsedVersion >= m.ParsedVersion)
+            if (d.Replaces == null && (e.Installed == null ? !d.Enable : e.Installed.ParsedVersion >= m.ParsedVersion))
                 return;
+            if (d.Replaces != null && !StillConflicted(d.Replaces))
+            {
+                Host.Log($"{name} {m.Version}: not installed, {d.Replaces} is no longer in conflict");
+                return;
+            }
             if (RevokedBy(m) is { } revoked)
             {
                 e.InstallError = $"Not installed: version {m.Version} was revoked.";
@@ -551,20 +558,23 @@ internal static partial class PluginManager
             // The copy is checked against the signed file list, or the unpacked third-party one, before it replaces anything.
             handedOver = StartCopy(e, m, (cur, ok) =>
             {
-                if (!ok)
-                    return;
-                if (d.Enable)
-                    SetEnabled(cur, true);
                 var shown = $"{m.Name} {m.Version}" + (d.Third != null ? " (third-party)" : "");
-                if (cur.Error == null)
-                    if (fresh)
-                        Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", shown, kind: NotifyKind.Success, key: m.InternalName);
-                    else
-                        Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", shown, kind: NotifyKind.Success, key: m.InternalName);
-                else
+                if (ok && d.Enable)
+                    SetEnabled(cur, true);
+                // A replace shows its toast once the third-party copy is gone.
+                if (d.Replaces != null)
+                    Replaced(d.Replaces, cur, ok, ok && cur.Error == null ? shown : null);
+                if (!ok || d.Replaces != null && cur.Error == null)
+                    return;
+                if (cur.Error != null)
                     Notifications.Add("Plugin update failed", $"{m.Name} {m.Version}: {cur.Error}", NotifyKind.Error);
+                else if (fresh)
+                    Notifications.AddGrouped("installed", "Installed", "{0} plugins installed", shown, kind: NotifyKind.Success, key: m.InternalName);
+                else
+                    Notifications.AddGrouped("updated", "Plugin updated", "{0} plugins updated", shown, kind: NotifyKind.Success, key: m.InternalName);
             }, expectTree: d.Third != null ? d.Tree : d.Entry.TreeSha256, cleanup: d.Dir, releaseInFlight: true,
-                origin: d.Third == null ? d.Entry : null, third: d.Third, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null);
+                origin: d.Third == null ? d.Entry : null, third: d.Third, thirdOrigin: d.Third != null ? ThirdOriginFor(m, d.Third, d.Tree) : null,
+                settingsAside: d.Replaces != null && string.Equals(d.Replaces, name, StringComparison.OrdinalIgnoreCase));
         }
         finally
         {
@@ -573,6 +583,8 @@ internal static partial class PluginManager
                 InFlight.Remove(name);
                 if (d.Dir != null)
                     Discard(name, d.Dir);
+                if (d.Replaces != null)
+                    Replaced(d.Replaces, e, false);
             }
         }
     }

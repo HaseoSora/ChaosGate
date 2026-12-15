@@ -246,6 +246,8 @@ internal sealed class PluginEntry
     public bool InstalledOfficial, AvailableOfficial, InstalledTesting;
     // "Third-party: repo" and the repo's host while the installed files are the ones a third-party repository sent.
     public string? InstalledThirdParty, InstalledThirdPartyRepo;
+    // A third-party copy whose name an official list now uses; held, and never updated until the player replaces or uninstalls it.
+    public bool NameConflict;
     // Both list entries for this plugin while the GitHub source is on; Remote is the one offered.
     public RemotePlugin? StableRemote, TestingRemote;
     public string NotifiedRemote = "", TriedRemote = "";
@@ -303,8 +305,8 @@ internal sealed class PluginEntry
         var remote = signed ?? third;
         var newest = Pick(_available, remote, _ => true);
         var offer = Pick(_available, remote, m => PluginManager.Offerable(this, m));
-        var update = _installed != null && offer != null && offer.ParsedVersion > _installed.ParsedVersion;
-        var blocked = _installed != null && !update && newest != null && newest.ParsedVersion > _installed.ParsedVersion;
+        var update = !NameConflict && _installed != null && offer != null && offer.ParsedVersion > _installed.ParsedVersion;
+        var blocked = !NameConflict && _installed != null && !update && newest != null && newest.ParsedVersion > _installed.ParsedVersion;
         return new OfferState(offer, newest, offer != null && ReferenceEquals(offer, signed), offer != null && ReferenceEquals(offer, third), update, blocked);
     }
 
@@ -592,7 +594,7 @@ internal static partial class PluginManager
         var from = e.Installed?.Version ?? "none";
         var to = e.Available!.Version;
         Host.Log($"auto-updating {e.InternalName} {from} -> {to}");
-        if (Install(e, null, (cur, ok) => AutoUpdated(cur, ok, from, to), trackSource: true))
+        if (Install(e, null, (cur, ok) => { if (ok || !CopyCancelled) AutoUpdated(cur, ok, from, to); }, trackSource: true))
             return;
         e.TriedAvailableHash = Hash(e.Available);
         AutoUpdated(e, false, from, to);
