@@ -209,7 +209,8 @@ FirstCompileThreads::FirstCompileThreads()
     held_ = true;
     const DWORD cores = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     if (EnvSet(L"RAYON_NUM_THREADS") || EnvSet(L"RAYON_RS_NUM_CPUS")) {
-        Log("post filter: librashader threads left to the RAYON_NUM_THREADS already set");
+        Log("post filter: librashader threads left to the %s already set",
+            EnvSet(L"RAYON_NUM_THREADS") ? "RAYON_NUM_THREADS" : "RAYON_RS_NUM_CPUS");
         return;
     }
     const DWORD n = cores / 2 > 0 ? cores / 2 : 1;
