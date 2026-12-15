@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 22;
+constexpr uint32_t kApiVersion = 23;
 #else
-constexpr uint32_t kApiVersion = 21;
+constexpr uint32_t kApiVersion = 22;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -262,6 +262,12 @@ struct NativeApi {
     // layer 1 inside a HUD window, is the HUD foreground above them.
     uint8_t (*crtState)(CrtState* out, uint32_t size);
     void (*uiSetWindowLayer)(int32_t layer);
+
+    // v22: code caves (codewrite.h), executable blocks near the client image reached by a jmp from a code patch. caveAt
+    // gives the address to build for; caveWrite writes the block once (0 done or already the same bytes, 1 other bytes
+    // there, 2 VirtualProtect failed, 3 refused). Blocks are never freed or rewritten.
+    uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh);
+    uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
 };
 
 // Filled in by the framework's Initialize.

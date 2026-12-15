@@ -126,12 +126,13 @@ public sealed partial class PluginContext
         Manifest = manifest;
         Log = new PluginLog(manifest.InternalName);
         ConfigDirectory = Path.Combine(Host.HomeDir, "pluginConfigs", manifest.InternalName);
+        Memory = new GameMemory(manifest.InternalName);
     }
 
     public PluginManifest Manifest { get; }
     public PluginLog Log { get; }
     public GameInfo Game { get; } = new();
-    public GameMemory Memory { get; } = new();
+    public GameMemory Memory { get; }
     public string ConfigDirectory { get; }
 
     /// <summary>Raised on the window thread for every message before the game sees it.</summary>

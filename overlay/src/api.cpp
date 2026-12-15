@@ -561,6 +561,7 @@ const NativeApi kTable = {
     TexStreamOpen, TexStreamClose,
     RootMode, RootArmEx, codewrite::Swap,
     CrtState_, UiSetWindowLayer,
+    codewrite::CaveAt, codewrite::CaveWrite,
 };
 
 } // namespace

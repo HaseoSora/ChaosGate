@@ -26,6 +26,24 @@ uint8_t ReadUnpatched(uint64_t at, uint32_t len, uint8_t* out);
 // Pointer store into a read-only data slot such as an import address.
 bool WritePointer(void** slot, void* value);
 
+// Code caves (api.h caveAt/caveWrite): blocks of one executable arena within +-2 GB of the whole client image, so a 5-byte
+// jmp from a code patch reaches them and rel32 from them reaches the image. A block is written once and never freed or
+// rewritten, because a thread may still run in it after the jump to it is gone.
+constexpr uint32_t kCaveArena = 0x10000;
+constexpr uint32_t kCaveMax = 4096;
+constexpr uint32_t kCaveKeyMax = 63;
+// Address of the key's block when one of this capacity exists and fresh is 0, else of the next free block. 0 when the key
+// or capacity is out of range, the arena is full, or no memory near the image could be had.
+uint64_t CaveAt(const char* key, uint32_t capacity, uint8_t fresh);
+// Writes len bytes (the rest of the block int3) at the address CaveAt gave for key. kDone when written, or when the key's
+// block at address already holds exactly these bytes; kMismatch when it holds others; kRefused when address is neither the
+// key's block nor the next free one, or the sizes are out of range; kProtectFailed when the page could not be written.
+uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
+#ifdef CG_TEST
+// Base of the arena, 0 before the first CaveAt.
+uint64_t TestCaveArena();
+#endif
+
 #ifdef CG_TEST
 // Gives trap bytes their own lock, so the race test's control can see what the shared lock prevents.
 void TestSplitLock(bool on);
