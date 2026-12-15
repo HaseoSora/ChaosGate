@@ -176,6 +176,10 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<NativeCrtState*, uint, byte> CrtState;
     public delegate* unmanaged<NativePostFilter*, uint, void> PostFilterSet;
     public delegate* unmanaged<byte> PostFilterStatus;
+
+    // Take the overlay's code-write lock.
+    public delegate* unmanaged<byte*, uint, byte, uint*, ulong> CaveAt;
+    public delegate* unmanaged<byte*, ulong, uint, byte*, uint, byte> CaveWrite;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -251,9 +255,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 22;
+    public const uint ApiVersion = 24;
 #else
-    public const uint ApiVersion = 21;
+    public const uint ApiVersion = 23;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;

@@ -99,11 +99,15 @@ public sealed unsafe partial class GameMemory
     private static GameMemory? _live;
     private static long _lastMaintain;
 
-    internal GameMemory()
+    internal GameMemory(string owner = "")
     {
+        _owner = owner;
         ImageBaseValue = (nint)Native.Api->ImageBase();
         _live = this;
     }
+
+    // Plugin name; prefixes the plugin's code cave keys.
+    private readonly string _owner;
 
     /// <summary>Runtime base of the client exe.</summary>
     public nint ImageBase => ImageBaseValue;
