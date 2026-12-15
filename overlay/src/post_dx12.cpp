@@ -3,8 +3,12 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "dx12.h"
@@ -12,6 +16,7 @@
 #include "perf.h"
 #include "post.h"
 #include "post_dxbc.h"
+#include "post_preset.h"
 
 namespace cg::post::dx12 {
 namespace {
@@ -19,6 +24,47 @@ namespace {
 constexpr int kMaxRing = 8;
 constexpr UINT kQueries = 3;
 constexpr DXGI_FORMAT kGridFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+// Preset input and output, as on Vulkan.
+constexpr DXGI_FORMAT kPresetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+// A librashader chain built on a worker thread, with its LUT uploads recorded into list.
+struct PresetJob {
+    uint32_t gen = 0;
+    std::string path, library, why;
+    ID3D12Device* device = nullptr;
+    const preset::Lib* lib = nullptr;
+    libra_d3d12_filter_chain_t chain = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    std::atomic<bool> done{false};
+    std::thread thread;
+};
+
+struct PresetImage {
+    ID3D12Resource* res = nullptr;
+    UINT w = 0, h = 0;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+};
+
+struct Preset {
+    std::unique_ptr<PresetJob> job;
+    const preset::Lib* lib = nullptr;
+    libra_d3d12_filter_chain_t chain = nullptr;
+    uint32_t gen = 0, paramGen = 0;
+    // The chain's LUT uploads until the fence passes uploadValue.
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    UINT64 uploadValue = 0;
+    ID3D12PipelineState* resize = nullptr;
+    ID3D12PipelineState* show = nullptr;
+    ID3D12DescriptorHeap* rtvHeap = nullptr;
+    PresetImage src, dst;
+    bool dstSrv = false;
+    D3D12_CPU_DESCRIPTOR_HANDLE dstSrvCpu{};
+    D3D12_GPU_DESCRIPTOR_HANDLE dstSrvGpu{};
+    uint64_t frames = 0;
+};
 
 struct State {
     ID3D12Device* device = nullptr;
@@ -52,6 +98,7 @@ struct State {
     double nsPerTick = 0;
     bool timingTried = false;
     bool timed[kMaxRing] = {};
+    std::unique_ptr<Preset> preset;
 };
 State g;
 
@@ -81,8 +128,11 @@ void ReleaseCopy()
     g.copyState = D3D12_RESOURCE_STATE_COMMON;
 }
 
+void ReleasePreset();
+
 void ReleaseAll()
 {
+    ReleasePreset();
     ReleaseCopy();
     SafeRelease(g.grid);
     if (g.srv)
@@ -423,15 +473,374 @@ bool CopyPicture(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resourc
     return true;
 }
 
+// ---------------------------------------------------------------- presets (post_preset.h)
+
+void RunJob(PresetJob* j)
+{
+    std::string why;
+    j->lib = preset::Load(j->library, &why);
+    libra_shader_preset_t pre = nullptr;
+    if (j->lib && preset::Parse(*j->lib, j->path, &pre, &why)) {
+        if (FAILED(j->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&j->alloc))) ||
+            FAILED(j->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, j->alloc, nullptr, IID_PPV_ARGS(&j->list)))) {
+            why = "A command list for the preset could not be made.";
+        } else {
+            filter_chain_d3d12_opt_t o{};
+            o.version = j->lib->api;
+            o.force_hlsl_pipeline = !j->lib->dxil;
+            o.frames_in_flight = kMaxRing;
+            const ULONGLONG t0 = GetTickCount64();
+            if (preset::Ok(*j->lib, j->lib->dxCreate(&pre, j->device, j->list, &o, &j->chain), &why)) {
+                if (FAILED(j->list->Close())) {
+                    j->lib->dxFree(&j->chain);
+                    why = "The preset's command list could not be closed.";
+                } else
+                    Log("post filter: preset compiled for DX12 (%s) in %llu ms", j->lib->dxil ? "DXIL" : "HLSL", GetTickCount64() - t0);
+            }
+        }
+        if (pre)
+            j->lib->presetFree(&pre);
+    }
+    if (!j->chain)
+        j->why = why;
+    j->done.store(true, std::memory_order_release);
+}
+
+// The job's chain is never used: its upload was not executed.
+void DiscardJob(PresetJob& j)
+{
+    if (j.chain)
+        j.lib->dxFree(&j.chain);
+    SafeRelease(j.list);
+    SafeRelease(j.alloc);
+}
+
+bool UploadDone(Preset& p) { return !p.list || (p.fence && p.uploadValue && p.fence->GetCompletedValue() >= p.uploadValue); }
+
+// The GPU is done with the chain.
+void DropChain(Preset& p)
+{
+    if (p.list && p.uploadValue && p.fence)
+        for (int i = 0; i < 200 && p.fence->GetCompletedValue() < p.uploadValue; i++)
+            Sleep(10);
+    if (p.chain)
+        p.lib->dxFree(&p.chain);
+    SafeRelease(p.list);
+    SafeRelease(p.alloc);
+    p.uploadValue = 0;
+}
+
+void DropImages(Preset& p)
+{
+    SafeRelease(p.src.res);
+    SafeRelease(p.dst.res);
+    p.src = p.dst = PresetImage{};
+}
+
+// Device or swapchain teardown: all overlay GPU work is done.
+void ReleasePreset()
+{
+    if (!g.preset)
+        return;
+    Preset& p = *g.preset;
+    if (p.job) {
+        if (!p.job->done.load(std::memory_order_acquire))
+            Log("post filter: waiting for the preset compile before its device goes");
+        p.job->thread.join();
+        DiscardJob(*p.job);
+        p.job.reset();
+    }
+    DropChain(p);
+    DropImages(p);
+    if (p.dstSrv)
+        cg::dx12::SrvFree(p.dstSrvCpu);
+    SafeRelease(p.fence);
+    SafeRelease(p.rtvHeap);
+    SafeRelease(p.resize);
+    SafeRelease(p.show);
+    g.preset.reset();
+}
+
+// The filter is off or another kind: the chain and images go once the GPU is done with them.
+void DropPresetWork(const Target& t)
+{
+    Preset& p = *g.preset;
+    if (p.job && p.job->done.load(std::memory_order_acquire)) {
+        p.job->thread.join();
+        DiscardJob(*p.job);
+        p.job.reset();
+    }
+    if ((p.chain || p.src.res) && t.waitIdle(1000)) {
+        DropChain(p);
+        DropImages(p);
+    }
+}
+
+void Start(Preset& p, const Target& t, const preset::Request& req)
+{
+    auto j = std::make_unique<PresetJob>();
+    j->gen = req.gen;
+    j->path = req.path;
+    j->library = req.library;
+    j->device = t.device;
+    preset::Report(req.gen, preset::kLoading, "Loading the preset.");
+    try {
+        j->thread = std::thread(RunJob, j.get());
+    } catch (...) {
+        preset::Report(req.gen, preset::kFailed, "No thread for the preset compile.");
+        return;
+    }
+    p.job = std::move(j);
+}
+
+// The chain for the current request once its uploads have finished, else false (building or failed).
+bool ReadyChain(const Target& t)
+{
+    if (!g.preset)
+        g.preset = std::make_unique<Preset>();
+    Preset& p = *g.preset;
+    const preset::Request& req = preset::Current();
+    if (p.job && p.job->done.load(std::memory_order_acquire)) {
+        PresetJob& j = *p.job;
+        j.thread.join();
+        if (j.chain && j.gen == req.gen && !p.chain) {
+            p.chain = j.chain;
+            p.lib = j.lib;
+            p.gen = j.gen;
+            p.paramGen = req.paramGen - 1;
+            p.alloc = j.alloc;
+            p.list = j.list;
+            j.chain = nullptr;
+            j.alloc = nullptr;
+            j.list = nullptr;
+        } else if (!j.chain)
+            preset::Report(j.gen, preset::kFailed, j.why.c_str());
+        DiscardJob(j);
+        p.job.reset();
+    }
+    if (p.chain && p.gen != req.gen) {
+        if (!t.waitIdle(1000))
+            return false;
+        DropChain(p);
+    }
+    if (!p.chain) {
+        if (!p.job && preset::State() != preset::kFailed)
+            Start(p, t, req);
+        return false;
+    }
+    if (p.list) {
+        if (!p.uploadValue) {
+            if (!p.fence && FAILED(t.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&p.fence)))) {
+                p.fence = nullptr;
+                preset::Report(p.gen, preset::kFailed, "The preset's textures could not be uploaded.");
+                DropChain(p);
+                return false;
+            }
+            ID3D12CommandList* lists[] = {p.list};
+            t.queue->ExecuteCommandLists(1, lists);
+            p.uploadValue = p.fence->GetCompletedValue() + 1;
+            t.queue->Signal(p.fence, p.uploadValue);
+            return false;
+        }
+        if (!UploadDone(p))
+            return false;
+        SafeRelease(p.list);
+        SafeRelease(p.alloc);
+        p.uploadValue = 0;
+        preset::Report(p.gen, preset::kReady, nullptr);
+    }
+    if (p.paramGen != req.paramGen) {
+        p.paramGen = req.paramGen;
+        preset::ApplyParams(*p.lib, &p.chain, p.lib->dxSetParam, req);
+    }
+    return true;
+}
+
+bool EnsureImage(const Target& t, PresetImage& img, UINT w, UINT h)
+{
+    if (img.res && img.w == w && img.h == h)
+        return true;
+    if (img.res) {
+        if (!t.waitIdle(1000))
+            return false;
+        SafeRelease(img.res);
+    }
+    img.w = w;
+    img.h = h;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = w;
+    d.Height = h;
+    d.DepthOrArraySize = 1;
+    d.MipLevels = 1;
+    d.Format = kPresetFormat;
+    d.SampleDesc.Count = 1;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    img.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if (FAILED(g.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, img.state, nullptr, IID_PPV_ARGS(&img.res)))) {
+        img = PresetImage{};
+        return false;
+    }
+    return true;
+}
+
+void Move(ID3D12GraphicsCommandList* list, PresetImage& img, D3D12_RESOURCE_STATES to)
+{
+    if (img.state == to)
+        return;
+    const D3D12_RESOURCE_BARRIER b = Transition(img.res, img.state, to);
+    list->ResourceBarrier(1, &b);
+    img.state = to;
+}
+
+// Resize the picture into the chain's input, run the chain into its output, and draw that over the output area.
+void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE rtv, int slot,
+                  const Plan& plan)
+{
+    if (!ReadyChain(t))
+        return;
+    Preset& p = *g.preset;
+    if (!p.resize) {
+        p.resize = MakePipeline(kPostResizePs, sizeof(kPostResizePs), false, kPresetFormat);
+        p.show = MakePipeline(kPostShowPs, sizeof(kPostShowPs), false, t.rtvFormat);
+        D3D12_DESCRIPTOR_HEAP_DESC rd{};
+        rd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        rd.NumDescriptors = 1;
+        if (!p.resize || !p.show || FAILED(g.device->CreateDescriptorHeap(&rd, IID_PPV_ARGS(&p.rtvHeap))) ||
+            !(p.dstSrv = cg::dx12::SrvAlloc(&p.dstSrvCpu, &p.dstSrvGpu, false))) {
+            Fail("its preset objects could not be made");
+            return;
+        }
+    }
+    const UINT outW = (UINT)plan.pw, outH = (UINT)plan.ph;
+    const bool resized = p.src.res && p.dst.res && (p.src.w != plan.gridW || p.src.h != plan.gridH || p.dst.w != outW || p.dst.h != outH);
+    // The chain remakes its own targets when a size changes; earlier lists finish with them first.
+    if (resized && !t.waitIdle(1000))
+        return;
+    const bool newDst = !p.dst.res || p.dst.w != outW || p.dst.h != outH;
+    if (!EnsureImage(t, p.src, plan.gridW, plan.gridH) || !EnsureImage(t, p.dst, outW, outH)) {
+        Fail("its preset images could not be made");
+        return;
+    }
+    if (newDst) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = kPresetFormat;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        g.device->CreateShaderResourceView(p.dst.res, &v, p.dstSrvCpu);
+    }
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const bool direct = !(bd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && bd.Format == g.copyFormat &&
+                        (g.bbSrv[slot] || (g.bbSrv[slot] = cg::dx12::SrvAlloc(&g.bbSrvCpu[slot], &g.bbSrvGpu[slot], false)));
+    if (!direct && !EnsureCopy(t))
+        return;
+    const bool timing = g.queries != nullptr;
+    const UINT q = (UINT)slot * kQueries;
+    if (timing)
+        list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q);
+    if (!direct && !CopyPicture(t, list, bb, plan)) {
+        if (timing)
+            list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, 1, g.readback, (UINT64)q * sizeof(uint64_t));
+        return;
+    }
+    Constants c;
+    Fill(c, plan, t.width, t.height);
+    list->SetGraphicsRootSignature(g.root);
+    list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
+    list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (direct) {
+        // The slot's earlier list has finished, so its view can be rewritten.
+        D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+        v.Format = g.copyFormat;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2D.MipLevels = 1;
+        g.device->CreateShaderResourceView(bb, &v, g.bbSrvCpu[slot]);
+        const D3D12_RESOURCE_BARRIER b = Transition(bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+    }
+    list->SetGraphicsRootDescriptorTable(1, direct ? g.bbSrvGpu[slot] : g.srvGpu);
+    Move(list, p.src, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const D3D12_CPU_DESCRIPTOR_HANDLE srtv = p.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    g.device->CreateRenderTargetView(p.src.res, nullptr, srtv);
+    list->SetPipelineState(p.resize);
+    const D3D12_VIEWPORT gvp{0.0f, 0.0f, (float)p.src.w, (float)p.src.h, 0.0f, 1.0f};
+    list->RSSetViewports(1, &gvp);
+    const D3D12_RECT gsc{0, 0, (LONG)p.src.w, (LONG)p.src.h};
+    list->RSSetScissorRects(1, &gsc);
+    list->OMSetRenderTargets(1, &srtv, FALSE, nullptr);
+    list->DrawInstanced(3, 1, 0, 0);
+    if (direct) {
+        const D3D12_RESOURCE_BARRIER b = Transition(bb, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+    }
+    Move(list, p.src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (timing)
+        list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
+
+    Move(list, p.dst, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    libra_image_d3d12_t in{};
+    in.image_type = LIBRA_D3D12_IMAGE_TYPE_RESOURCE;
+    in.handle.resource = p.src.res;
+    libra_image_d3d12_t out{};
+    out.image_type = LIBRA_D3D12_IMAGE_TYPE_RESOURCE;
+    out.handle.resource = p.dst.res;
+    const frame_d3d12_opt_t opt = preset::DxFrameOptions(*p.lib, plan.sh > 0 ? plan.sw / plan.sh : 0.0f);
+    std::string why;
+    const bool ran = preset::Ok(*p.lib, p.lib->dxFrame(&p.chain, list, (size_t)p.frames, in, out, nullptr, nullptr, &opt), &why);
+    // The chain binds its own heaps and root signature.
+    list->SetDescriptorHeaps(1, &t.srvHeap);
+    if (!ran) {
+        preset::Report(p.gen, preset::kFailed, why.c_str());
+        Move(list, p.dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        if (timing)
+            list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, g.readback, (UINT64)q * sizeof(uint64_t));
+        return;
+    }
+    p.frames++;
+    Move(list, p.dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+    list->SetGraphicsRootSignature(g.root);
+    list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
+    list->SetGraphicsRootDescriptorTable(1, p.dstSrvGpu);
+    list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->SetPipelineState(p.show);
+    const LONG W = (LONG)t.width, H = (LONG)t.height;
+    const D3D12_RECT sc{std::clamp((LONG)plan.px, 0L, W), std::clamp((LONG)plan.py, 0L, H), std::clamp((LONG)(plan.px + plan.pw), 0L, W),
+                        std::clamp((LONG)(plan.py + plan.ph), 0L, H)};
+    const D3D12_VIEWPORT vp{(float)sc.left, (float)sc.top, (float)(sc.right - sc.left), (float)(sc.bottom - sc.top), 0.0f, 1.0f};
+    list->RSSetViewports(1, &vp);
+    list->RSSetScissorRects(1, &sc);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    list->DrawInstanced(3, 1, 0, 0);
+    if (timing) {
+        list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 2);
+        list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, kQueries, g.readback, (UINT64)q * sizeof(uint64_t));
+        g.timed[slot] = true;
+    }
+}
+
 } // namespace
 
 void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE rtv, int slot)
 {
     const Plan& plan = post::Current();
+    if (g.preset && !(plan.active && plan.kind == kPreset) && (g.preset->chain || g.preset->job || g.preset->src.res))
+        DropPresetWork(t);
     if (!plan.active || slot < 0 || slot >= kMaxRing)
         return;
     if (!Ensure(t))
         return;
+    if (plan.kind == kPreset) {
+        RecordPreset(t, list, bb, rtv, slot, plan);
+        return;
+    }
     bool direct = false;
     if (plan.kind == kLottes) {
         const D3D12_RESOURCE_DESC bd = bb->GetDesc();

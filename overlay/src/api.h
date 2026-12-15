@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 24;
+constexpr uint32_t kApiVersion = 25;
 #else
-constexpr uint32_t kApiVersion = 23;
+constexpr uint32_t kApiVersion = 24;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -42,10 +42,17 @@ struct CrtState {
     float controls[14];
     Vec2 picturePos, pictureSize;
 };
-// Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast; resolution 0 512x448, 1 1024x896, 2 the picture's own size.
+// Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast, 3 a .slangp preset; resolution 0 512x448,
+// 1 1024x896, 2 the picture's own size. A 40-byte struct (API level 17) stops after saturation. For kind 3: the preset's
+// path, the librashader folder (empty: <app>\librashader) and parameter overrides "name=value;..." (UTF-8, copied during
+// the call), and the area it draws: 0 the picture, 1 the whole window.
 struct PostFilterParams {
     uint32_t kind, resolution;
     float thickness, scanline, mask, curvature, sharpness, corners, gain, saturation;
+    const char* preset;
+    const char* library;
+    uint32_t area, reserved;
+    const char* params;
 };
 
 struct StyleParams {
@@ -275,6 +282,10 @@ struct NativeApi {
     // 2 VirtualProtect failed, 3 refused, 4 written but the page stayed writable (do not use). Blocks are never freed.
     uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason);
     uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
+
+    // The preset's state, 0 idle, 1 loading, 2 ready, 3 failed, with the line to show in out (empty when none).
+    // postFilterStatus is 6 while it is prepared.
+    uint8_t (*postFilterMessage)(char* out, uint32_t size);
 };
 
 // Filled in by the framework's Initialize.

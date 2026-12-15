@@ -10,6 +10,7 @@
 
 #include "crt.h"
 #include "log.h"
+#include "post_preset.h"
 
 namespace cg::post {
 namespace {
@@ -31,7 +32,10 @@ char g_why[96] = "";
 
 float Clamp(float v, float lo, float hi, float def) { return std::isfinite(v) ? std::clamp(v, lo, hi) : def; }
 
-const char* KindName(uint32_t k) { return k == kScanlines ? "scanlines" : k == kLottes ? "CRT Lottes Fast" : "off"; }
+const char* KindName(uint32_t k)
+{
+    return k == kScanlines ? "scanlines" : k == kLottes ? "CRT Lottes Fast" : k == kPreset ? "preset" : "off";
+}
 
 // One line per change of what the filter does, at most one a second; a later change is logged once the second has passed.
 void LogStatus()
@@ -50,7 +54,13 @@ void LogStatus()
     case kStatusGameFilter: Log("post filter: %s waits, the game's CRT filter is on", KindName(g_req.kind)); break;
     case kStatusUnsupported: Log("post filter: %s requested, not available on this renderer (%s)", KindName(g_req.kind), g_why); break;
     case kStatusGameUnknown: Log("post filter: %s waits, the game's CRT setting cannot be read", KindName(g_req.kind)); break;
-    default: Log("post filter: %s requested, off after a renderer error (%s)", KindName(g_req.kind), g_why); break;
+    case kStatusPreparing: Log("post filter: preset %s is being prepared", preset::Current().path.c_str()); break;
+    default:
+        if (g_req.kind == kPreset && !g_failed)
+            Log("post filter: preset off until another preset is chosen");
+        else
+            Log("post filter: %s requested, off after a renderer error (%s)", KindName(g_req.kind), g_why);
+        break;
     }
 }
 
@@ -95,11 +105,12 @@ void TestSteps()
 
 } // namespace
 
-void Set(const Params& in)
+void Set(const Params& in, const char* presetPath, const char* library, const char* params)
 {
     Params p{};
-    p.kind = in.kind <= kLottes ? in.kind : kOff;
+    p.kind = in.kind <= kPreset ? in.kind : kOff;
     p.resolution = in.resolution <= 2 ? in.resolution : 0;
+    p.area = in.area <= 1 ? in.area : 0;
     p.thickness = Clamp(in.thickness, 0.0f, 1.0f, 0.35f);
     p.scanline = Clamp(in.scanline, 0.0f, 1.0f, 0.5f);
     p.mask = Clamp(in.mask, 0.0f, 1.0f, 0.5f);
@@ -112,12 +123,16 @@ void Set(const Params& in)
         g_failed = g_unsupported = false;
         g_generation++;
     }
+    if (p.kind == kPreset)
+        preset::SetRequest(presetPath, library, params, g_req.kind != kPreset);
     g_req = p;
 }
 
 Params Requested() { return g_req; }
 
 uint8_t Status() { return g_status; }
+
+uint8_t PresetMessage(char* out, uint32_t size) { return preset::Message(out, size); }
 
 void Build(const FrameFacts& f)
 {
@@ -146,10 +161,15 @@ void Build(const FrameFacts& f)
         g_status = kStatusUnsupported;
     else if (g_failed)
         g_status = kStatusFailed;
+    else if (g_req.kind == kPreset && preset::State() == preset::kFailed)
+        g_status = kStatusFailed;
+    else if (g_req.kind == kPreset && preset::State() != preset::kReady)
+        g_status = kStatusPreparing;
     else
         g_status = kStatusRunning;
     LogStatus();
-    if (g_status != kStatusRunning || f.width == 0 || f.height == 0)
+    // While a preset is prepared the backend runs to build it, and leaves the frame alone.
+    if ((g_status != kStatusRunning && g_status != kStatusPreparing) || f.width == 0 || f.height == 0)
         return;
     float x, y, w, h;
     crt::Picture(g_aspect, (float)f.width, (float)f.height, &x, &y, &w, &h);
@@ -162,7 +182,7 @@ void Build(const FrameFacts& f)
     g_plan.kind = g_req.kind;
     g_plan.srgb = f.srgb;
     g_plan.p = g_req;
-    if (g_req.kind == kLottes) {
+    if (g_req.kind == kLottes || g_req.kind == kPreset) {
         // The CRT passes draw into a whole-pixel picture, like the client's fitted output.
         const float x0 = std::round(x), y0 = std::round(y);
         w = std::max(1.0f, std::round(x + w) - x0);
@@ -183,6 +203,11 @@ void Build(const FrameFacts& f)
             g_plan.sw = w;
             g_plan.sh = h;
         }
+    }
+    if (g_req.kind == kPreset && g_req.area == 1) {
+        x = y = 0;
+        w = (float)f.width;
+        h = (float)f.height;
     }
     g_plan.px = x;
     g_plan.py = y;
@@ -253,7 +278,13 @@ void Describe(char* out, unsigned size)
     switch (g_status) {
     case kStatusOff: snprintf(out, size, "off"); break;
     case kStatusRunning:
-        if (g_plan.kind == kLottes)
+    case kStatusPreparing:
+        if (g_plan.kind == kPreset) {
+            const std::string& path = preset::Current().path;
+            const size_t slash = path.find_last_of("\\/");
+            snprintf(out, size, "preset %s%s, %ux%u input, output %.0fx%.0f", path.c_str() + (slash == std::string::npos ? 0 : slash + 1),
+                     g_status == kStatusPreparing ? " (preparing)" : "", g_plan.gridW, g_plan.gridH, g_plan.pw, g_plan.ph);
+        } else if (g_plan.kind == kLottes)
             snprintf(out, size, "%s, %ux%u grid, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.gridW, g_plan.gridH, g_plan.pw, g_plan.ph);
         else
             snprintf(out, size, "%s, picture %.0fx%.0f", KindName(g_plan.kind), g_plan.pw, g_plan.ph);
@@ -261,7 +292,14 @@ void Describe(char* out, unsigned size)
     case kStatusGameFilter: snprintf(out, size, "waiting (the game's CRT filter is on)"); break;
     case kStatusUnsupported: snprintf(out, size, "not available on this renderer (%s)", g_why); break;
     case kStatusGameUnknown: snprintf(out, size, "off (the game's CRT setting cannot be read)"); break;
-    default: snprintf(out, size, "off (%s)", g_why); break;
+    default:
+        if (g_req.kind == kPreset && !g_failed) {
+            char line[256];
+            preset::Message(line, sizeof(line));
+            snprintf(out, size, "off (%s)", line);
+        } else
+            snprintf(out, size, "off (%s)", g_why);
+        break;
     }
 }
 

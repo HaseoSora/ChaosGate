@@ -13,6 +13,7 @@ struct Target {
     UINT width, height;
     int ring; // overlay command lists in flight
     bool (*waitIdle)(DWORD ms);
+    ID3D12DescriptorHeap* srvHeap; // the overlay's, bound again after a preset chain bound its own
 };
 
 // After the overlay's draws: back buffer in RENDER_TARGET, bound as rtv, the overlay's SRV heap set. Leaves both so.

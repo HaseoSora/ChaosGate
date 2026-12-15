@@ -180,13 +180,18 @@ internal unsafe struct NativeApi
     // Take the overlay's code-write lock.
     public delegate* unmanaged<byte*, uint, byte, uint*, ulong> CaveAt;
     public delegate* unmanaged<byte*, ulong, uint, byte*, uint, byte> CaveWrite;
+
+    public delegate* unmanaged<byte*, uint, byte> PostFilterMessage;
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct NativePostFilter
+internal unsafe struct NativePostFilter
 {
     public uint Kind, Resolution;
     public float Thickness, Scanline, Mask, Curvature, Sharpness, Corners, Gain, Saturation;
+    public byte* Preset, Library;
+    public uint Area, Reserved;
+    public byte* Params;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -255,9 +260,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 24;
+    public const uint ApiVersion = 25;
 #else
-    public const uint ApiVersion = 23;
+    public const uint ApiVersion = 24;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;
