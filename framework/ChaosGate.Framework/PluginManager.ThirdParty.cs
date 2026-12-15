@@ -182,10 +182,10 @@ internal static partial class PluginManager
     private static bool OfficialNamesKnown =>
         !OfficialCheckRunning && (_remoteChecked || Lists.Repo != null && (!RemoteActive || _officialFailed));
 
-    // Display holds ThirdParty.Fold forms.
+    // Display holds ThirdParty.Keys.
     private sealed record OfficialNameSets(HashSet<string> Names, HashSet<string> Display)
     {
-        public bool IsDisplay(string name) => Display.Contains(ThirdParty.Fold(name));
+        public bool IsDisplay(string name) => ThirdParty.Keys(name).Any(Display.Contains);
     }
 
     // Internal and display names of every official plugin this session knows, read or cached.
@@ -196,9 +196,9 @@ internal static partial class PluginManager
         void Add(SignedPlugin p)
         {
             names.Add(p.InternalName);
-            display.Add(ThirdParty.Fold(p.InternalName));
+            display.UnionWith(ThirdParty.Keys(p.InternalName));
             if (p.Name.Length > 0)
-                display.Add(ThirdParty.Fold(p.Name));
+                display.UnionWith(ThirdParty.Keys(p.Name));
         }
         foreach (var p in RemoteList.Values.Concat(TestingList.Values))
             Add(p.Entry);
@@ -207,7 +207,7 @@ internal static partial class PluginManager
         foreach (var p in (Lists.Repo?.Plugins ?? new()).Concat(TestingLists.Repo?.Plugins ?? new()))
             Add(p);
         names.UnionWith(StableNames);
-        display.UnionWith(StableNames.Select(ThirdParty.Fold));
+        display.UnionWith(StableNames.SelectMany(ThirdParty.Keys));
         return new OfficialNameSets(names, display);
     }
 
