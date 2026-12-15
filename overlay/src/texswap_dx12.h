@@ -10,8 +10,9 @@ using ExecuteFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12Comm
 
 // Patches the copy, view and resource-creation entries through the vtables of a device made for that purpose.
 bool Install(ID3D12Device* dev);
-// Runs ahead of the game's ExecuteCommandLists: executes the layer's queued writes first on the same queue.
-void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig);
+// Runs ahead of the game's ExecuteCommandLists: executes the layer's queued writes first on the same queue, then takes
+// the texture states the game's lists leave.
+void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig, UINT n, ID3D12CommandList* const* lists);
 // TexSwapState for DX12 mode: Unavailable until the hooks are in.
 int32_t ApiState();
 // The game's device was removed or replaced: releases every layer object on it, so the game can create a new device.

@@ -1177,6 +1177,8 @@ internal static unsafe partial class Installer
         {
             state.HotReload = hotReload;
             PluginManager.SaveState();
+            if (hotReload)
+                PluginManager.MarkFilesChanged();
         }
         var notify = S.Notifications;
         if (Ui.Checkbox("Notifications", ref notify))

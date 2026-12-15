@@ -323,6 +323,9 @@ internal static partial class PluginManager
     private static readonly List<FileSystemWatcher> Watchers = new();
     private static long _dirtySince;
 
+    // Files changed while hot reload was off are picked up by the next scan.
+    public static void MarkFilesChanged() => Interlocked.Exchange(ref _dirtySince, Environment.TickCount64);
+
     public static readonly Dictionary<string, PluginEntry> Entries = new(StringComparer.OrdinalIgnoreCase);
     public static volatile PluginEntry[] Active = Array.Empty<PluginEntry>();
     public static PluginState State = new();

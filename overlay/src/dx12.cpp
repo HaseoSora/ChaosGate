@@ -1033,7 +1033,7 @@ void STDMETHODCALLTYPE HkExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandLis
     if (!t_holds && !g_disabled.load(std::memory_order_relaxed) && q != g_lastDirect.load(std::memory_order_relaxed))
         Guard("ExecuteCommandLists", [q] { NoteQueue(q); });
     if (!t_holds)
-        texswap::d3d::BeforeExecute(q, orig);
+        texswap::d3d::BeforeExecute(q, orig, n, lists);
 #ifdef CG_EXT
     if (ext::dx12trace::On())
         ext::dx12trace::OnExecute(q, n, lists, t_holds);

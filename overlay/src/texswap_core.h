@@ -83,6 +83,8 @@ enum UploadMemory : uint8_t { UploadAuto = 0, UploadCached = 1, UploadOff = 2 };
 
 struct Config {
     bool enabled = true;
+    // late=1, written by the framework while a plugin that asks for swaps is installed: the late swap search runs.
+    bool late = false;
     bool log = false;
     uint32_t dump = 0;
     uint32_t dumpMin = 0;
@@ -231,6 +233,14 @@ bool KeyMatches(const Key& k, uint32_t w, uint32_t h, uint32_t f, uint64_t exact
 // Called with g_regLock held. The first enabled entry for this content, which is what the texture should show.
 Entry* Desired(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask);
 uint32_t PromoteScale(uint32_t w, uint32_t h, uint32_t f, uint64_t exact, uint64_t mask);
+// Late search: a texture uploaded before the entry naming it was registered is found by reading it back from the GPU.
+// Called with g_regLock held. Keys of enabled entries, texture pack rows left out.
+void LateKeys(std::vector<Key>* out);
+// Bytes of game textures one late-search pass reads back and hashes on the game's submit thread.
+constexpr size_t kLateBytesPerPass = size_t(1) << 20;
+// Passes a late-search image may wait for its layout or state to be known on the submitting queue.
+constexpr uint32_t kMaxLateWaits = 2000;
+void NoteLateFound(uint32_t w, uint32_t h, uint32_t f, const Entry& e, const void* image, long long us);
 void Dump(const uint8_t* bytes, size_t n, uint32_t w, uint32_t h, uint32_t f, uint64_t exact);
 void Skip(const char* why, uint32_t w, uint32_t h, uint32_t f, uint32_t regions);
 
