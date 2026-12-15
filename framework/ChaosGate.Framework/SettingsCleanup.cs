@@ -56,34 +56,79 @@ internal static partial class SettingsCleanup
     }
 
     /// <summary>Render thread. Renames pluginConfigs/name to name.third-party, or the first free name.third-party-N,
-    /// on a worker; done gets null or why nothing was moved.</summary>
-    public static void MoveAside(string internalName, Action<string?> done)
+    /// on a worker; done gets why nothing was moved, or null and the new path (null when there was no folder).</summary>
+    public static void MoveAside(string internalName, Action<string?, string?> done)
     {
         if (!PluginSignature.ValidName(internalName) || !DirectChild(internalName))
         {
-            done("its settings folder name cannot be used");
+            done("its settings folder name cannot be used", null);
             return;
         }
         _work = _work.ContinueWith(_ =>
         {
-            string? error;
-            try
-            {
-                lock (Gate)
-                    error = Aside(internalName);
-            }
-            catch (Exception ex)
-            {
-                error = ex.Message;
-            }
-            if (error != null)
-                Host.Log($"{internalName}: settings folder not moved aside: {error}");
-            done(error);
+            var error = AsideNow(internalName, out var moved);
+            done(error, moved);
         }, TaskScheduler.Default);
     }
 
-    private static string? Aside(string name)
+    /// <summary>Worker. MoveAside without the queue; waits for a running cleanup step.</summary>
+    public static string? AsideNow(string internalName, out string? moved)
     {
+        moved = null;
+        if (!PluginSignature.ValidName(internalName) || !DirectChild(internalName))
+            return "its settings folder name cannot be used";
+        string? error;
+        try
+        {
+            lock (Gate)
+                error = Aside(internalName, out moved);
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+        }
+        if (error != null)
+            Host.Log($"{internalName}: settings folder not moved aside: {error}");
+        return error;
+    }
+
+    /// <summary>Render thread. Renames a folder MoveAside moved back to pluginConfigs/name on a worker, if that name is still free.</summary>
+    public static void MoveBack(string internalName, string moved)
+    {
+        if (!PluginSignature.ValidName(internalName) || !DirectChild(internalName)
+            || !string.Equals(Path.GetDirectoryName(Path.GetFullPath(moved)), Root, StringComparison.OrdinalIgnoreCase))
+            return;
+        _work = _work.ContinueWith(_ =>
+        {
+            try
+            {
+                lock (Gate)
+                {
+                    var dir = Path.Combine(Root, internalName);
+                    if (!Present(moved))
+                        return;
+                    if (Present(dir))
+                    {
+                        Host.Log($"{internalName}: settings left in {Path.GetFileName(moved)}, a new settings folder exists");
+                        return;
+                    }
+                    if ((File.GetAttributes(moved) & FileAttributes.Directory) == 0)
+                        File.Move(moved, dir);
+                    else
+                        Directory.Move(moved, dir);
+                    Host.Log($"{internalName}: settings folder moved back from {Path.GetFileName(moved)}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Host.Log($"{internalName}: settings left in {Path.GetFileName(moved)}: {ex.Message}");
+            }
+        }, TaskScheduler.Default);
+    }
+
+    private static string? Aside(string name, out string? moved)
+    {
+        moved = null;
         var dir = Path.Combine(Root, name);
         if (!Present(dir))
             return null;
@@ -99,6 +144,7 @@ internal static partial class SettingsCleanup
                 else
                     Directory.Move(dir, aside);
                 Host.Log($"{name}: settings folder moved to {Path.GetFileName(aside)}");
+                moved = aside;
                 return null;
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
