@@ -651,7 +651,9 @@ internal static unsafe partial class Installer
         var (status, statusColor) = Status(e);
         Ui.PushStyleColor(StyleColor.ChildBg, Clear);
         Ui.PushStyleColor(BorderColor, Clear);
-        Ui.BeginChild("##card", new Vector2(0, 0), ChildFlags.Borders | ChildFlags.AutoResizeY | ChildFlags.AlwaysUseWindowPadding);
+        // A card may overflow for a frame while it resizes; the wheel must still reach the list.
+        Ui.BeginChild("##card", new Vector2(0, 0), ChildFlags.Borders | ChildFlags.AutoResizeY | ChildFlags.AlwaysUseWindowPadding,
+            WindowFlags.NoScrollbar | WindowFlags.NoScrollWithMouse);
         Ui.PopStyleColor(2);
         // The size is last frame's, which AutoResizeY keeps; the plate goes under the content.
         var cardPos = Ui.WindowPos;
