@@ -77,6 +77,12 @@ def sections():
          + "\nSource: https://github.com/KhronosGroup/Vulkan-Headers (Apache-2.0 OR MIT; MIT chosen)."
          + "\nUsed in overlay\\chaosgate_overlay.dll.",
          read("Vulkan-Headers", "LICENSES", "MIT.txt")),
+        ("librashader.h " + find(r"^librashader (\S+),", read("librashader", "README.txt"), "librashader version")
+         + ", the librashader C API header by chyyran."
+         + "\nSource: https://github.com/SnowflakePowered/librashader (MIT)."
+         + "\nUsed in overlay\\chaosgate_overlay.dll.",
+         find(r"^(Copyright .*?)\n\*/", read("librashader", "include", "librashader.h"), "librashader.h notice",
+              re.M | re.S)),
         (readme("mingw-w64-runtime") + "\nStatically linked into overlay\\chaosgate_overlay.dll.",
          read("mingw-w64-runtime", "COPYING.MinGW-w64-runtime.txt")),
         (readme("vulkan-loader", 1) + "\nSource: https://github.com/KhronosGroup/Vulkan-Loader (Apache-2.0)."
