@@ -29,6 +29,8 @@ if [ -d "$HERE/src/ext" ] && [ -z "${CHAOSGATE_PUBLIC:-}" ]; then
   SRCS+=("$HERE"/src/ext/*.cpp)
 fi
 
+# CHAOSGATE_JOBS caps how many compiles run at once; unset or 0 starts them all.
+JOBS="${CHAOSGATE_JOBS:-0}"
 OBJS=()
 PIDS=()
 for s in "${SRCS[@]}"; do
@@ -44,6 +46,12 @@ for s in "${SRCS[@]}"; do
   "$CXX" "${FLAGS[@]}" "${extra[@]}" "${DEFS[@]}" "${INCS[@]}" -c "$s" -o "$o" &
   PIDS+=($!)
   OBJS+=("$o")
+  if [ "$JOBS" -gt 0 ] && [ "${#PIDS[@]}" -ge "$JOBS" ]; then
+    for pid in "${PIDS[@]}"; do
+      wait "$pid" || { echo "compile failed" >&2; exit 1; }
+    done
+    PIDS=()
+  fi
 done
 for pid in "${PIDS[@]}"; do
   wait "$pid" || { echo "compile failed" >&2; exit 1; }
