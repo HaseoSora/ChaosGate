@@ -706,9 +706,9 @@ bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     g_gpu.list->ResourceBarrier(1, &barrier);
     g_gpu.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    g_gpu.list->SetDescriptorHeaps(1, &g_gpu.srvHeap);
     const D3D12_RESOURCE_DESC bd = bb->GetDesc();
     const ::cg::post::dx12::Target pt{g_gpu.device, g_gpu.queue, fmt, (UINT)bd.Width, bd.Height, kRing, &WaitIdle, g_gpu.srvHeap};
+    ::cg::post::dx12::BindHeaps(pt, g_gpu.list);
     const bool postOver = ::cg::post::Current().p.overlay != 0;
     if (!postOver)
         ::cg::post::dx12::Record(pt, g_gpu.list, bb, rtv, slot);

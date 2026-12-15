@@ -289,6 +289,8 @@ VKAPI_ATTR void VKAPI_CALL CG_DestroyDevice(VkDevice device, const VkAllocationC
 {
     DeviceData* d = nullptr;
     std::vector<SwapchainData*> orphans;
+    if (DeviceData* live = FindDevice(Key(device)))
+        cg::post::vk::WaitCompile(live);
     {
         std::lock_guard<std::mutex> lk(g_mapLock);
         auto it = g_devices.find(Key(device));

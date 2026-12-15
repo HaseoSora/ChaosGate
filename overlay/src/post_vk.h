@@ -31,7 +31,9 @@ void Record(Swap*& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkIm
 void Disarm(Swap* s, uint32_t index);
 // The swapchain's fences are signalled.
 void Destroy(Swap*& s);
-// The device is idle and about to go: its preset chain goes, after a compile still running.
+// Before the layer forgets the device: a running compile still resolves device functions through it.
+void WaitCompile(void* deviceKey);
+// The device is idle and about to go: its preset chain goes.
 void DeviceGone(void* deviceKey);
 
 } // namespace cg::post::vk

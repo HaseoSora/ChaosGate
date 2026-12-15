@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,7 +28,10 @@ constexpr DXGI_FORMAT kGridFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 // Preset input and output, as on Vulkan.
 constexpr DXGI_FORMAT kPresetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
-// A librashader chain built on a worker thread, with its LUT uploads recorded into list.
+enum : uint8_t { kJobRunning, kJobDone, kJobAbandoned };
+
+// A librashader chain built on a detached worker thread, with its LUT uploads recorded into list. The job holds a
+// device reference. RunJob or DropJob, whichever comes second, frees it; one still running at exit is leaked.
 struct PresetJob {
     uint32_t gen = 0;
     std::string path, library, why;
@@ -36,9 +40,19 @@ struct PresetJob {
     libra_d3d12_filter_chain_t chain = nullptr;
     ID3D12CommandAllocator* alloc = nullptr;
     ID3D12GraphicsCommandList* list = nullptr;
-    std::atomic<bool> done{false};
-    std::thread thread;
+    std::atomic<uint8_t> state{kJobRunning};
 };
+
+// A chain dropped while its LUT upload was still on the GPU: freed once the fence passes value, leaked at exit.
+struct Parked {
+    const preset::Lib* lib;
+    libra_d3d12_filter_chain_t chain;
+    ID3D12GraphicsCommandList* list;
+    ID3D12CommandAllocator* alloc;
+    ID3D12Fence* fence;
+    UINT64 value;
+};
+std::vector<Parked> g_parked;
 
 struct PresetImage {
     ID3D12Resource* res = nullptr;
@@ -47,15 +61,15 @@ struct PresetImage {
 };
 
 struct Preset {
-    std::unique_ptr<PresetJob> job;
+    PresetJob* job = nullptr;
     const preset::Lib* lib = nullptr;
     libra_d3d12_filter_chain_t chain = nullptr;
     uint32_t gen = 0, paramGen = 0;
-    // The chain's LUT uploads until the fence passes uploadValue.
+    // The chain's LUT uploads until the fence passes uploadValue; fenceValue is the last value signalled.
     ID3D12CommandAllocator* alloc = nullptr;
     ID3D12GraphicsCommandList* list = nullptr;
     ID3D12Fence* fence = nullptr;
-    UINT64 uploadValue = 0;
+    UINT64 uploadValue = 0, fenceValue = 0;
     ID3D12PipelineState* resize = nullptr;
     ID3D12PipelineState* show = nullptr;
     ID3D12DescriptorHeap* rtvHeap = nullptr;
@@ -98,9 +112,14 @@ struct State {
     double nsPerTick = 0;
     bool timingTried = false;
     bool timed[kMaxRing] = {};
+    // Bound in place of a chain's sampler heap: static samplers in later lists read the last sampler heap bound, and a
+    // freed chain's one removes the device.
+    ID3D12DescriptorHeap* samplers = nullptr;
     std::unique_ptr<Preset> preset;
 };
 State g;
+// The device a chain has drawn on, compared only.
+const void* g_chainDrewOn = nullptr;
 
 template <class T> void SafeRelease(T*& p)
 {
@@ -152,6 +171,7 @@ void ReleaseAll()
     SafeRelease(g.lottes);
     SafeRelease(g.scanmul);
     SafeRelease(g.root);
+    SafeRelease(g.samplers);
     g = State{};
 }
 
@@ -475,19 +495,33 @@ bool CopyPicture(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resourc
 
 // ---------------------------------------------------------------- presets (post_preset.h)
 
+// Any thread. The job's chain is never used: its upload was not executed.
+void FreeJob(PresetJob* j)
+{
+    if (j->chain)
+        j->lib->dxFree(&j->chain);
+    SafeRelease(j->list);
+    SafeRelease(j->alloc);
+    SafeRelease(j->device);
+    delete j;
+}
+
 void RunJob(PresetJob* j)
 {
     std::string why;
     j->lib = preset::Load(j->library, &why);
     libra_shader_preset_t pre = nullptr;
-    if (j->lib && preset::Parse(*j->lib, j->path, &pre, &why)) {
+    // librashader's DX12 runtime calls dxcompiler.dll on its HLSL pipeline too; a missing one kills the process.
+    if (j->lib && !j->lib->dxil)
+        why = "DX12 presets need dxcompiler.dll beside librashader.dll.";
+    else if (j->lib && preset::Parse(*j->lib, j->path, &pre, &why)) {
         if (FAILED(j->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&j->alloc))) ||
             FAILED(j->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, j->alloc, nullptr, IID_PPV_ARGS(&j->list)))) {
             why = "A command list for the preset could not be made.";
         } else {
             filter_chain_d3d12_opt_t o{};
             o.version = j->lib->api;
-            o.force_hlsl_pipeline = !j->lib->dxil;
+            o.force_hlsl_pipeline = false;
             o.frames_in_flight = kMaxRing;
             const ULONGLONG t0 = GetTickCount64();
             if (preset::Ok(*j->lib, j->lib->dxCreate(&pre, j->device, j->list, &o, &j->chain), &why)) {
@@ -495,7 +529,7 @@ void RunJob(PresetJob* j)
                     j->lib->dxFree(&j->chain);
                     why = "The preset's command list could not be closed.";
                 } else
-                    Log("post filter: preset compiled for DX12 (%s) in %llu ms", j->lib->dxil ? "DXIL" : "HLSL", GetTickCount64() - t0);
+                    Log("post filter: preset compiled for DX12 in %llu ms", GetTickCount64() - t0);
             }
         }
         if (pre)
@@ -503,26 +537,55 @@ void RunJob(PresetJob* j)
     }
     if (!j->chain)
         j->why = why;
-    j->done.store(true, std::memory_order_release);
+    if (j->state.exchange(kJobDone, std::memory_order_acq_rel) == kJobAbandoned)
+        FreeJob(j);
 }
 
-// The job's chain is never used: its upload was not executed.
-void DiscardJob(PresetJob& j)
+bool JobDone(const PresetJob* j) { return j && j->state.load(std::memory_order_acquire) == kJobDone; }
+
+// Render thread. Frees a finished job; a running one frees itself when it ends.
+void DropJob(PresetJob*& j)
 {
-    if (j.chain)
-        j.lib->dxFree(&j.chain);
-    SafeRelease(j.list);
-    SafeRelease(j.alloc);
+    if (j && j->state.exchange(kJobAbandoned, std::memory_order_acq_rel) == kJobDone)
+        FreeJob(j);
+    j = nullptr;
+}
+
+// Render thread.
+void FreeParked()
+{
+    for (size_t i = 0; i < g_parked.size();) {
+        Parked& k = g_parked[i];
+        if (k.fence->GetCompletedValue() < k.value) {
+            i++;
+            continue;
+        }
+        if (k.chain)
+            k.lib->dxFree(&k.chain);
+        SafeRelease(k.list);
+        SafeRelease(k.alloc);
+        SafeRelease(k.fence);
+        g_parked[i] = g_parked.back();
+        g_parked.pop_back();
+    }
 }
 
 bool UploadDone(Preset& p) { return !p.list || (p.fence && p.uploadValue && p.fence->GetCompletedValue() >= p.uploadValue); }
 
-// The GPU is done with the chain.
+// The GPU is done with the chain's frames; an upload still running parks the chain instead of waiting.
 void DropChain(Preset& p)
 {
-    if (p.list && p.uploadValue && p.fence)
-        for (int i = 0; i < 200 && p.fence->GetCompletedValue() < p.uploadValue; i++)
-            Sleep(10);
+    if (p.list && p.uploadValue && p.fence && p.fence->GetCompletedValue() < p.uploadValue) {
+        try {
+            g_parked.push_back({p.lib, p.chain, p.list, p.alloc, p.fence, p.uploadValue});
+            p.fence->AddRef();
+        } catch (...) {
+            // Without memory to park it the chain leaks rather than go under the GPU.
+        }
+        p.chain = nullptr;
+        p.list = nullptr;
+        p.alloc = nullptr;
+    }
     if (p.chain)
         p.lib->dxFree(&p.chain);
     SafeRelease(p.list);
@@ -537,19 +600,34 @@ void DropImages(Preset& p)
     p.src = p.dst = PresetImage{};
 }
 
+bool MakeSamplers(ID3D12Device* d)
+{
+    if (g.samplers)
+        return true;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    hd.NumDescriptors = 1;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g.samplers)))) {
+        g.samplers = nullptr;
+        return false;
+    }
+    D3D12_SAMPLER_DESC sd{};
+    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sd.MaxLOD = D3D12_FLOAT32_MAX;
+    d->CreateSampler(&sd, g.samplers->GetCPUDescriptorHandleForHeapStart());
+    return true;
+}
+
 // Device or swapchain teardown: all overlay GPU work is done.
 void ReleasePreset()
 {
     if (!g.preset)
         return;
     Preset& p = *g.preset;
-    if (p.job) {
-        if (!p.job->done.load(std::memory_order_acquire))
-            Log("post filter: waiting for the preset compile before its device goes");
-        p.job->thread.join();
-        DiscardJob(*p.job);
-        p.job.reset();
-    }
+    DropJob(p.job);
+    FreeParked();
     DropChain(p);
     DropImages(p);
     if (p.dstSrv)
@@ -565,11 +643,9 @@ void ReleasePreset()
 void DropPresetWork(const Target& t)
 {
     Preset& p = *g.preset;
-    if (p.job && p.job->done.load(std::memory_order_acquire)) {
-        p.job->thread.join();
-        DiscardJob(*p.job);
-        p.job.reset();
-    }
+    if (JobDone(p.job))
+        DropJob(p.job);
+    FreeParked();
     if ((p.chain || p.src.res) && t.waitIdle(1000)) {
         DropChain(p);
         DropImages(p);
@@ -578,19 +654,25 @@ void DropPresetWork(const Target& t)
 
 void Start(Preset& p, const Target& t, const preset::Request& req)
 {
-    auto j = std::make_unique<PresetJob>();
+    PresetJob* j = new (std::nothrow) PresetJob();
+    if (!j) {
+        preset::Report(req.gen, preset::kFailed, "No memory for the preset compile.");
+        return;
+    }
     j->gen = req.gen;
     j->path = req.path;
     j->library = req.library;
     j->device = t.device;
+    j->device->AddRef();
     preset::Report(req.gen, preset::kLoading, "Loading the preset.");
     try {
-        j->thread = std::thread(RunJob, j.get());
+        std::thread(RunJob, j).detach();
     } catch (...) {
+        FreeJob(j);
         preset::Report(req.gen, preset::kFailed, "No thread for the preset compile.");
         return;
     }
-    p.job = std::move(j);
+    p.job = j;
 }
 
 // The chain for the current request once its uploads have finished, else false (building or failed).
@@ -600,9 +682,9 @@ bool ReadyChain(const Target& t)
         g.preset = std::make_unique<Preset>();
     Preset& p = *g.preset;
     const preset::Request& req = preset::Current();
-    if (p.job && p.job->done.load(std::memory_order_acquire)) {
+    FreeParked();
+    if (JobDone(p.job)) {
         PresetJob& j = *p.job;
-        j.thread.join();
         if (j.chain && j.gen == req.gen && !p.chain) {
             p.chain = j.chain;
             p.lib = j.lib;
@@ -615,8 +697,7 @@ bool ReadyChain(const Target& t)
             j.list = nullptr;
         } else if (!j.chain)
             preset::Report(j.gen, preset::kFailed, j.why.c_str());
-        DiscardJob(j);
-        p.job.reset();
+        DropJob(p.job);
     }
     if (p.chain && p.gen != req.gen) {
         if (!t.waitIdle(1000))
@@ -626,6 +707,11 @@ bool ReadyChain(const Target& t)
     if (!p.chain) {
         if (!p.job && preset::State() != preset::kFailed)
             Start(p, t, req);
+        return false;
+    }
+    if (!MakeSamplers(t.device)) {
+        preset::Report(p.gen, preset::kFailed, "The preset's sampler heap could not be made.");
+        DropChain(p);
         return false;
     }
     if (p.list) {
@@ -638,7 +724,7 @@ bool ReadyChain(const Target& t)
             }
             ID3D12CommandList* lists[] = {p.list};
             t.queue->ExecuteCommandLists(1, lists);
-            p.uploadValue = p.fence->GetCompletedValue() + 1;
+            p.uploadValue = ++p.fenceValue;
             t.queue->Signal(p.fence, p.uploadValue);
             return false;
         }
@@ -791,9 +877,10 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     out.handle.resource = p.dst.res;
     const frame_d3d12_opt_t opt = preset::DxFrameOptions(*p.lib, plan.sh > 0 ? plan.sw / plan.sh : 0.0f);
     std::string why;
+    g_chainDrewOn = t.device;
     const bool ran = preset::Ok(*p.lib, p.lib->dxFrame(&p.chain, list, (size_t)p.frames, in, out, nullptr, nullptr, &opt), &why);
     // The chain binds its own heaps and root signature.
-    list->SetDescriptorHeaps(1, &t.srvHeap);
+    BindHeaps(t, list);
     if (!ran) {
         preset::Report(p.gen, preset::kFailed, why.c_str());
         Move(list, p.dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -828,10 +915,19 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
 
 } // namespace
 
+void BindHeaps(const Target& t, ID3D12GraphicsCommandList* list)
+{
+    if (t.device == g_chainDrewOn && MakeSamplers(t.device)) {
+        ID3D12DescriptorHeap* heaps[] = {t.srvHeap, g.samplers};
+        list->SetDescriptorHeaps(2, heaps);
+    } else
+        list->SetDescriptorHeaps(1, &t.srvHeap);
+}
+
 void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE rtv, int slot)
 {
     const Plan& plan = post::Current();
-    if (g.preset && !(plan.active && plan.kind == kPreset) && (g.preset->chain || g.preset->job || g.preset->src.res))
+    if (g.preset && !(plan.active && plan.kind == kPreset) && (g.preset->chain || g.preset->job || g.preset->src.res || !g_parked.empty()))
         DropPresetWork(t);
     if (!plan.active || slot < 0 || slot >= kMaxRing)
         return;

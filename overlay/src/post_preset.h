@@ -36,7 +36,7 @@ struct Lib {
     PFN_libra_d3d12_filter_chain_frame dxFrame;
     PFN_libra_d3d12_filter_chain_set_param dxSetParam;
     PFN_libra_d3d12_filter_chain_free dxFree;
-    bool dxil; // dxcompiler.dll is loaded; else DX12 chains use the HLSL pipeline (d3dcompiler_47)
+    bool dxil; // dxcompiler.dll beside librashader.dll is loaded; DX12 presets need it
     std::wstring folder;
 };
 
