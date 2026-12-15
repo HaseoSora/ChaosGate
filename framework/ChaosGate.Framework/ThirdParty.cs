@@ -122,16 +122,38 @@ internal static class ThirdParty
 
     /// <summary>A UTS #39 skeleton taken before and after NFKC, without format characters, blank letters, line separators,
     /// spaces narrower than a thin space or uncomposed marks, and with single spaces. Lower and Upper case the name first,
-    /// so l, I, 1 and | are one letter as written, i and I lowered, and I, 1 and | raised.</summary>
+    /// so l, I, 1 and | are one letter as written, i and I lowered, and I, 1, | and an l among capitals raised.</summary>
     public static string Fold(string s, Look how)
     {
         var t = Strip(s);
+        // NFKC alone turns lunate sigma into a Greek sigma, so the skeleton also runs before it.
         if (how == Look.AsWritten)
             return Skeleton(Normalize(Skeleton(t), NormalizationForm.FormKC));
-        var up = how == Look.Upper;
-        // NFKC alone turns lunate sigma into a Greek sigma, so the skeleton also runs before it.
-        t = Skeleton(Normalize(Skeleton(Case(t, up)), NormalizationForm.FormKC));
-        return up ? Skeleton(Case(t, true, keepL: true)) : Case(Skeleton(Case(t, false)), false);
+        if (how == Look.Lower)
+        {
+            t = Skeleton(Normalize(Skeleton(Case(t, false)), NormalizationForm.FormKC));
+            return Case(Skeleton(Case(t, false)), false);
+        }
+        t = Skeleton(Normalize(Skeleton(Case(CapitalL(t), true), raise: true), NormalizationForm.FormKC), raise: true);
+        return Skeleton(Case(t, true), raise: true);
+    }
+
+    // An ASCII l beside a capital and no small letter is drawn about as tall as I in Segoe UI.
+    private static string CapitalL(string s)
+    {
+        if (!s.Contains('l'))
+            return s;
+        var c = s.ToCharArray();
+        for (var i = 0; i < c.Length; i++)
+        {
+            if (s[i] != 'l')
+                continue;
+            var before = i > 0 ? s[i - 1] : ' ';
+            var after = i + 1 < s.Length ? s[i + 1] : ' ';
+            if ((char.IsUpper(before) || char.IsUpper(after)) && !char.IsLower(before) && !char.IsLower(after))
+                c[i] = 'I';
+        }
+        return new string(c);
     }
 
     private static string Strip(string s)
@@ -166,28 +188,28 @@ internal static class ThirdParty
     }
 
     // UTS #39 skeleton: NFD, every code point to its prototype, NFD again.
-    private static string Skeleton(string s)
+    // With raise, a small letter without a capital (script l, math small l) maps to its prototype raised,
+    // and anything else whose prototype is l (I, 1, |) to I, so later raising keeps the two apart.
+    private static string Skeleton(string s, bool raise = false)
     {
         var sb = new StringBuilder(s.Length + 8);
         foreach (var r in Normalize(s, NormalizationForm.FormD).EnumerateRunes())
-            if (Confusables.TryMap(r.Value, out var proto))
-                sb.Append(proto);
-            else
+            if (!Confusables.TryMap(r.Value, out var proto))
                 sb.Append(r.ToString());
+            else if (raise && Rune.GetUnicodeCategory(r) is UnicodeCategory.LowercaseLetter or UnicodeCategory.ModifierLetter)
+                sb.Append(proto.ToString().ToUpperInvariant());
+            else if (raise)
+                sb.Append(proto.ToString().Replace('l', 'I'));
+            else
+                sb.Append(proto);
         return Normalize(sb.ToString(), NormalizationForm.FormD);
     }
 
-    // After raising, an l is only where the skeleton turned I, 1 or | into one, so keepL leaves it.
-    private static string Case(string s, bool upper, bool keepL = false)
+    private static string Case(string s, bool upper)
     {
         var sb = new StringBuilder(s.Length);
         foreach (var r in s.EnumerateRunes())
         {
-            if (keepL && r.Value == 'l')
-            {
-                sb.Append('l');
-                continue;
-            }
             var l = Rune.ToLowerInvariant(r);
             var k = l.IsBmp ? SmallForm.IndexOf((char)l.Value) : -1;
             if (k >= 0)
