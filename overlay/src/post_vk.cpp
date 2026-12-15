@@ -1295,15 +1295,15 @@ void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index,
     const libra_error_t framed = c->lib->vkFrame(&c->chain, cmd, (size_t)c->frames, in, out, nullptr, nullptr, &opt);
     const uint64_t frameUs = perf::Since(frameStart);
     perf::chainFrame.Add(frameUs);
-    if (c->frames == 0)
-        Log("post filter: first preset frame recorded in %llu us (%ux%u to %ux%u)", (unsigned long long)frameUs, p.src.w, p.src.h,
-            p.dst.w, p.dst.h);
     if (!preset::Ok(*c->lib, framed, &why)) {
         preset::Report(c->gen, preset::kFailed, why.c_str());
         if (timing)
             s.timed[index] = 0;
         return;
     }
+    if (c->frames == 0)
+        Log("post filter: first preset frame recorded in %llu us (%ux%u to %ux%u)", (unsigned long long)frameUs, p.src.w, p.src.h,
+            p.dst.w, p.dst.h);
     c->frames = next;
     if (index < p.imageFrame.size())
         p.imageFrame[index] = next;

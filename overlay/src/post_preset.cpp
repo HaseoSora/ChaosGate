@@ -110,6 +110,19 @@ std::vector<Param> ParseParams(const std::string& text)
     return out;
 }
 
+// The DirectX Shader Compiler beside librashader.dll, loaded before the first DX12 chain so the by-name delay load
+// normally binds to it; not guaranteed if the game has loaded another dxcompiler.dll. Vulkan never calls it.
+void LoadDxc()
+{
+    static bool tried = false;
+    if (tried)
+        return;
+    tried = true;
+    const std::wstring dxc = g_lib.folder + L"\\dxcompiler.dll";
+    g_lib.dxil = Exists(dxc) && LoadQuiet(dxc, kSearch) != nullptr;
+    Log("post filter: DX12 shader compiler %s", g_lib.dxil ? "loaded" : "missing, no dxcompiler.dll");
+}
+
 } // namespace
 
 void SetRequest(const char* path, const char* library, const char* params, bool turnedOn)
@@ -160,17 +173,6 @@ uint8_t Message(char* out, uint32_t size)
     if (out && size)
         snprintf(out, size, "%s", g_text.c_str());
     return g_state;
-}
-
-// The DirectX Shader Compiler beside librashader.dll, loaded before the first DX12 chain so the by-name delay load
-// normally binds to it; not guaranteed if the game has loaded another dxcompiler.dll. Vulkan never calls it.
-void LoadDxc()
-{
-    if (g_lib.dxil)
-        return;
-    const std::wstring dxc = g_lib.folder + L"\\dxcompiler.dll";
-    g_lib.dxil = Exists(dxc) && LoadQuiet(dxc, kSearch) != nullptr;
-    Log("post filter: DX12 shader compiler %s", g_lib.dxil ? "loaded" : "missing, no dxcompiler.dll");
 }
 
 const Lib* Load(const std::string& library, bool dx12, std::string* why)
