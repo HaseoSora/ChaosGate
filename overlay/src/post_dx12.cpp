@@ -538,7 +538,6 @@ void RunJob(PresetJob* j)
 {
     std::string why;
     j->lib = preset::Load(j->library, true, &why);
-    const preset::FirstCompileThreads threads;
     libra_shader_preset_t pre = nullptr;
     // librashader's DX12 runtime calls dxcompiler.dll on its HLSL pipeline too; a missing one kills the process.
     if (j->lib && !j->lib->dxil)
