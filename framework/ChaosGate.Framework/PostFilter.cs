@@ -17,10 +17,12 @@ public enum PostFilterStatus
     GameFilterOn = 2,
     /// <summary>Not available on this renderer.</summary>
     Unsupported = 3,
-    /// <summary>Stopped after a renderer error, for this session.</summary>
+    /// <summary>Stopped after a renderer error, until the filter is set off and on again or the game remakes its swapchain.</summary>
     Failed = 4,
     /// <summary>Another plugin owns the filter.</summary>
     OtherPlugin = 5,
+    /// <summary>The game's CRT setting could not be read in this session, so the filter stays off.</summary>
+    GameSettingUnknown = 6,
 }
 
 /// <summary>Settings for <see cref="PostFilter"/>. Defaults are the game's own.</summary>
@@ -114,7 +116,7 @@ public static unsafe class PostFilter
             if (Native.Api == null)
                 return PostFilterStatus.Off;
             var s = Native.Api->PostFilterStatus();
-            return s <= 4 ? (PostFilterStatus)s : PostFilterStatus.Off;
+            return s <= 4 ? (PostFilterStatus)s : s == 5 ? PostFilterStatus.GameSettingUnknown : PostFilterStatus.Off;
         }
     }
 

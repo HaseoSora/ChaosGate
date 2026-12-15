@@ -7,7 +7,10 @@ namespace cg::post {
 // It never runs while the game's own CRT filter is on. Render thread only.
 
 enum : uint32_t { kOff = 0, kScanlines = 1, kLottes = 2 };
-enum : uint8_t { kStatusOff = 0, kStatusRunning = 1, kStatusGameFilter = 2, kStatusUnsupported = 3, kStatusFailed = 4 };
+enum : uint8_t {
+    kStatusOff = 0, kStatusRunning = 1, kStatusGameFilter = 2, kStatusUnsupported = 3, kStatusFailed = 4,
+    kStatusGameUnknown = 5, // the game's CRT setting has not been readable this session
+};
 
 // Mirrors api::PostFilterParams.
 struct Params {
@@ -45,8 +48,14 @@ struct FrameFacts {
 // After ImGui::Render, with the game's CRT state of this frame already read.
 void Build(const FrameFacts& f);
 const Plan& Current();
-// The renderer cannot run the filter; it stays off for this session.
+// The renderer could not run the filter; off until a new backend object or the next off-to-on request.
 void BackendFailed(const char* why);
+// The renderer's format or swapchain cannot carry the filter; same lifetime as BackendFailed.
+void BackendUnsupported(const char* why);
+// A new swapchain or device: a failed backend may try again. Any thread.
+void BackendReset();
+// Changes when a failed backend may try again.
+uint32_t Generation();
 void Describe(char* out, unsigned size);
 
 // Shader constants (post_common.glsl), for a frame buffer of width x height.
