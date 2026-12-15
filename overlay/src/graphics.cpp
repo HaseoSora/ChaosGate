@@ -1,5 +1,6 @@
 #include "graphics.h"
 
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <string>
 
+#include "crt.h"
 #include "log.h"
 #include "memory.h"
 #include "overlay.h"
@@ -25,6 +27,8 @@ constexpr ULONGLONG kCaptureRetryMs = 5000;
 // Root mode still being decided, which takes a few ms after host start on most systems.
 constexpr ULONGLONG kModeRetryMs = 500;
 constexpr int kCaptureFailures = 3;
+// A watch that saw no window event (a minimised or unfocused game) is armed again later, up to this far apart.
+constexpr ULONGLONG kIdleRetryMaxMs = 60000;
 
 // Window-event handler: void(App* rcx, ..., r9 = event). Calls the console executor.
 constexpr const char* kDispatcherSig =
@@ -76,6 +80,7 @@ uint8_t g_appState = kIdle;
 bool g_located = false;
 int g_slot = -1;
 int g_captureFailures = 0;
+ULONGLONG g_idleRetryMs = kCaptureRetryMs;
 ULONGLONG g_armedAt = 0, g_retryAt = 0;
 uint32_t g_hideOffset = 0;
 // Game object fat pointer (data, vtable) in App, read from the handler; null until the game exists.
@@ -306,7 +311,13 @@ void CaptureTick()
         return;
     memory::Disarm(g_slot);
     g_slot = -1;
-    if (timedOut || !memory::Probe(args[0], kAppProbe)) {
+    if (timedOut) {
+        g_appState = kIdle;
+        g_retryAt = now + g_idleRetryMs;
+        g_idleRetryMs = std::min(g_idleRetryMs * 2, kIdleRetryMaxMs);
+        return;
+    }
+    if (!memory::Probe(args[0], kAppProbe)) {
         g_appState = ++g_captureFailures >= kCaptureFailures ? kUnavailable : kIdle;
         g_retryAt = now + kCaptureRetryMs;
         if (g_appState == kUnavailable)
@@ -357,6 +368,10 @@ void Tick()
 {
     CaptureTick();
     ReadHidden();
+    if (g_appState == kUnavailable)
+        crt::ClientUnavailable("the client was not found");
+    else
+        crt::Tick(g_appState == kReady ? g_app : 0);
     const uint8_t state = g_state.load();
     if (state == kUnavailable)
         return;

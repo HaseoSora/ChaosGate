@@ -1,0 +1,12 @@
+Mega Bezel Reflection Shader V1.17.1_2024-04-14 by HyperspaceMadness.
+Modified by ChaosGate on 2026-12-15: shaders/base/common/royale-geometry-functions.inc (guard against NaN in
+hrg_sphere_uv_to_xyz and hrg_sphere_xyz_to_uv, which broke 3D 1 curvature on Vulkan). Every other file is unmodified.
+Source: https://github.com/HyperspaceMadness/Mega_Bezel
+Release: https://github.com/HyperspaceMadness/Mega_Bezel/releases/tag/Mega_Bezel_V1.17.1_2024-04-14
+File: Mega_Bezel_V1.17.1_2024-04-14.zip, 14730259 bytes,
+SHA-256 48ab0caef50b36134b2acc26fc70c401c5a61be19232aa34c6790934e2be09f8
+
+Licence: GNU GPL version 3 (LICENSE-GPL-3.0.md); some bundled shaders are GPL version 2 or later, as their headers say.
+ChaosGate loads these files at run time through librashader; they are not compiled into ChaosGate.
+It sits in slang-shaders/bezel/Mega_Bezel, its place in libretro/slang-shaders, because its presets read a few files
+from there (include/, blurs/shaders/royale/). tools/crt-runtime.ps1 checks the zip hash before using it.

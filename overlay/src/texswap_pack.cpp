@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "log.h"
+#include "texswap_bc.h"
 #include "texswap_core.h"
 
 namespace cg::texswap::core {
@@ -25,6 +26,8 @@ constexpr int kReadTries = 3;
 // After a low-memory drop the pack's loads wait this long; a row dropped this many times in a row fails.
 constexpr ULONGLONG kLowMemoryWaitMs = 1500;
 constexpr uint8_t kMaxLowMemoryDrops = 5;
+
+const char* Plural(uint64_t n) { return n == 1 ? "" : "s"; }
 
 struct Row {
     StreamTexture atlas{};
@@ -48,7 +51,7 @@ struct Pack {
     std::unordered_multimap<uint64_t, uint32_t> byHash;
     std::unordered_map<uint64_t, SizeInfo> sizes;
     std::atomic<bool> closed{false}, readErrorLogged{false}, lowMemoryLogged{false};
-    std::atomic<uint64_t> loads{0};
+    std::atomic<uint64_t> loads{0}, decodes{0}, decodeNs{0};
     // GetTickCount64 time before which no load of this pack is queued.
     std::atomic<ULONGLONG> retryAt{0};
     // Consecutive low-memory drops per row.
@@ -83,6 +86,7 @@ std::atomic<uint64_t> g_ready{0};
 std::atomic<ULONGLONG> g_retryAt{0};
 std::atomic<size_t> g_streamLive{0};
 std::atomic<uint64_t> g_loads{0}, g_hits{0}, g_misses{0}, g_evictions{0}, g_dropped{0}, g_failedLoads{0}, g_rejected{0};
+std::atomic<uint64_t> g_decodes{0}, g_decodeNs{0}, g_decodeMaxNs{0};
 #ifdef CG_TEST
 std::atomic<uint32_t> g_readFaults{0};
 #endif
@@ -138,14 +142,24 @@ uint64_t SizeKey(uint32_t w, uint32_t h) { return (uint64_t(w) << 32) | h; }
 
 size_t CacheLimit() { return g_cfg.streamCacheBytes ? g_cfg.streamCacheBytes : kCacheBytes; }
 
-bool ValidRow(const StreamTexture& row, uint64_t length)
+// Null when the row fits a file of length bytes.
+const char* RowProblem(const StreamTexture& row, uint64_t length)
 {
+    if (row.format != bc::kRgba8 && row.format != bc::kBc1 && row.format != bc::kBc3)
+        return "unknown art format";
+    if (row.reserved)
+        return "reserved field is not 0";
+    const char* fit = "size, art size or art offset do not fit the file";
     if (!row.width || row.width > kMaxSide || !row.height || row.height > kMaxSide || !row.artWidth || row.artWidth > kMaxSide ||
         !row.artHeight || row.artHeight > kMaxSide)
-        return false;
+        return fit;
     if (uint64_t(row.width) * row.artHeight != uint64_t(row.height) * row.artWidth)
-        return false;
-    return row.offset <= length && uint64_t(row.artWidth) * row.artHeight * 4 <= length - row.offset;
+        return fit;
+    const uint64_t bytes = bc::ArtBytes(row.format, row.artWidth, row.artHeight);
+    const uint32_t block = bc::BlockBytes(row.format);
+    if (!bytes || (block && row.offset % block))
+        return "BC art is not in whole 4x4 blocks at a block-aligned offset";
+    return row.offset <= length && bytes <= length - row.offset ? nullptr : fit;
 }
 
 std::wstring FromUtf8(const char* s)
@@ -350,8 +364,36 @@ bool LowMemoryDrop(const Request& r, DWORD error)
     return false;
 }
 
+uint64_t NowNs()
+{
+    static const int64_t freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart ? f.QuadPart : 1;
+    }();
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return uint64_t(t.QuadPart / freq) * 1000000000ull + uint64_t(t.QuadPart % freq) * 1000000000ull / uint64_t(freq);
+}
+
+// BC art from packed into src as RGBA8.
+void DecodeArt(Request& r, const std::vector<uint8_t>& packed, std::vector<uint8_t>& src)
+{
+    src.resize(size_t(r.atlas.artWidth) * r.atlas.artHeight * 4);
+    const uint64_t t0 = NowNs();
+    bc::Decode(r.atlas.format, packed.data(), r.atlas.artWidth, r.atlas.artHeight, src.data());
+    const uint64_t ns = NowNs() - t0;
+    r.pack->decodes++;
+    r.pack->decodeNs += ns;
+    g_decodes++;
+    g_decodeNs += ns;
+    uint64_t cur = g_decodeMaxNs.load();
+    while (cur < ns && !g_decodeMaxNs.compare_exchange_weak(cur, ns)) {
+    }
+}
+
 // True when live passes must look again.
-bool Load(Request& r, std::vector<uint8_t>& src, std::vector<uint8_t>& mid)
+bool Load(Request& r, std::vector<uint8_t>& src, std::vector<uint8_t>& packed, std::vector<uint8_t>& mid)
 {
     if (r.pack->closed.load()) {
         g_dropped++;
@@ -364,15 +406,19 @@ bool Load(Request& r, std::vector<uint8_t>& src, std::vector<uint8_t>& mid)
     std::shared_ptr<std::vector<uint8_t>> px;
     DWORD error = 0;
     try {
-        src.resize(size_t(r.atlas.artWidth) * r.atlas.artHeight * 4);
-        switch (ReadArt(*r.pack, r.atlas.offset, src, &error)) {
+        const bool blocks = r.atlas.format != bc::kRgba8;
+        std::vector<uint8_t>& raw = blocks ? packed : src;
+        raw.resize(size_t(bc::ArtBytes(r.atlas.format, r.atlas.artWidth, r.atlas.artHeight)));
+        switch (ReadArt(*r.pack, r.atlas.offset, raw, &error)) {
         case ReadResult::Closed:
             g_dropped++;
             return true;
         case ReadResult::Failed:
             break;
         case ReadResult::Done:
-            // Scaled here, off the game's threads, to the size the live write uses.
+            // Decoded and scaled here, off the game's threads, to the size the live write uses.
+            if (blocks)
+                DecodeArt(r, packed, src);
             px = std::make_shared<std::vector<uint8_t>>();
             if (r.outW == r.artW && r.outH == r.artH) {
                 Resize(r.atlas, src.data(), r.artW, r.artH, *px);
@@ -392,6 +438,7 @@ bool Load(Request& r, std::vector<uint8_t>& src, std::vector<uint8_t>& mid)
     }
     if (!px && LowMemory(error)) {
         std::vector<uint8_t>().swap(src);
+        std::vector<uint8_t>().swap(packed);
         std::vector<uint8_t>().swap(mid);
         return LowMemoryDrop(r, error);
     }
@@ -441,7 +488,7 @@ void Scale(Request& r)
 void Worker()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    std::vector<uint8_t> src, mid;
+    std::vector<uint8_t> src, packed, mid;
     for (;;) {
         bool ready = true;
         try {
@@ -465,7 +512,7 @@ void Worker()
             }
             try {
                 if (r.kind == Kind::Load)
-                    ready = Load(r, src, mid);
+                    ready = Load(r, src, packed, mid);
                 else if (r.kind == Kind::Scale)
                     Scale(r);
                 else
@@ -648,13 +695,17 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
             return Refuse("file is over 32 GiB");
         pack->rows.reserve(count);
         pack->byHash.reserve(count);
-        uint32_t skipped = 0;
+        uint32_t skipped = 0, overScale = 0, blockRows = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const StreamTexture& row = rows[i];
-            char why[96];
-            if (!ValidRow(row, uint64_t(bytes.QuadPart))) {
-                snprintf(why, sizeof why, "texture %u: size, art size or art offset do not fit the file", i);
+            char why[112];
+            if (const char* problem = RowProblem(row, uint64_t(bytes.QuadPart))) {
+                snprintf(why, sizeof why, "texture %u: %s", i, problem);
                 return Refuse(why);
+            }
+            if (row.artWidth > uint64_t(row.width) * kMaxScale || row.artHeight > uint64_t(row.height) * kMaxScale) {
+                overScale++;
+                continue;
             }
             const auto range = pack->byHash.equal_range(row.hash);
             if (std::any_of(range.first, range.second, [&](const auto& kv) {
@@ -669,6 +720,7 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
                 skipped++;
                 continue;
             }
+            blockRows += row.format != bc::kRgba8;
             Row r;
             r.atlas = row;
             r.entry.key = {row.width, row.height, kFmtRgba8, Exact, row.hash};
@@ -682,7 +734,7 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
             pack->rows.push_back(std::move(r));
         }
         if (pack->rows.empty())
-            return Refuse("no texture is 1024 or smaller on both sides");
+            return Refuse("no texture is 1024 or smaller with art up to 8x");
         pack->lowDrops.reset(new std::atomic<uint8_t>[pack->rows.size()]());
         std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
         if (!LockRegistry(lk))
@@ -709,8 +761,13 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
         g_packCount = uint32_t(g_packs.size());
         g_regGen++;
         lk.unlock();
-        Log("texswap: texture pack %u opened: %zu textures in %zu sizes, up to %ux, %llu MB of art%s", handle, usable, sizes,
-            maxScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), skipped ? "; textures over 1024 skipped" : "");
+        char blockNote[48] = "", overNote[48] = "";
+        if (blockRows)
+            snprintf(blockNote, sizeof blockNote, ", %u as BC blocks", blockRows);
+        if (overScale)
+            snprintf(overNote, sizeof overNote, "; %u texture%s with art over 8x skipped", overScale, Plural(overScale));
+        Log("texswap: texture pack %u opened: %zu texture%s in %zu size%s, up to %ux, %llu MB of art%s%s%s", handle, usable, Plural(usable),
+            sizes, Plural(sizes), maxScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), blockNote, skipped ? "; textures over 1024 skipped" : "", overNote);
         return handle;
     } catch (...) {
         return Refuse("out of memory");
@@ -778,7 +835,12 @@ void CloseStreamPack(uint32_t handle)
             it = g_cache.lru.erase(it);
         }
     }
-    Log("texswap: texture pack %u closed after %llu loads", handle, (unsigned long long)pack->loads.load());
+    const uint64_t decodes = pack->decodes.load();
+    if (decodes)
+        Log("texswap: texture pack %u closed after %llu load%s, %llu decoded at %.2f ms each", handle,
+            (unsigned long long)pack->loads.load(), Plural(pack->loads.load()), (unsigned long long)decodes, double(pack->decodeNs.load()) / double(decodes) / 1e6);
+    else
+        Log("texswap: texture pack %u closed after %llu load%s", handle, (unsigned long long)pack->loads.load(), Plural(pack->loads.load()));
     DropOnWorker(freed, pack);
 }
 
@@ -908,6 +970,13 @@ void StreamStats(uint64_t out[8])
     out[6] = g_rejected;
     std::lock_guard<std::mutex> lk(g_cache.lock);
     out[7] = g_cache.bytes;
+}
+
+void StreamDecodeStats(uint64_t out[3])
+{
+    out[0] = g_decodes;
+    out[1] = g_decodeNs;
+    out[2] = g_decodeMaxNs;
 }
 #endif
 

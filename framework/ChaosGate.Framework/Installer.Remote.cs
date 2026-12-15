@@ -4,7 +4,7 @@ internal static partial class Installer
 {
     private static void RemoteBar()
     {
-        if (!PluginManager.RemoteActive)
+        if (!PluginManager.RemoteActive && PluginManager.State.Repos.Count == 0)
             return;
         Ui.BeginDisabled(PluginManager.Checking);
         if (Ui.Button("Check for updates"))
@@ -12,7 +12,7 @@ internal static partial class Installer
         Ui.EndDisabled();
         if (PluginManager.RemoteStatus.Length > 0)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.AlignTextToFramePadding();
             var failed = PluginManager.RemoteStatus.StartsWith("Update check failed", StringComparison.Ordinal);
             if (failed)
@@ -29,7 +29,15 @@ internal static partial class Installer
         var official = e.Installed != null ? e.InstalledOfficial : e.OfferOfficial;
         if (official)
             return;
-        Ui.SameLine(0, 6);
+        Ui.SameLine(0, 6 * Z);
+        var third = e.Installed != null ? e.InstalledThirdPartyRepo : e.OfferIsThirdParty ? e.ThirdParty!.Host : null;
+        if (third != null)
+        {
+            Widgets.Badge("THIRD-PARTY", T.Warn);
+            if (Ui.IsItemHovered())
+                Ui.SetTooltip(third);
+            return;
+        }
         Widgets.Badge("UNVERIFIED", T.TextDim);
         if (Ui.IsItemHovered())
             Ui.SetTooltip("Not signed by ChaosGate, or the files differ from the official release. Only use plugins from people you trust.");
@@ -40,7 +48,7 @@ internal static partial class Installer
         var testing = e.Installed != null ? e.InstalledTesting : e.OfferIsRemote && e.Remote!.Testing;
         if (!testing)
             return;
-        Ui.SameLine(0, 6);
+        Ui.SameLine(0, 6 * Z);
         Widgets.Badge("TESTING", T.Warn);
         if (Ui.IsItemHovered())
             Ui.SetTooltip("Signed, but less checked than a normal release.");
@@ -74,7 +82,7 @@ internal static partial class Installer
             Ui.SetTooltip("Offered only when newer than the normal version.");
         if (test != null && !opted && e.StableRemote is { Verified: true } s && SignedLists.CompareVersions(test.Entry.Version, s.Entry.Version) > 0)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.TextDisabled($"{test.Entry.Version} available");
         }
     }
@@ -109,7 +117,7 @@ internal static partial class Installer
             Ui.SetTooltip(state.RemoteUrl);
         if (off != null)
         {
-            Ui.SameLine(0, 10);
+            Ui.SameLine(0, 10 * Z);
             Ui.TextDisabled(off);
         }
         Ui.BeginDisabled(!PluginManager.RemoteActive);
@@ -133,5 +141,56 @@ internal static partial class Installer
         }
         if (Ui.IsItemHovered())
             Ui.SetTooltip(PluginManager.AvailableRoot);
+        DrawRepos();
+    }
+
+    private static string _newRepo = "";
+    private static string? _repoError;
+
+    private static void DrawRepos()
+    {
+        var repos = PluginManager.State.Repos;
+        Ui.SeparatorText("Third-party repositories");
+        string? remove = null;
+        foreach (var url in repos)
+        {
+            Ui.PushId(url);
+            if (Ui.SmallButton("Remove"))
+                remove = url;
+            Ui.SameLine(0, 8 * Z);
+            Ui.Text(PluginManager.RepoName(url));
+            if (Ui.IsItemHovered())
+                Ui.SetTooltip(url);
+            var status = PluginManager.RepoStatus(url);
+            if (status.Length > 0)
+            {
+                Ui.SameLine(0, 10 * Z);
+                if (status.StartsWith("Failed", StringComparison.Ordinal))
+                    Ui.TextColored(T.Warn, status);
+                else
+                    Ui.TextDisabled(status);
+            }
+            Ui.PopId();
+        }
+        if (remove != null)
+            PluginManager.RemoveRepo(remove);
+        if (repos.Count < ThirdParty.MaxRepos)
+        {
+            Ui.SetNextItemWidth(320 * Z);
+            var enter = Ui.InputTextWithHint("##newrepo", "https://", ref _newRepo, ThirdParty.MaxUrl, InputTextFlags.EnterReturnsTrue);
+            Ui.SameLine(0, 6 * Z);
+            if ((Ui.Button("Add") || enter) && _newRepo.Trim().Length > 0)
+            {
+                _repoError = PluginManager.AddRepo(_newRepo.Trim());
+                if (_repoError == null)
+                    _newRepo = "";
+            }
+        }
+        if (_repoError != null)
+            Ui.TextColored(T.Bad, _repoError);
+        if (repos.Count > 0)
+            Ui.TextColored(T.Warn, ThirdParty.Warning);
+        if (PluginManager.ThirdPartyWaiting)
+            Ui.TextDisabled(PluginManager.OfficialListPending ? "Waiting for the official plugin list." : "Third-party repositories need the official plugin list.");
     }
 }

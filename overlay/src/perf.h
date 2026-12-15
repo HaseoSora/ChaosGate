@@ -78,6 +78,19 @@ inline std::atomic<uint64_t> emptyRescans{0}, reads{0}, attachArmed{0};
 inline Timer hashCopy, hashFnv;
 inline std::atomic<uint64_t> prefixRejects{0};
 
+// Post filter (post_vk.cpp): GPU times in ns from timestamps, read back a few frames later.
+inline Timer postCopyNs, postFilterNs, postTotalNs;
+// Inside submit: the wait for the overlay's own frame slot, the preset's whole record and librashader's frame call.
+inline Timer submitWait, presetRecord, chainFrame;
+// GetTickCount64 of the first present, set once by MinuteTick.
+inline std::atomic<uint64_t> firstPresentMs{0};
+
+struct Scoped {
+    Timer& t;
+    const int64_t t0 = Now();
+    ~Scoped() { t.Add(Since(t0)); }
+};
+
 inline uint64_t IntervalMs()
 {
 #ifdef CG_TEST

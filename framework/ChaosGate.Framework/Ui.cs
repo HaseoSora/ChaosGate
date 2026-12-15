@@ -169,6 +169,21 @@ public static unsafe class Ui
         return r;
     }
 
+    // ChaosGate's own windows stay above a post filter that covers plugin windows.
+    internal static bool BeginOwn(string name, WindowFlags flags = WindowFlags.None)
+    {
+        var r = Begin(name, flags);
+        A->UiOwnWindow();
+        return r;
+    }
+
+    internal static bool BeginOwn(string name, ref bool open, WindowFlags flags = WindowFlags.None)
+    {
+        var r = Begin(name, ref open, flags);
+        A->UiOwnWindow();
+        return r;
+    }
+
     public static void End()
     {
         if (_windows <= _windowFloor)
@@ -298,12 +313,20 @@ public static unsafe class Ui
 
     public static bool SliderFloat(string label, ref float value, float min, float max, string format = "%.2f")
     {
-        fixed (byte* p = U(label)) fixed (byte* f = U(format)) fixed (float* v = &value) return A->SliderFloat(p, v, min, max, f) != 0;
+        var lifted = MenuFade.Lift(label);
+        bool r;
+        fixed (byte* p = U(label)) fixed (byte* f = U(format)) fixed (float* v = &value) r = A->SliderFloat(p, v, min, max, f) != 0;
+        MenuFade.After(label, lifted);
+        return r;
     }
 
     public static bool SliderInt(string label, ref int value, int min, int max, string format = "%d")
     {
-        fixed (byte* p = U(label)) fixed (byte* f = U(format)) fixed (int* v = &value) return A->SliderInt(p, v, min, max, f) != 0;
+        var lifted = MenuFade.Lift(label);
+        bool r;
+        fixed (byte* p = U(label)) fixed (byte* f = U(format)) fixed (int* v = &value) r = A->SliderInt(p, v, min, max, f) != 0;
+        MenuFade.After(label, lifted);
+        return r;
     }
 
     public static bool InputInt(string label, ref int value, int step = 1)
@@ -334,8 +357,8 @@ public static unsafe class Ui
             _inputWas = new byte[size];
         }
         var buf = _inputBuf.AsSpan(0, size);
-        var n = Encoding.UTF8.GetBytes((value ?? "").AsSpan(0, Math.Min((value ?? "").Length, maxBytes)), buf);
-        n = Math.Min(n, maxBytes);
+        // Stops at a whole character when the text does not fit.
+        System.Text.Unicode.Utf8.FromUtf16(value ?? "", buf[..^1], out var read, out var n);
         buf[n] = 0;
         buf[..n].CopyTo(_inputWas);
         bool r;
@@ -350,7 +373,7 @@ public static unsafe class Ui
         if (len < 0)
             len = size;
         // Unchanged bytes decode to the string already held; skip the new string.
-        if (len == n && buf[..len].SequenceEqual(_inputWas.AsSpan(0, n)) && value != null && n == Encoding.UTF8.GetByteCount(value))
+        if (len == n && buf[..len].SequenceEqual(_inputWas.AsSpan(0, n)) && value != null && read == value.Length)
             return r;
         var text = Encoding.UTF8.GetString(buf[..len]);
         if (text != value)
@@ -460,7 +483,7 @@ public static unsafe class Ui
     public static void EndTooltip() => A->EndTooltip();
 
     /// <summary>Size 0 keeps the current size.</summary>
-    public static void PushFont(Font font, float size = 0f) => A->PushFont((int)font, size);
+    public static void PushFont(Font font, float size = 0f) => A->PushFont((int)font, size * Zoom);
     public static void PopFont() => A->PopFont();
 
     public static bool ColorEdit(string label, ref Vector4 color, bool alpha = false)
@@ -472,8 +495,11 @@ public static unsafe class Ui
         return r;
     }
 
-    // Same factor the "Text and UI size" setting applies to fonts.
-    internal static float Scale => Style.Scale;
+    // Same factor the "Text and UI size" setting applies to fonts, times the manager's zoom while it draws.
+    internal static float Scale => Style.Scale * Zoom;
+
+    // Set only around the manager's own window; plugin code never runs inside it.
+    internal static float Zoom = 1f;
 
     public static bool ToggleButton(string label, ref bool value)
     {
@@ -566,26 +592,30 @@ internal static class Shape
     }
 }
 
-/// <summary>Custom drawing on the current window (or on top of everything with foreground: true).</summary>
+/// <summary>Custom drawing on the current window, or over every plugin window with foreground: true.</summary>
 public static unsafe class Draw
 {
     private static NativeApi* A => Native.Api;
     private static int Layer(bool fg) => fg ? 1 : 0;
 
+    // ImGui's style alpha does not reach these calls; set while the faded menu windows draw.
+    internal static float Fade = 1f;
+    private static Vector4 F(Vector4 c) => Fade < 1f ? c with { W = c.W * Fade } : c;
+
     public static void Line(Vector2 a, Vector2 b, Vector4 color, float thickness = 1f, bool foreground = false) =>
-        A->DrawLine(Layer(foreground), a, b, color, thickness);
+        A->DrawLine(Layer(foreground), a, b, F(color), thickness);
 
     public static void Rect(Vector2 min, Vector2 max, Vector4 color, float rounding = 0f, float thickness = 1f, bool foreground = false) =>
-        A->DrawRect(Layer(foreground), min, max, color, rounding, thickness);
+        A->DrawRect(Layer(foreground), min, max, F(color), rounding, thickness);
 
     public static void RectFilled(Vector2 min, Vector2 max, Vector4 color, float rounding = 0f, bool foreground = false) =>
-        A->DrawRectFilled(Layer(foreground), min, max, color, rounding);
+        A->DrawRectFilled(Layer(foreground), min, max, F(color), rounding);
 
     public static void Gradient(Vector2 min, Vector2 max, Vector4 topLeft, Vector4 topRight, Vector4 bottomRight, Vector4 bottomLeft, bool foreground = false) =>
-        A->DrawRectGradient(Layer(foreground), min, max, topLeft, topRight, bottomRight, bottomLeft);
+        A->DrawRectGradient(Layer(foreground), min, max, F(topLeft), F(topRight), F(bottomRight), F(bottomLeft));
 
     public static void Triangle(Vector2 a, Vector2 b, Vector2 c, Vector4 color, bool foreground = false) =>
-        A->DrawTriangleFilled(Layer(foreground), a, b, c, color);
+        A->DrawTriangleFilled(Layer(foreground), a, b, c, F(color));
 
     /// <summary>Most points <see cref="Polygon"/> and <see cref="Polyline"/> take; longer spans draw nothing.</summary>
     public const int MaxPolyPoints = 1024;
@@ -596,7 +626,7 @@ public static unsafe class Draw
     {
         if (points.Length is < 3 or > MaxPolyPoints)
             return;
-        fixed (Vector2* p = points) A->DrawPolygon(Layer(foreground), (Vec2*)p, points.Length, color);
+        fixed (Vector2* p = points) A->DrawPolygon(Layer(foreground), (Vec2*)p, points.Length, F(color));
     }
 
     /// <summary>Connected line through 2 to <see cref="MaxPolyPoints"/> points; closed joins the last point to the first. API level 9.</summary>
@@ -604,7 +634,7 @@ public static unsafe class Draw
     {
         if (points.Length is < 2 or > MaxPolyPoints)
             return;
-        fixed (Vector2* p = points) A->DrawPolyline(Layer(foreground), (Vec2*)p, points.Length, color, thickness, closed ? (byte)1 : (byte)0);
+        fixed (Vector2* p = points) A->DrawPolyline(Layer(foreground), (Vec2*)p, points.Length, F(color), thickness, closed ? (byte)1 : (byte)0);
     }
 
     public static void Diamond(Vector2 center, float radius, Vector4 color, bool foreground = false)
@@ -655,7 +685,7 @@ public static unsafe class Draw
 
     public static void Text(Vector2 pos, Vector4 color, string text, Font font = Font.Body, float size = 0f, bool foreground = false)
     {
-        fixed (byte* p = Ui.U(text)) A->DrawText(Layer(foreground), pos, color, p, (int)font, size);
+        fixed (byte* p = Ui.U(text)) A->DrawText(Layer(foreground), pos, F(color), p, (int)font, size);
     }
 
     /// <summary>Draws a texture into min..max. uv0/uv1 select the part of it (0..1); tint multiplies it (sRGB, white = unchanged).
@@ -664,7 +694,7 @@ public static unsafe class Draw
     {
         var h = texture.Handle;
         if (h != 0)
-            A->DrawImage(Layer(foreground), h, min, max, uv0, uv1, tint);
+            A->DrawImage(Layer(foreground), h, min, max, uv0, uv1, F(tint));
     }
 
     public static void Image(GameTexture texture, Vector2 min, Vector2 max, bool foreground = false) =>

@@ -165,13 +165,46 @@ internal unsafe struct NativeApi
     public delegate* unmanaged[SuppressGCTransition]<byte> ClientUiHidden;
     public delegate* unmanaged[SuppressGCTransition]<byte, void> UiSuppress;
 
-    public delegate* unmanaged<byte*, StreamedTexture*, uint, uint, uint> TexStreamOpen;
+    // Rows of the 32-byte layout before ArtFormat; the framework uses TexStreamOpen2.
+    public delegate* unmanaged<byte*, void*, uint, uint, uint> TexStreamOpen;
     public delegate* unmanaged<uint, void> TexStreamClose;
 
     public delegate* unmanaged<byte> RootMode;
     public delegate* unmanaged<int, ulong, uint*, byte> RootArmEx;
     // Takes the overlay's code-write lock.
     public delegate* unmanaged<ulong, uint, byte*, byte*, byte, byte> CodeSwap;
+
+    public delegate* unmanaged<NativeCrtState*, uint, byte> CrtState;
+    public delegate* unmanaged<NativePostFilter*, uint, void> PostFilterSet;
+    public delegate* unmanaged<byte> PostFilterStatus;
+
+    // Take the overlay's code-write lock.
+    public delegate* unmanaged<byte*, uint, byte, uint*, ulong> CaveAt;
+    public delegate* unmanaged<byte*, ulong, uint, byte*, uint, byte> CaveWrite;
+
+    public delegate* unmanaged<byte*, StreamedTexture*, uint, uint, uint> TexStreamOpen2;
+    public delegate* unmanaged<byte*, uint, byte> PostFilterMessage;
+    public delegate* unmanaged<void> UiOwnWindow;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativePostFilter
+{
+    public uint Kind, Resolution;
+    public float Thickness, Scanline, Mask, Curvature, Sharpness, Corners, Gain, Saturation;
+    public byte* Preset, Library;
+    public uint Area, Overlay;
+    public byte* Params;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct NativeCrtState
+{
+    public byte Available, Kind, Aspect, ImageFilter;
+    public uint CrtResolution;
+    public float Thickness, Gain, Saturation;
+    public fixed float Controls[14];
+    public Vec2 PicturePos, PictureSize;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -230,9 +263,9 @@ internal struct Vec4
 internal static unsafe class Native
 {
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 21;
+    public const uint ApiVersion = 30;
 #else
-    public const uint ApiVersion = 20;
+    public const uint ApiVersion = 29;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;

@@ -48,9 +48,10 @@ internal static partial class Installer
         if (IconOf(e) is not { } tex)
             return;
         var p = Ui.CursorScreenPos;
-        ChaosGate.Draw.Image(tex, p, p + new Vector2(IconSide, IconSide));
-        Ui.Dummy(new Vector2(IconSide, IconSide));
-        Ui.SameLine(0, 8);
+        var side = IconSide * Z;
+        ChaosGate.Draw.Image(tex, p, p + new Vector2(side, side));
+        Ui.Dummy(new Vector2(side, side));
+        Ui.SameLine(0, 8 * Z);
     }
 
     private static GameTexture? IconOf(PluginEntry e)
