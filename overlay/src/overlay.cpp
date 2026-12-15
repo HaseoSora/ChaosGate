@@ -821,10 +821,11 @@ void PrepareSplit(ImDrawData* dd)
     g_splitReady = false;
     g_splitRun = nullptr;
     const ImDrawCallback reset = ImGui::GetPlatformIO().DrawCallback_ResetRenderState;
-    if (!dd || !reset || g_ownWindows.empty() || !SplitWanted()) {
+    const bool wanted = SplitWanted();
+    if (!wanted)
         g_splitLogged = false;
+    if (!dd || !reset || g_ownWindows.empty() || !wanted)
         return;
-    }
     g_splitOwn.resize(0);
     for (ImGuiWindow* w : GImGui->Windows)
         if (w->Active && w->DrawList && OwnWindow(w))
