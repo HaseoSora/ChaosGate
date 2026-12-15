@@ -141,7 +141,7 @@ internal static partial class PluginManager
             }
             // A failed update (for example one copied while its files were still being written) is retried
             // only once the plugin source changes again.
-            if (State.AutoUpdate && e.Available != null && !e.OfferIsDownload && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
+            if (State.AutoUpdate && e.Available != null && !e.OfferIsDownload && !e.NameConflict && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
                 && Hash(e.Available) != e.TriedAvailableHash)
             {
                 AutoUpdate(e);

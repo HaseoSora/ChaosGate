@@ -55,6 +55,60 @@ internal static partial class SettingsCleanup
         }, TaskScheduler.Default);
     }
 
+    /// <summary>Render thread. Renames pluginConfigs/name to name.third-party, or the first free name.third-party-N,
+    /// on a worker; done gets null or why nothing was moved.</summary>
+    public static void MoveAside(string internalName, Action<string?> done)
+    {
+        if (!PluginSignature.ValidName(internalName) || !DirectChild(internalName))
+        {
+            done("its settings folder name cannot be used");
+            return;
+        }
+        _work = _work.ContinueWith(_ =>
+        {
+            string? error;
+            try
+            {
+                lock (Gate)
+                    error = Aside(internalName);
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+            }
+            if (error != null)
+                Host.Log($"{internalName}: settings folder not moved aside: {error}");
+            done(error);
+        }, TaskScheduler.Default);
+    }
+
+    private static string? Aside(string name)
+    {
+        var dir = Path.Combine(Root, name);
+        if (!Present(dir))
+            return null;
+        for (var n = 1; n <= 99; n++)
+        {
+            var aside = Path.Combine(Root, n == 1 ? $"{name}.third-party" : $"{name}.third-party-{n}");
+            if (Present(aside))
+                continue;
+            try
+            {
+                if ((File.GetAttributes(dir) & FileAttributes.Directory) == 0)
+                    File.Move(dir, aside);
+                else
+                    Directory.Move(dir, aside);
+                Host.Log($"{name}: settings folder moved to {Path.GetFileName(aside)}");
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return Present(dir) && !Present(aside) ? "its settings folder is in use" : ex.Message;
+            }
+        }
+        return "no free name for its settings folder";
+    }
+
     /// <summary>Start worker, before any plugin loads. Folders of plugins installed again are kept.</summary>
     public static void RunPending(Func<string, bool> installed)
     {
