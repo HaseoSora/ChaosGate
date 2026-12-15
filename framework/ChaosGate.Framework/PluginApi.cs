@@ -48,6 +48,7 @@ public sealed class PluginManifest
             var m = JsonSerializer.Deserialize<PluginManifest>(File.ReadAllText(path), Json.Options);
             if (m == null || m.InternalName.Length == 0 || m.Assembly.Length == 0)
                 return null;
+            m.Name = ThirdParty.Clip(m.Name ?? "", 64, lines: false);
             if (m.Name.Length == 0)
                 m.Name = m.InternalName;
             m.Clients = (m.Clients ?? Array.Empty<string>()).Where(c => c != null).ToArray();

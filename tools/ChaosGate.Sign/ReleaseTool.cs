@@ -49,6 +49,8 @@ internal static class ReleaseTool
     /// <summary>Zips one plugin folder into outDir and returns its unsigned entry.</summary>
     public static SignedPlugin Pack(string pluginDir, string outDir, string urlBase)
     {
+        if (PluginSignature.ManifestName(pluginDir) == null)
+            throw new InvalidOperationException("plugin.json repeats a key or has a Name that is not text");
         var m = JsonSerializer.Deserialize<PluginJson>(File.ReadAllText(Path.Combine(pluginDir, "plugin.json")), PluginSignature.Json)
                 ?? throw new InvalidOperationException("plugin.json is empty");
         if (!PluginSignature.ValidName(m.InternalName))
