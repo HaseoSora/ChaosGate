@@ -10,6 +10,7 @@ internal sealed record PluginHold(string Badge, bool Bad, string Text);
 internal static partial class PluginManager
 {
     public const string WaitingText = "Waiting for an update for this game version.";
+    public const string ConflictText = "An official plugin now uses this name.";
 
     private static ListStore? _listStore, _testingStore;
     private static ClientBlock? _overlayOff;
@@ -142,6 +143,7 @@ internal static partial class PluginManager
             return e.HoldCached;
         var hold = _overlayOff != null ? new PluginHold("PAUSED", false, OverlayOffText)
             : RevokedBy(m) is { } r ? new PluginHold("REVOKED", true, "Revoked: " + Sentence(r.Reason))
+            : e.NameConflict ? new PluginHold("CONFLICT", false, ConflictText)
             : e.InstalledOfficial && !ForThisGame(m) ? new PluginHold("WAITING", false, WaitingText) : null;
         if (!render)
             return hold;
@@ -180,6 +182,7 @@ internal static partial class PluginManager
     // one whose hold was lifted loads again if it is switched on.
     private static void SyncHolds()
     {
+        UpdateConflicts();
         foreach (var e in Entries.Values.ToList())
         {
             if (HoldOf(e) is not { } h)
