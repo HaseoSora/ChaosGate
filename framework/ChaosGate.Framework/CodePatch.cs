@@ -140,11 +140,18 @@ public sealed unsafe partial class GameMemory
             for (var attempt = 0; attempt < 3; attempt++)
             {
                 ulong at;
+                uint reason;
                 fixed (byte* k = keyZ)
-                    at = Native.Api->CaveAt(k, (uint)capacity, fresh);
+                    at = Native.Api->CaveAt(k, (uint)capacity, fresh, &reason);
                 if (at == 0)
                 {
-                    Host.Log($"code cave {key}: no room within 2 GB of the client image");
+                    Host.Log($"code cave {key}: " + reason switch
+                    {
+                        2 => "no free memory within 2 GB of the client image",
+                        3 => "the cave arena is full",
+                        4 => "too many caves",
+                        _ => "refused",
+                    });
                     return 0;
                 }
                 var bytes = build((nint)at);
@@ -166,6 +173,9 @@ public sealed unsafe partial class GameMemory
                         break;
                     case 2:
                         Host.Log($"code cave {key}: VirtualProtect failed");
+                        return 0;
+                    case 4:
+                        Host.Log($"code cave {key}: its page stayed writable, not used");
                         return 0;
                     default:
                         fresh = 0;

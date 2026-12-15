@@ -17,6 +17,7 @@ namespace {
 
 std::mutex g_codeWrite;
 #ifdef CG_TEST
+std::atomic<bool> g_failCaveRestore{false};
 std::mutex g_trapOnly;
 std::atomic<bool> g_split{false};
 #endif
@@ -124,7 +125,7 @@ uint8_t SwapQword(uint64_t block, uint32_t shift, uint32_t len, const uint8_t* f
 struct Cave {
     char key[kCaveKeyMax + 1];
     uint32_t offset, capacity;
-    bool current;
+    bool current, writable;
 };
 constexpr uint32_t kMaxCaves = 256;
 Cave g_caves[kMaxCaves];
@@ -357,8 +358,11 @@ bool WritePointer(void** slot, void* value)
     return true;
 }
 
-uint64_t CaveAt(const char* key, uint32_t capacity, uint8_t fresh)
+uint64_t CaveAt(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason)
 {
+    uint32_t why = kCaveBadArgs;
+    if (reason)
+        *reason = why;
     const uint32_t cap = CaveCapacity(capacity);
     if (!CaveKeyOk(key) || !cap)
         return 0;
@@ -369,15 +373,21 @@ uint64_t CaveAt(const char* key, uint32_t capacity, uint8_t fresh)
     uint64_t at = 0;
     {
         std::lock_guard<std::mutex> l(g_codeWrite);
-        if (EnsureArena(base, size, note, sizeof(note))) {
-            if (const Cave* c = CurrentCave(key); c && !fresh && c->capacity == cap)
-                at = (uint64_t)(g_arena + c->offset);
-            else if (g_caveCount < kMaxCaves && g_arenaUsed + cap <= kCaveArena)
-                at = (uint64_t)(g_arena + g_arenaUsed);
-        }
+        if (!EnsureArena(base, size, note, sizeof(note)))
+            why = kCaveNoMemory;
+        else if (const Cave* c = CurrentCave(key); c && !fresh && c->capacity == cap)
+            at = (uint64_t)(g_arena + c->offset);
+        else if (g_caveCount == kMaxCaves)
+            why = kCaveLimit;
+        else if (g_arenaUsed + cap > kCaveArena)
+            why = kCaveArenaFull;
+        else
+            at = (uint64_t)(g_arena + g_arenaUsed);
     }
     if (note[0])
         Log("%s", note);
+    if (reason)
+        *reason = at ? kCaveOk : why;
     return at;
 }
 
@@ -401,7 +411,7 @@ uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const ui
             for (uint32_t i = len; i < cap; i++)
                 if (at[i] != 0xCC)
                     return kMismatch;
-            return kDone;
+            return c->writable ? kNotRestored : kDone;
         }
         if (address != (uint64_t)(g_arena + g_arenaUsed) || g_caveCount == kMaxCaves || g_arenaUsed + cap > kCaveArena)
             return kRefused;
@@ -415,6 +425,10 @@ uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const ui
             DWORD tmp = 0;
             if (!VirtualProtect(at, cap, PAGE_EXECUTE_READ, &tmp))
                 restoreError = GetLastError();
+#ifdef CG_TEST
+            if (g_failCaveRestore.load(std::memory_order_relaxed))
+                restoreError = ERROR_ACCESS_DENIED;
+#endif
             FlushInstructionCache(GetCurrentProcess(), at, cap);
             if (c)
                 c->current = false;
@@ -423,6 +437,7 @@ uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const ui
             n.offset = g_arenaUsed;
             n.capacity = cap;
             n.current = true;
+            n.writable = restoreError != 0;
             g_arenaUsed += cap;
         }
     }
@@ -430,14 +445,17 @@ uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const ui
         Log("code cave %s: VirtualProtect failed (%lu)", key, protectError);
         return kProtectFailed;
     }
-    if (restoreError)
-        Log("code cave %s: protection not restored (%lu)", key, restoreError);
+    if (restoreError) {
+        Log("code cave %s at 0x%llX: protection not restored (%lu), not used", key, (unsigned long long)address, restoreError);
+        return kNotRestored;
+    }
     Log("code cave %s at 0x%llX, %u of %u bytes", key, (unsigned long long)address, len, cap);
     return kDone;
 }
 
 #ifdef CG_TEST
 void TestSplitLock(bool on) { g_split.store(on, std::memory_order_relaxed); }
+void TestFailCaveRestore(bool on) { g_failCaveRestore.store(on, std::memory_order_relaxed); }
 uint64_t TestCaveArena()
 {
     std::lock_guard<std::mutex> l(g_codeWrite);
