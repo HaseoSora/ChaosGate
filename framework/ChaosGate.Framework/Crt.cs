@@ -61,7 +61,7 @@ public readonly struct CrtFilter
 
 public sealed unsafe partial class GameInfo
 {
-    /// <summary>The game's CRT filter (API level 17). HUD windows (<see cref="UiLayer.Hud"/>) already follow it.</summary>
+    /// <summary>The game's CRT filter (API level 17). <see cref="PostFilter"/> does not run while it is on.</summary>
     public CrtFilter Crt
     {
         get

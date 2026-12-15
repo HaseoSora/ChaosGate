@@ -15,6 +15,7 @@
 #include "memory.h"
 #include "overlay.h"
 #include "perf.h"
+#include "post_dx12.h"
 #include "renderer.h"
 #include "safemem.h"
 #include "texswap_dx12.h"
@@ -438,6 +439,7 @@ bool ShutdownBackendLocked()
 void ReleaseGpu()
 {
     overlay::WithRenderLocks([] { ShutdownBackendLocked(); });
+    ::cg::post::dx12::Release();
     SafeRelease(g_gpu.list);
     for (auto& a : g_gpu.alloc)
         SafeRelease(a);
@@ -666,6 +668,7 @@ bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
         g_checkRemoved = true;
         return false;
     }
+    ::cg::post::dx12::SlotDone(slot);
     IDXGISwapChain3* sc3 = nullptr;
     if (FAILED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) || !sc3) {
         LOG_ONCE("dx12: swapchain has no IDXGISwapChain3; overlay frame skipped");
@@ -704,6 +707,8 @@ bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
     g_gpu.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     g_gpu.list->SetDescriptorHeaps(1, &g_gpu.srvHeap);
     ImGui_ImplDX12_RenderDrawData(dd, g_gpu.list);
+    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    ::cg::post::dx12::Record({g_gpu.device, g_gpu.queue, fmt, (UINT)bd.Width, bd.Height, kRing, &WaitIdle}, g_gpu.list, bb, rtv, slot);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     g_gpu.list->ResourceBarrier(1, &barrier);

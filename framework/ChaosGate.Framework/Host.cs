@@ -116,6 +116,7 @@ internal static unsafe class Host
             else if (unbalanced)
                 StackWarning(e, "Draw");
         }
+        PostFilter.Apply();
         // After the draws, so a plugin's Initialize and its first Draw fall in different frames.
         if (!PluginManager.Started)
         {

@@ -150,7 +150,7 @@ void MinuteTick()
     const uint64_t rescans = Take(emptyRescans), rd = Take(reads), attached = Take(attachArmed);
     const Snap hc = Take(hashCopy), hf = Take(hashFnv);
     const uint64_t rejects = Take(prefixRejects);
-    const Snap cc = Take(crtCpu), ch = Take(crtHudNs), cx = Take(crtCompositeNs), cs = Take(crtSharpNs), ct = Take(crtTotalNs);
+    const Snap pc = Take(postCopyNs), pf = Take(postFilterNs), pt = Take(postTotalNs);
     if (due == 0)
         return;
     if (dp)
@@ -174,12 +174,11 @@ void MinuteTick()
             "%llu ruled out by their first rows",
             (unsigned long long)hc.n, (unsigned long long)hc.sum, (unsigned long long)hc.max, (unsigned long long)hf.sum,
             (unsigned long long)hf.max, (unsigned long long)rejects);
-    if (cc.n || ct.n)
-        Log("perf: HUD layer in the last minute: %llu frames, CPU split avg/max %llu/%llu us; GPU avg/max us over %llu frames, from "
-            "the end of earlier queue work to the end of the overlay's pass: HUD layer %.1f/%.1f, composite %.1f/%.1f, sharp "
-            "%.1f/%.1f, overlay total %.1f/%.1f",
-            (unsigned long long)cc.n, cc.Avg(), (unsigned long long)cc.max, (unsigned long long)ct.n, ch.Avg() / 1000.0, ch.max / 1000.0,
-            cx.Avg() / 1000.0, cx.max / 1000.0, cs.Avg() / 1000.0, cs.max / 1000.0, ct.Avg() / 1000.0, ct.max / 1000.0);
+    if (pt.n)
+        Log("perf: post filter in the last minute: %llu frames, GPU avg/max us from the end of earlier queue work: copy %.1f/%.1f, "
+            "filter %.1f/%.1f, total %.1f/%.1f",
+            (unsigned long long)pt.n, pc.Avg() / 1000.0, pc.max / 1000.0, pf.Avg() / 1000.0, pf.max / 1000.0, pt.Avg() / 1000.0,
+            pt.max / 1000.0);
 }
 
 } // namespace perf
