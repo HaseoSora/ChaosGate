@@ -428,6 +428,7 @@ internal static partial class PluginManager
         _treeTicks = 0;
         Rescan();
         times.Phase("rescan", $"tree hashes {Perf.Ms(_treeTicks)} ms");
+        SettingsCleanup.RunPending(n => Entries.TryGetValue(n, out var e) && e.Installed != null);
         // Versions published while the game was closed never raise a watcher event.
         if (State.AutoUpdate)
             w.Updates.AddRange(Entries.Values.Where(e => e.UpdateAvailable && !e.OfferIsDownload));

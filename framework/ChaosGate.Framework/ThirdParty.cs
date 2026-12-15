@@ -90,22 +90,27 @@ internal static class ThirdParty
 
     public static string DisplayName(SignedPlugin p) => p.Name.Length > 0 ? p.Name : p.InternalName;
 
-    // Cyrillic and Greek letters that read as the Latin letter below them, after lower-casing.
-    private const string Lookalike = "аеорсухіјѕԁһкмнтвαβεζηικμνορτυχ";
-    private const string LookalikeLatin = "aeopcyxijsdhkmhtbabezhikmnoptyx";
+    // Capitals and small letters read differently (Greek Ν is N, ν is v), so each case has its own table.
+    private const string UpperLookalike = "АВЕКМНОРСТХУІЈЅҺԚԜΑΒΕΖΗΙΚΜΝΟΡΤΥΧՍՕ";
+    private const string UpperLatin = "abekmhopctxyijshqwabezhikmnoptyxuo";
+    private const string LowerLookalike = "авекмнорстхуіјѕһԁԛԝαβγεζηικμνορτυχωսօհոɑıȷɡᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘʀꜱᴛᴜᴠᴡʏᴢ";
+    private const string LowerLatin = "abekmhopctxyijshdqwabyeznikuvoptuxwuohnaijgabcdefghijklmnoprstuvwyz";
 
     /// <summary>The form two display names are compared in: NFKC, no marks, format characters or blank letters, single spaces, lower case, common lookalikes as Latin.</summary>
     public static string Fold(string s)
     {
-        var sb = new StringBuilder(s.Length);
+        string n;
+        try { n = s.Normalize(NormalizationForm.FormKC); }
+        catch (ArgumentException) { n = s; }
+        var sb = new StringBuilder(n.Length);
         var space = false;
-        foreach (var c in s.Normalize(NormalizationForm.FormKC))
+        foreach (var r in n.EnumerateRunes())
         {
-            var cat = char.GetUnicodeCategory(c);
-            if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format || char.IsControl(c)
-                || c is '\u115F' or '\u1160' or '\u3164' or '\uFFA0' or '\u2800')
+            var cat = Rune.GetUnicodeCategory(r);
+            if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format || Rune.IsControl(r)
+                || r.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x2800)
                 continue;
-            if (cat == UnicodeCategory.SpaceSeparator || char.IsWhiteSpace(c))
+            if (cat == UnicodeCategory.SpaceSeparator || Rune.IsWhiteSpace(r))
             {
                 space = sb.Length > 0;
                 continue;
@@ -113,9 +118,21 @@ internal static class ThirdParty
             if (space)
                 sb.Append(' ');
             space = false;
+            if (!r.IsBmp)
+            {
+                sb.Append(Rune.ToLowerInvariant(r).ToString());
+                continue;
+            }
+            var c = (char)r.Value;
+            var k = UpperLookalike.IndexOf(c);
+            if (k >= 0)
+            {
+                sb.Append(UpperLatin[k]);
+                continue;
+            }
             var l = char.ToLowerInvariant(c);
-            var k = Lookalike.IndexOf(l);
-            sb.Append(k >= 0 ? LookalikeLatin[k] : l);
+            k = l == c ? LowerLookalike.IndexOf(c) : -1;
+            sb.Append(k >= 0 ? LowerLatin[k] : l);
         }
         return sb.ToString();
     }
@@ -214,10 +231,18 @@ internal static class ThirdParty
         p.History = null;
     }
 
-    private static string Clip(string s, int max, bool lines)
+    /// <summary>Drops control and format characters (keeping newlines when lines is set), trims, and cuts to max UTF-16 units without splitting a pair.</summary>
+    internal static string Clip(string s, int max, bool lines)
     {
-        var t = new string(s.Where(c => lines && c == '\n' || !char.IsControl(c) && char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format).ToArray()).Trim();
-        return t.Length > max ? t[..max] : t;
+        var sb = new StringBuilder(Math.Min(s.Length, max + 2));
+        foreach (var r in s.EnumerateRunes())
+            if (lines && r.Value == '\n' || !Rune.IsControl(r) && Rune.GetUnicodeCategory(r) != UnicodeCategory.Format)
+                sb.Append(r.ToString());
+        var t = sb.ToString().Trim();
+        if (t.Length <= max)
+            return t;
+        var cut = char.IsHighSurrogate(t[max - 1]) ? max - 1 : max;
+        return t[..cut].TrimEnd();
     }
 
     private static bool IsHash(string s) => s.Length == 64 && s.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');

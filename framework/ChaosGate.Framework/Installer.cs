@@ -779,7 +779,7 @@ internal static unsafe partial class Installer
                     }
                     else
                     {
-                        var settingsGone = deleteSettings && DeleteSettings(name);
+                        var settingsGone = deleteSettings && SettingsCleanup.Queue(name);
                         if (settingsGone)
                             _settingsRecheck = (name, Environment.TickCount64 + 3000);
                         Notifications.Add("Uninstalled", m.Name + (settingsGone ? ", settings deleted" : ", settings kept"));
@@ -1264,33 +1264,18 @@ internal static unsafe partial class Installer
     // A plugin whose unload finished late may have saved its settings again.
     private static (string Name, long Due)? _settingsRecheck;
 
+    private static readonly HashSet<string> _settingsDeferred = new(StringComparer.OrdinalIgnoreCase);
+
     private static void RecheckDeletedSettings()
     {
+        while (SettingsCleanup.Deferred.TryDequeue(out var name))
+            if (_settingsDeferred.Add(name))
+                Notifications.Add("Settings in use", $"{name}: settings are deleted at the next start");
         if (_settingsRecheck is not { } r || Environment.TickCount64 < r.Due)
             return;
         _settingsRecheck = null;
         if (!PluginManager.Entries.TryGetValue(r.Name, out var e) || e.Installed == null)
-            DeleteSettings(r.Name);
-    }
-
-    private static bool DeleteSettings(string internalName)
-    {
-        var root = Path.GetFullPath(Path.Combine(Host.HomeDir, "pluginConfigs"));
-        var dir = Path.GetFullPath(Host.ConfigDir(internalName));
-        // The name comes from a plugin's manifest; only a direct child of pluginConfigs is removed.
-        if (internalName.Length == 0 || !string.Equals(Path.GetDirectoryName(dir), root, StringComparison.OrdinalIgnoreCase))
-            return false;
-        try
-        {
-            if (Directory.Exists(dir))
-                Directory.Delete(dir, true);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Host.Log($"{internalName}: settings folder not deleted: {ex.Message}");
-            return false;
-        }
+            SettingsCleanup.Queue(r.Name);
     }
 
     // Win32 clipboard on a worker thread: opening it can wait on another program's window.
