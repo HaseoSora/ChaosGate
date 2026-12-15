@@ -19,6 +19,7 @@ internal static partial class PluginManager
         public Action<PluginEntry, bool>? Done;
         // Settings a replaced plugin left in pluginConfigs/Name since the replace began are moved aside again.
         public bool SettingsAside;
+        public volatile bool Cancelled;
 
         // Render thread only.
         public bool ReleaseInFlight, TrackSource, MissedScan;
@@ -278,7 +279,7 @@ internal static partial class PluginManager
                 j.TreeMismatch = true;
             else if (j.Hash != j.SourceHash)
                 j.Error = "the plugin files changed while they were copied";
-            else if (j.SettingsAside && SettingsCleanup.AsideNow(j.Name, out _) is { } why)
+            else if (j.SettingsAside && SettingsCleanup.AsideNow(j.Name, out _, () => j.Cancelled) is { } why)
                 j.Error = why;
         }
         catch (Exception ex)
@@ -308,6 +309,7 @@ internal static partial class PluginManager
     {
         if (!Copies.Remove(name, out var j))
             return;
+        j.Cancelled = true;
         if (j.ReleaseInFlight)
             InFlight.Remove(name);
         j.ReleaseInFlight = false;

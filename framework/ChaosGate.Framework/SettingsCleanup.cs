@@ -72,7 +72,7 @@ internal static partial class SettingsCleanup
     }
 
     /// <summary>Worker. MoveAside without the queue; waits for a running cleanup step.</summary>
-    public static string? AsideNow(string internalName, out string? moved)
+    public static string? AsideNow(string internalName, out string? moved, Func<bool>? skip = null)
     {
         moved = null;
         if (!PluginSignature.ValidName(internalName) || !DirectChild(internalName))
@@ -81,7 +81,12 @@ internal static partial class SettingsCleanup
         try
         {
             lock (Gate)
+            {
+                // Checked under the lock so a cancel's MoveBack cannot run between the check and the move.
+                if (skip?.Invoke() == true)
+                    return "the install was cancelled";
                 error = Aside(internalName, out moved);
+            }
         }
         catch (Exception ex)
         {
