@@ -94,28 +94,57 @@ internal static class ThirdParty
     private const string SmallForm = "\u1D00\u0299\u1D05\u1D07\uA730\u0262\u029C\u1D0A\u0138\u029F\u028D\u0274\u1D18\uA7AF\u0280\u1D1B";
     private const string SmallLatin = "abdefghjklmnpqrt";
 
-    /// <summary>The form two display names are compared in: a UTS #39 skeleton taken before and after NFKC and case folding, without format characters, blank letters or uncomposed marks, with single spaces, and with l, i, I, 1 and | as one letter.</summary>
-    public static string Fold(string s)
+    public enum Look { AsWritten, Lower, Upper }
+
+    /// <summary>True when two display names share a comparison key.</summary>
+    public static bool LookAlike(string a, string b)
     {
-        if (FoldCache.TryGetValue(s, out var known))
-            return known;
-        if (FoldCache.Count >= 4096)
-            FoldCache.Clear();
-        return FoldCache[s] = FoldUncached(s);
+        var x = Keys(a);
+        var y = Keys(b);
+        for (var i = 0; i < x.Length; i++)
+            if (x[i] == y[i])
+                return true;
+        return false;
     }
 
-    // About 7 us a name; Rescan folds every official name again.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> FoldCache = new(StringComparer.Ordinal);
+    /// <summary>The Fold forms of a display name in each Look, tagged so one set can hold the keys of many names.</summary>
+    public static string[] Keys(string s)
+    {
+        if (KeyCache.TryGetValue(s, out var known))
+            return known;
+        if (KeyCache.Count >= 4096)
+            KeyCache.Clear();
+        return KeyCache[s] = new[] { "=" + Fold(s, Look.AsWritten), "l" + Fold(s, Look.Lower), "u" + Fold(s, Look.Upper) };
+    }
 
-    private static string FoldUncached(string s)
+    // 15 to 50 us a name uncached; Rescan takes the keys of every official name again.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string[]> KeyCache = new(StringComparer.Ordinal);
+
+    /// <summary>A UTS #39 skeleton taken before and after NFKC, without format characters, blank letters, line separators,
+    /// spaces narrower than a thin space or uncomposed marks, and with single spaces. Lower and Upper case the name first,
+    /// so l, I, 1 and | are one letter as written, i and I lowered, and I, 1 and | raised.</summary>
+    public static string Fold(string s, Look how)
+    {
+        var t = Strip(s);
+        if (how == Look.AsWritten)
+            return Skeleton(Normalize(Skeleton(t), NormalizationForm.FormKC));
+        var up = how == Look.Upper;
+        // NFKC alone turns lunate sigma into a Greek sigma, so the skeleton also runs before it.
+        t = Skeleton(Normalize(Skeleton(Case(t, up)), NormalizationForm.FormKC));
+        return up ? Skeleton(Case(t, true, keepL: true)) : Case(Skeleton(Case(t, false)), false);
+    }
+
+    private static string Strip(string s)
     {
         var sb = new StringBuilder(s.Length);
         var space = false;
         foreach (var r in Normalize(s, NormalizationForm.FormC).EnumerateRunes())
         {
             var cat = Rune.GetUnicodeCategory(r);
-            if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format || Rune.IsControl(r)
-                || r.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x2800)
+            // Zero or under a thin space wide in Segoe UI.
+            if (cat is UnicodeCategory.NonSpacingMark or UnicodeCategory.EnclosingMark or UnicodeCategory.Format
+                    or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator || Rune.IsControl(r)
+                || r.Value is 0x115F or 0x1160 or 0x3164 or 0xFFA0 or 0x2800 or 0x2006 or 0x200A or 0x202F)
                 continue;
             if (cat == UnicodeCategory.SpaceSeparator || Rune.IsWhiteSpace(r))
             {
@@ -127,10 +156,7 @@ internal static class ThirdParty
             space = false;
             sb.Append(r.ToString());
         }
-        // NFKC alone turns lunate sigma into a Greek sigma, so the skeleton also runs before it; capitals map by their own shape before lowering.
-        var t = Normalize(Skeleton(sb.ToString()), NormalizationForm.FormKC);
-        t = Lower(Skeleton(Lower(Skeleton(t))));
-        return t.Replace('i', 'l');
+        return sb.ToString();
     }
 
     private static string Normalize(string s, NormalizationForm form)
@@ -151,17 +177,23 @@ internal static class ThirdParty
         return Normalize(sb.ToString(), NormalizationForm.FormD);
     }
 
-    private static string Lower(string s)
+    // After raising, an l is only where the skeleton turned I, 1 or | into one, so keepL leaves it.
+    private static string Case(string s, bool upper, bool keepL = false)
     {
         var sb = new StringBuilder(s.Length);
         foreach (var r in s.EnumerateRunes())
         {
+            if (keepL && r.Value == 'l')
+            {
+                sb.Append('l');
+                continue;
+            }
             var l = Rune.ToLowerInvariant(r);
             var k = l.IsBmp ? SmallForm.IndexOf((char)l.Value) : -1;
             if (k >= 0)
-                sb.Append(SmallLatin[k]);
+                sb.Append(upper ? char.ToUpperInvariant(SmallLatin[k]) : SmallLatin[k]);
             else
-                sb.Append(l.ToString());
+                sb.Append((upper ? Rune.ToUpperInvariant(r) : Rune.ToLowerInvariant(r)).ToString());
         }
         return sb.ToString();
     }
@@ -260,15 +292,19 @@ internal static class ThirdParty
         p.History = null;
     }
 
-    /// <summary>Drops control and format characters (keeping newlines when lines is set), trims, and cuts to max UTF-16 units without splitting a pair.</summary>
+    /// <summary>Drops control and format characters (keeping newlines when lines is set) and, without lines, line and paragraph separators; trims, and cuts to max UTF-16 units without splitting a pair.</summary>
     internal static string Clip(string s, int max, bool lines)
     {
         if (max <= 0)
             return "";
         var sb = new StringBuilder(Math.Min(s.Length, max + 2));
         foreach (var r in s.EnumerateRunes())
-            if (lines && r.Value == '\n' || !Rune.IsControl(r) && Rune.GetUnicodeCategory(r) != UnicodeCategory.Format)
+        {
+            var cat = Rune.GetUnicodeCategory(r);
+            if (lines && r.Value == '\n' || !Rune.IsControl(r) && cat != UnicodeCategory.Format
+                && (lines || cat is not (UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)))
                 sb.Append(r.ToString());
+        }
         var t = sb.ToString().Trim();
         if (t.Length <= max)
             return t;

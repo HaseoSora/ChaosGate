@@ -174,6 +174,7 @@ function Build-PackageStaging([string[]]$needles) {
         Build-Overlay
         Publish-Core $staging
         Copy-Item (Join-Path $root 'overlay\build-public\chaosgate_overlay.dll') (Join-Path $staging 'overlay') -Force
+        Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.txt') $staging -Force
         if ($Shared.Count) { Publish-Plugins $staging $Shared }
     }
     finally {
