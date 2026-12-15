@@ -1062,7 +1062,8 @@ bool Disabled() { return g_disabled; }
 
 void MarkOwnWindow()
 {
-    if (ImGuiWindow* w = GImGui ? GImGui->CurrentWindow : nullptr)
+    // The fallback window is every top-level window's begin-stack parent.
+    if (ImGuiWindow* w = GImGui ? GImGui->CurrentWindow : nullptr; w && !w->IsFallbackWindow)
         g_ownWindows.push_back(w);
 }
 
