@@ -144,6 +144,7 @@ internal static partial class Installer
         DrawRepos();
     }
 
+    private const string RepoHint = "https://raw.githubusercontent.com/name/plugins/main/repo.json";
     private static string _newRepo = "";
     private static string? _repoError;
 
@@ -176,8 +177,8 @@ internal static partial class Installer
             PluginManager.RemoveRepo(remove);
         if (repos.Count < ThirdParty.MaxRepos)
         {
-            Ui.SetNextItemWidth(320 * Z);
-            var enter = Ui.InputTextWithHint("##newrepo", "https://", ref _newRepo, ThirdParty.MaxUrl, InputTextFlags.EnterReturnsTrue);
+            Ui.SetNextItemWidth(MathF.Max(320 * Z, Ui.CalcTextSize(RepoHint).X + 16 * Z));
+            var enter = Ui.InputTextWithHint("##newrepo", RepoHint, ref _newRepo, ThirdParty.MaxUrl, InputTextFlags.EnterReturnsTrue);
             Ui.SameLine(0, 6 * Z);
             if ((Ui.Button("Add") || enter) && _newRepo.Trim().Length > 0)
             {
