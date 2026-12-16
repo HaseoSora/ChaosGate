@@ -38,6 +38,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ### 0.8.34
 
+- Works with client 0.1.825a.
 - Plugin settings windows open at the height of their content.
 - Plugins whose changes need a game restart say so on their card, in their settings and in a toast (API level 21).
 - Plugins reload when files in their subfolders change, such as their art.
