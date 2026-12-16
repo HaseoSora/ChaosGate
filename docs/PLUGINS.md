@@ -27,7 +27,7 @@ ChaosGate never changes game files, and plugins should not either.
    `<ChaosGate>\data` is the `data` folder next to `ChaosGate.exe`, or `%LOCALAPPDATA%\ChaosGate` when that folder is not writable.
 5. Start the game through ChaosGate, press Insert, and enable the plugin on the Installed page.
 
-After that, every build reloads the plugin in the running game, unless hot reload is off in the plugin manager's Settings.
+After that, every build reloads the plugin in the running game, unless hot reload is off in the plugin manager's Settings. A change to any file in the plugin's folder, subfolders included, counts as a build. Write files at runtime to `ConfigDirectory`, never to the plugin's own folder: a plugin whose folder changes again right after each load has its hot reload paused until it is switched off and on.
 
 A plugin outside this repo can reference `framework\ChaosGate.Framework.dll` from a ChaosGate install instead of the project. Keep `Private="false"` so the framework is not copied next to the plugin.
 

@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-
 namespace ChaosGate;
 
 // File work on plugin folders. Holds no state, so worker tasks can call it.
@@ -19,28 +17,6 @@ internal static class PluginFiles
         catch (Exception)
         {
             return null;
-        }
-    }
-
-    /// <summary>SHA-256 of the folder's top-level files in name order; empty when one cannot be read.</summary>
-    public static string Hash(string dir)
-    {
-        try
-        {
-            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[81920];
-            foreach (var f in Directory.GetFiles(dir).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-            {
-                using var s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
-                int n;
-                while ((n = s.Read(buffer, 0, buffer.Length)) > 0)
-                    sha.AppendData(buffer, 0, n);
-            }
-            return Convert.ToHexString(sha.GetHashAndReset());
-        }
-        catch (Exception)
-        {
-            return "";
         }
     }
 

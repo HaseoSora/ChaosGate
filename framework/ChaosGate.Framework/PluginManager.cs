@@ -204,8 +204,12 @@ internal sealed class PluginEntry
     internal PreparedLoad? Prepared;
     public PluginContext? PluginContext;
     public volatile PluginSession? Session;
-    // Hash of the installed files at the last load attempt, successful or not.
+    // Tree hash of the installed files at the last load attempt, successful or not; "" when it was not known yet.
     public string LoadedHash = "";
+    // Hot reload: when the last load attempt ran, and changes in a row that came soon after one.
+    public long LoadedTick;
+    public int QuickChanges;
+    public bool ReloadPaused;
     // Hash of the plugins-available folder at the last auto-update attempt; a failed update is retried only after it changes.
     public string TriedAvailableHash = "";
     public bool RetryUpdate;
@@ -828,6 +832,8 @@ internal static partial class PluginManager
         }
         e.LoadAfterRetire = false;
         e.LoadedHash = prep?.Hash ?? Hash(m);
+        e.LoadedTick = Environment.TickCount64;
+        e.ReloadPaused = false;
         if (!Accepts(m.ApiLevel))
         {
             e.Error = $"This plugin {Refusal(m.ApiLevel)}.";
