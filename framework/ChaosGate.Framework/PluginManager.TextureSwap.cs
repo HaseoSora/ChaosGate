@@ -46,6 +46,13 @@ internal static partial class PluginManager
         return SyncTextureSwap();
     }
 
+    public const string SwapRestartText = "Restart the game to show its textures.";
+
+    // The upload hooks are chosen at game start, so a request made while they are off waits for the next start.
+    public static bool SwapNeedsRestart(PluginEntry e) =>
+        _texSwapNext && TextureSwap.State is TextureSwapState.Off or TextureSwapState.LogOnly
+        && State.TextureSwap.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase);
+
     public static string PromoteText(TextureKey key, int scale) => $"{key} x{scale}";
 
     // Key requests count while the plugin is installed and not held, enabled or not, so a later enable or style change
