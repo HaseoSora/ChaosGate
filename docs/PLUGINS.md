@@ -80,6 +80,7 @@ The plugin class implements `IChaosPlugin`:
 - `Update` event: every frame on the render thread, before `Draw`.
 - `WindowMessage` event: every window message on the window thread, before the game sees it. Set `Handled = true` (and `Result`) to keep it from the game.
 - `Notify(title, text, kind)`: a corner notification. Safe from any thread.
+- `RestartNeeded(reason)`: tells the player a change shows only after restarting the game (API level 21). The plugin's card shows RESTART with the reason, its settings window shows the reason at the top, and a toast appears once per session. Pass null to clear it. Safe from any thread. A plugin that asked for texture swaps while they were off this session gets the same alert without calling it.
 - `Game.WindowHandle`, `Game.IsFocused`, `Game.Time` (seconds), `Game.ClientVersion`.
 - `Game.TextInputOpen`: chat or the login box has the keyboard. Ignore hotkeys while it is true.
 - `Game.OverlayMenuOpen`: the plugin manager is open.

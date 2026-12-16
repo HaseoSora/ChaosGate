@@ -146,6 +146,15 @@ public sealed partial class PluginContext
     public void Notify(string title, string text = "", NotifyKind kind = NotifyKind.Info) =>
         Notifications.Add(title, text, kind);
 
+    private string? _restartReason;
+
+    /// <summary>Tells the player that a change shows only after restarting the game (API level 21, any thread); null clears it.
+    /// ChaosGate marks the plugin's card and settings window and shows a toast once per session.</summary>
+    public void RestartNeeded(string? reason) =>
+        Volatile.Write(ref _restartReason, string.IsNullOrWhiteSpace(reason) ? null : reason.Trim());
+
+    internal string? RestartReason => Volatile.Read(ref _restartReason);
+
     internal void RaiseWindowMessage(WindowMessage m) => WindowMessage?.Invoke(m);
     internal void RaiseUpdate() => Update?.Invoke();
 

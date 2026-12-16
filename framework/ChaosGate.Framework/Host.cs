@@ -115,6 +115,11 @@ internal static unsafe class Host
                 PluginManager.Fault(e, error);
             else if (unbalanced)
                 StackWarning(e, "Draw");
+            if (!e.RestartToasted && e.RestartText is { } restart)
+            {
+                e.RestartToasted = true;
+                Notifications.Add("Restart the game", $"{e.Display.Name}: {restart}", NotifyKind.Warning);
+            }
         }
         PostFilter.Apply();
         // After the draws, so a plugin's Initialize and its first Draw fall in different frames.
@@ -146,6 +151,13 @@ internal static unsafe class Host
             if (shown)
             {
                 e.SettingsWidth = Ui.WindowSize.X;
+                if (e.RestartText is { } restart)
+                {
+                    Ui.PushStyleColor(StyleColor.Text, Theme.Current.Warn);
+                    Ui.TextWrapped(restart);
+                    Ui.PopStyleColor();
+                    Ui.Spacing();
+                }
                 try { e.Instance.DrawSettings(); }
                 catch (Exception ex) { error = ex; }
             }
