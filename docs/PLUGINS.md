@@ -146,11 +146,21 @@ The list is a JSON file at any `https://` address on the default port, in the sa
       "Tags": ["qol"],
       "DownloadUrl": "https://example.org/files/MyPlugin-1.2.0.zip",
       "Size": 48213,
-      "Sha256": "<SHA-256 of the zip, 64 hex digits>"
+      "Sha256": "<SHA-256 of the zip, 64 lowercase hex digits>"
     }
   ]
 }
 ```
+
+A repository on GitHub, step by step:
+
+1. Build the plugin and zip the files of its output folder, with `plugin.json` at the top of the zip.
+2. Make a release in your GitHub repository, for example with the tag `v1.2.0`, and attach the zip. Its address is then `https://github.com/name/plugins/releases/download/v1.2.0/MyPlugin-1.2.0.zip`.
+3. Get the zip's size in bytes and its SHA-256: in PowerShell, `(Get-Item MyPlugin-1.2.0.zip).Length` and `(Get-FileHash MyPlugin-1.2.0.zip).Hash.ToLower()`. The hash must be lowercase.
+4. Write `repo.json` as above with that address, size and hash, and commit it to the repository's `main` branch.
+5. Give players its raw address, `https://raw.githubusercontent.com/name/plugins/main/repo.json`. They paste it into the box under Third-party repositories and press Add.
+
+For an update, release the new zip, edit the entry's `Version`, `DownloadUrl`, `Size` and `Sha256`, and commit `repo.json` again. Players get the update announced the next time ChaosGate checks for updates.
 
 - The zip holds the plugin folder's files, with `plugin.json` at the top. Its `InternalName`, `Version`, `Author`, `ApiLevel` and `Clients` must match the entry, and the `Assembly` must be in it.
 - `Size` and `Sha256` must match the zip exactly, or nothing is installed. `TreeSha256` is optional; when given, the unpacked files must match it.
