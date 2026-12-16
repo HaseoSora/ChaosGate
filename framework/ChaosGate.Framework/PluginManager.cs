@@ -206,12 +206,16 @@ internal sealed class PluginEntry
     public volatile PluginSession? Session;
     // Tree hash of the installed files at the last load attempt, successful or not; "" when it was not known yet.
     public string LoadedHash = "";
-    // Hot reload: when the last load attempt ran, and changes in a row that came soon after one.
+    // Tree stamp at that load when its hash was not known yet; the first scan with this stamp supplies the hash.
+    public string LoadedStamp = "";
+    // Hot reload: when the last load attempt ran, changes in a row that came soon after one, and recent reloads.
     public long LoadedTick;
     public int QuickChanges;
     public bool ReloadPaused;
+    public readonly List<long> ReloadTicks = new();
     // Hash of the plugins-available folder at the last auto-update attempt; a failed update is retried only after it changes.
     public string TriedAvailableHash = "";
+    public string TriedAvailableStamp = "";
     public bool RetryUpdate;
     public bool LoadAfterRetire;
     private string? _error;
@@ -604,6 +608,7 @@ internal static partial class PluginManager
         if (Install(e, null, (cur, ok) => { if (ok || !CopyCancelled) AutoUpdated(cur, ok, from, to); }, trackSource: true))
             return;
         e.TriedAvailableHash = Hash(e.Available);
+        e.TriedAvailableStamp = e.TriedAvailableHash.Length == 0 ? StampOrEmpty(e.Available.Directory) : "";
         AutoUpdated(e, false, from, to);
     }
 
@@ -832,8 +837,13 @@ internal static partial class PluginManager
         }
         e.LoadAfterRetire = false;
         e.LoadedHash = prep?.Hash ?? Hash(m);
+        e.LoadedStamp = e.LoadedHash.Length == 0 ? StampOrEmpty(m.Directory) : "";
         e.LoadedTick = Environment.TickCount64;
-        e.ReloadPaused = false;
+        if (e.ReloadPaused)
+        {
+            e.ReloadPaused = false;
+            e.ReloadTicks.Clear();
+        }
         if (!Accepts(m.ApiLevel))
         {
             e.Error = $"This plugin {Refusal(m.ApiLevel)}.";
