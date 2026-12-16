@@ -706,6 +706,8 @@ internal static unsafe partial class Installer
             Ui.TextColored(T.Warn, "Made for another game version. Loads because it is local.");
         if (e.RestartText is { } restart)
             Ui.TextColored(T.Warn, restart);
+        if (e.ReloadPaused)
+            Ui.TextColored(T.Warn, PluginManager.ReloadPausedText);
         if (e.Busy)
         {
             // The status badge shows DOWNLOADING or INSTALLING.

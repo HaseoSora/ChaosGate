@@ -273,11 +273,27 @@ internal static partial class PluginSignature
         return Convert.ToHexString(SHA256.HashData(f)).ToLowerInvariant();
     }
 
+    /// <summary>Files under dir, hidden ones included. Linked subfolders (junctions, symbolic links) are skipped, so a link loop cannot recurse.</summary>
+    public static IEnumerable<FileInfo> TreeFiles(string dir)
+    {
+        var dirs = new Stack<DirectoryInfo>();
+        dirs.Push(new DirectoryInfo(dir));
+        while (dirs.Count > 0)
+        {
+            var d = dirs.Pop();
+            foreach (var i in d.EnumerateFileSystemInfos())
+                if (i is FileInfo f)
+                    yield return f;
+                else if ((i.Attributes & FileAttributes.ReparsePoint) == 0)
+                    dirs.Push((DirectoryInfo)i);
+        }
+    }
+
     /// <summary>Hash over every file under dir: relative path, size and content hash, in ordinal path order.</summary>
     public static string TreeHash(string dir)
     {
         var root = Path.GetFullPath(dir);
-        var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories)
+        var files = TreeFiles(root).Select(fi => fi.FullName)
             .Select(f =>
             {
                 using var s = File.OpenRead(f);

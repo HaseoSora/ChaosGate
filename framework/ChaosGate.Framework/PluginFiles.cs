@@ -25,7 +25,7 @@ internal static class PluginFiles
     {
         var root = new DirectoryInfo(dir);
         long count = 0, size = 0, a = 0, b = 0;
-        foreach (var f in root.EnumerateFiles("*", tree ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly))
+        foreach (var f in tree ? PluginSignature.TreeFiles(dir) : root.EnumerateFiles())
         {
             var rel = f.FullName.Length > root.FullName.Length ? f.FullName[root.FullName.Length..].ToUpperInvariant() : f.Name.ToUpperInvariant();
             var len = f.Length;
@@ -44,8 +44,9 @@ internal static class PluginFiles
         Directory.CreateDirectory(to);
         foreach (var f in Directory.GetFiles(from))
             File.Copy(f, Path.Combine(to, Path.GetFileName(f)), overwrite: true);
-        foreach (var d in Directory.GetDirectories(from))
-            CopyDirectory(d, Path.Combine(to, Path.GetFileName(d)));
+        foreach (var d in new DirectoryInfo(from).EnumerateDirectories())
+            if ((d.Attributes & FileAttributes.ReparsePoint) == 0)
+                CopyDirectory(d.FullName, Path.Combine(to, d.Name));
     }
 
     /// <summary>True for install staging names: "Name.tag.new" or "Name.tag.old" with an 8-digit hex tag, or the untagged legacy "Name.new" or "Name.old".</summary>

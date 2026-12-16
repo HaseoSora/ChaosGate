@@ -63,12 +63,30 @@ internal static partial class PluginManager
         Interlocked.CompareExchange(ref _dirtySince, 0, since);
         var roots = State.LocalSource ? new[] { InstalledRoot, AvailableRoot } : new[] { InstalledRoot };
         var known = new Dictionary<string, (string Stamp, string Hash)>(TreeCache, StringComparer.OrdinalIgnoreCase);
-        _scan = Task.Run(() => HashFolders(roots, known));
+        var signed = SignedKeys();
+        _scan = Task.Run(() => HashFolders(roots, known, signed));
+    }
+
+    private static string SignedKey(string name, string version) => name + "\n" + version;
+
+    // Versions a signed entry or origin record names. Their folders are hashed again every scan, since an edit that
+    // keeps sizes and times must still lose the official badge.
+    private static HashSet<string> SignedKeys()
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in RemoteList.Values.Concat(TestingList.Values))
+            if (p.Verified)
+                keys.Add(SignedKey(p.Entry.InternalName, p.Entry.Version));
+        foreach (var o in Origins.Values)
+            keys.Add(SignedKey(o.InternalName, o.Version));
+        foreach (var o in ThirdOrigins.Values)
+            keys.Add(SignedKey(o.InternalName, o.Version));
+        return keys;
     }
 
     // Worker. Each stamp is read before its hash, so a file written meanwhile makes the stamp stale, not the hash.
-    // A folder whose tree stamp still matches the known one is not read again.
-    private static List<FolderHash> HashFolders(string[] roots, Dictionary<string, (string Stamp, string Hash)> known)
+    // An unsigned folder whose tree stamp still matches the known one is not read again.
+    private static List<FolderHash> HashFolders(string[] roots, Dictionary<string, (string Stamp, string Hash)> known, HashSet<string> signed)
     {
         var list = new List<FolderHash>();
         foreach (var root in roots)
@@ -91,7 +109,9 @@ internal static partial class PluginManager
                 try
                 {
                     var stamp = PluginFiles.Stamp(dir, tree: true);
-                    var hash = known.TryGetValue(dir, out var k) && k.Stamp == stamp ? k.Hash : PluginSignature.TreeHash(dir);
+                    var reuse = known.TryGetValue(dir, out var k) && k.Stamp == stamp
+                        && !(PluginManifest.Read(dir) is { } m && signed.Contains(SignedKey(m.InternalName, m.Version)));
+                    var hash = reuse ? k.Hash : PluginSignature.TreeHash(dir);
                     list.Add(new FolderHash(dir, stamp, hash));
                 }
                 catch (Exception)
@@ -107,51 +127,95 @@ internal static partial class PluginManager
         TreeCache.Clear();
         foreach (var f in folders)
             TreeCache[f.Dir] = (f.Stamp, f.Hash);
-        Rescan();
-        foreach (var e in Entries.Values.ToList())
+        _scanStamps = new(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            if (Copies.TryGetValue(e.InternalName, out var busy))
-            {
-                busy.MissedScan = true;
-                continue;
-            }
-            // A failed update (for example one copied while its files were still being written) is retried
-            // only once the plugin source changes again.
-            if (State.AutoUpdate && e.Available != null && !e.OfferIsDownload && !e.NameConflict && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
-                && Hash(e.Available) is { Length: > 0 } ha && ha != e.TriedAvailableHash)
-            {
-                AutoUpdate(e);
-            }
-            else if (e.Loaded && State.HotReload && e.Installed != null && Hash(e.Installed) is { Length: > 0 } h && h != e.LoadedHash)
-            {
-                if (WritesOwnFolder(e))
-                    continue;
-                Host.Log($"reloading {e.InternalName}: files changed");
-                StartPrepare(e, h);
-            }
-            else if (!e.Loaded && e.Error != null && e.Installed != null && State.HotReload && IsEnabled(e) && Hash(e.Installed) is { Length: > 0 } h2 && h2 != e.LoadedHash)
-            {
-                Host.Log($"retrying {e.InternalName}: its files changed");
-                StartPrepare(e, h2);
-            }
+            Rescan();
+            foreach (var e in Entries.Values.ToList())
+                ScanEntry(e);
+        }
+        finally
+        {
+            _scanStamps = null;
         }
     }
 
-    private const long QuickChangeMs = 5000;
+    private static void ScanEntry(PluginEntry e)
+    {
+        if (Copies.TryGetValue(e.InternalName, out var busy))
+        {
+            busy.MissedScan = true;
+            return;
+        }
+        if (e.Installed != null && e.LoadedHash.Length == 0 && e.LoadedStamp.Length > 0
+            && TreeCache.TryGetValue(e.Installed.Directory, out var li) && li.Stamp == e.LoadedStamp)
+            e.LoadedHash = li.Hash;
+        if (e.Available != null && e.TriedAvailableHash.Length == 0 && e.TriedAvailableStamp.Length > 0
+            && TreeCache.TryGetValue(e.Available.Directory, out var ta) && ta.Stamp == e.TriedAvailableStamp)
+            e.TriedAvailableHash = ta.Hash;
+        // A failed update (for example one copied while its files were still being written) is retried
+        // only once the plugin source changes again.
+        if (State.AutoUpdate && e.Available != null && !e.OfferIsDownload && !e.NameConflict && (e.UpdateAvailable || (e.RetryUpdate && Accepts(e.Available.ApiLevel)))
+            && Hash(e.Available) is { Length: > 0 } ha && ha != e.TriedAvailableHash)
+        {
+            AutoUpdate(e);
+        }
+        else if (e.Loaded && State.HotReload && e.Installed != null && Hash(e.Installed) is { Length: > 0 } h && h != e.LoadedHash)
+        {
+            if (ReloadHeld(e))
+                return;
+            Host.Log($"reloading {e.InternalName}: files changed");
+            StartPrepare(e, h);
+        }
+        else if (!e.Loaded && e.Error != null && e.Installed != null && State.HotReload && IsEnabled(e) && Hash(e.Installed) is { Length: > 0 } h2 && h2 != e.LoadedHash)
+        {
+            if (ReloadHeld(e))
+                return;
+            Host.Log($"retrying {e.InternalName}: its files changed");
+            StartPrepare(e, h2);
+        }
+    }
 
-    // A plugin that changes its own folder right after each load would reload forever. The second change in a row that
-    // comes within QuickChangeMs of a load pauses its hot reload until it is loaded some other way.
-    private static bool WritesOwnFolder(PluginEntry e)
+    private const long QuickChangeMs = 5000, ReloadWindowMs = 60_000;
+    private const int MaxReloadsPerWindow = 6;
+
+    public const string ReloadPausedText = "Hot reload paused: the plugin keeps changing its own files. Turn it off and on to resume.";
+
+    // A plugin that changes its own folder after each load would reload forever. Two changes in a row each within
+    // QuickChangeMs of a load, or more than MaxReloadsPerWindow reloads in ReloadWindowMs, pause it until it is loaded
+    // some other way.
+    private static bool ReloadHeld(PluginEntry e)
     {
         if (e.ReloadPaused)
             return true;
-        e.QuickChanges = Environment.TickCount64 - e.LoadedTick < QuickChangeMs ? e.QuickChanges + 1 : 0;
-        if (e.QuickChanges < 2)
+        var now = Environment.TickCount64;
+        e.QuickChanges = now - e.LoadedTick < QuickChangeMs ? e.QuickChanges + 1 : 0;
+        e.ReloadTicks.RemoveAll(t => now - t >= ReloadWindowMs);
+        if (e.QuickChanges < 2 && e.ReloadTicks.Count < MaxReloadsPerWindow)
+        {
+            e.ReloadTicks.Add(now);
             return false;
+        }
         e.ReloadPaused = true;
-        Host.Log($"{e.InternalName}: hot reload paused, its files changed again right after it loaded. Switch it off and on to load later changes.");
+        Host.Log($"{e.InternalName}: hot reload paused, its files keep changing after it loads");
+        Notifications.Add("Hot reload paused", $"{e.Display.Name} keeps changing its own files. Turn it off and on to resume.", NotifyKind.Warning);
         return true;
     }
+
+    private static string StampOrEmpty(string dir)
+    {
+        try
+        {
+            return PluginFiles.Stamp(dir, tree: true);
+        }
+        catch (Exception)
+        {
+            return "";
+        }
+    }
+
+    // Tree stamps the render thread read during one ApplyScan, so a folder is listed once per scan.
+    private static Dictionary<string, string>? _scanStamps;
 
     private static readonly List<(PluginEntry Entry, Task<PreparedLoad> Task)> Preparing = new();
 
@@ -198,14 +262,14 @@ internal static partial class PluginManager
     {
         if (!IsRenderThread)
             return TreeHashCached(m.Directory);
-        try
-        {
-            return TreeCache.TryGetValue(m.Directory, out var c) && c.Stamp == PluginFiles.Stamp(m.Directory, tree: true) ? c.Hash : "";
-        }
-        catch (Exception)
-        {
+        if (!TreeCache.TryGetValue(m.Directory, out var c))
             return "";
+        if (_scanStamps == null || !_scanStamps.TryGetValue(m.Directory, out var stamp))
+        {
+            stamp = StampOrEmpty(m.Directory);
+            _scanStamps?.Add(m.Directory, stamp);
         }
+        return stamp.Length > 0 && c.Stamp == stamp ? c.Hash : "";
     }
 
     // Render thread. True when the copy started; done then runs on the render thread with the entry and whether the files went in.
