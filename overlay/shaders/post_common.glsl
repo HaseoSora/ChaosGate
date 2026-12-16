@@ -1,5 +1,5 @@
-// Shared by the post filter shaders. The copy holds the frame buffer's values as stored (sRGB-encoded); look.w says
-// whether the frame buffer encodes on write, so the result is decoded before it is written.
+// The copy holds the frame buffer's values as stored (sRGB-encoded); look.w says whether the frame buffer encodes on
+// write, so the result is decoded before it is written.
 layout(set = 0, binding = 0) uniform sampler2D copy;
 // Lottes input grid, linear (post_grid.frag).
 layout(set = 0, binding = 1) uniform sampler2D grid;

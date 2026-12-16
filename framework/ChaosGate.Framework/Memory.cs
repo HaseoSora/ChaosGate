@@ -161,10 +161,8 @@ public sealed unsafe partial class GameMemory
     public bool Probe(nint addr, int len) =>
         Available && len > 0 && Native.Api->ProbeMem((ulong)addr, (uint)len) != 0;
 
-    /// <summary>Interlocked compare-exchange of the aligned u32 at addr (API level 14): stores value when the field holds
-    /// expected. observed gets the value found; the exchange happened when it equals expected. False, with observed 0, when
-    /// unavailable, after unload, or when refused: unaligned, inside a loaded image, not committed private read-write
-    /// memory, or the access faulted.</summary>
+    /// <summary>Interlocked compare-exchange of the aligned u32 at addr (API level 14); observed gets the value found, equal to expected when it swapped.
+    /// False, with observed 0, when unavailable, unloaded, or refused: unaligned, in a loaded image, not committed private read-write memory, or faulted.</summary>
     public bool CompareExchange(nint addr, uint value, uint expected, out uint observed)
     {
         observed = 0;

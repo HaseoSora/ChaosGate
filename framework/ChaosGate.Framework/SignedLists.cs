@@ -104,9 +104,8 @@ internal static partial class SignedLists
     /// <summary>The testing list next to a main list address.</summary>
     public static string TestingUrl(string listUrl) => listUrl[..(listUrl.LastIndexOf('/') + 1)] + TestingListName;
 
-    /// <summary>Which list's entry a plugin is offered from. Versions are those of verified entries, null when absent;
-    /// stableListed is true when the main list names the plugin at all, verified or not. A testing version needs the testing
-    /// setting, and for a plugin the main list names, the opt-in; it replaces a stable version only when higher.</summary>
+    /// <summary>Which list's entry a plugin is offered from; versions are those of verified entries. A testing version needs the testing setting,
+    /// plus the opt-in when the main list names the plugin at all (stableListed), and replaces a stable version only when higher.</summary>
     public static TrackPick PickTrack(string? stable, bool stableListed, string? testing, bool receiveTesting, bool optedIn)
     {
         if (testing != null && receiveTesting && (!stableListed && stable == null
@@ -118,9 +117,8 @@ internal static partial class SignedLists
     /// <summary>Automatic updates never install a testing version for a plugin that is not opted in.</summary>
     public static bool MayAutoInstall(bool testing, bool optedIn) => !testing || optedIn;
 
-    /// <summary>A main-list revocation applies to every version. A testing-list one applies to every version in its range
-    /// except those released in the main list (stableReleased, from ReleasedIn), so it can never pull a stable release.
-    /// Null stableReleased (no main list known, or the plugin is not in it) applies it in full.</summary>
+    /// <summary>A testing-list revocation spares the versions in stableReleased (from ReleasedIn), so it never pulls a stable release;
+    /// null stableReleased applies it in full, as a main-list revocation always is.</summary>
     public static Revocation? RevokedFor(string name, string version, ListHeader? stable, IReadOnlyCollection<string>? stableReleased, ListHeader? testing) =>
         RevokedBy(stable, name, version)
         ?? (stableReleased == null || !stableReleased.Any(v => CompareVersions(v, version) == 0) ? RevokedBy(testing, name, version) : null);

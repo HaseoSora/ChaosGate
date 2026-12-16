@@ -210,8 +210,6 @@ internal static class ReleaseTool
         return dropped;
     }
 
-    /// <summary>Copies a tested entry into the stable list as it is (same zip and signature), dated today, with the stable history.
-    /// The testing list must be checked by the caller. Seal the stable list afterwards.</summary>
     /// <summary>Moves a tested version into the main list: same zip and hashes, signed again under the main domain.</summary>
     public static SignedPlugin Promote(PluginRepo stable, PluginRepo testing, string name, string version, byte[] seed)
     {

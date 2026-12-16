@@ -8,7 +8,7 @@
 namespace cg::texswap {
 
 // Watches the app's buffer-to-image uploads and can replace the staged pixels of a known texture before
-// the copy runs. Off unless overlay.ini [texswap] enabled=1 or log=1 at device creation.
+// the copy runs. Off when overlay.ini [texswap] has enabled=0 and log=0 at device creation.
 // With enabled=1, a texture seen at its upload is remembered with its pixels, and registry changes are written into it
 // while the game runs (layer-owned command buffers submitted ahead of the app's next vkQueueSubmit).
 
@@ -105,7 +105,7 @@ void OnCreateDevice(void* key, VkDevice device, PFN_vkGetDeviceProcAddr gdpa, PF
                     const VkQueueFamilyProperties* families, uint32_t familyCount, uint32_t blitFormats);
 void OnGetQueue(void* key, VkQueue queue, uint32_t family);
 void OnDestroyDevice(void* key);
-// Our hook for a device function, or null to leave it to the next layer.
+// Null leaves the function to the next layer.
 PFN_vkVoidFunction DeviceHook(const char* name, void* key);
 
 } // namespace cg::texswap

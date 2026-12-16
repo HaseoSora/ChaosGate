@@ -77,9 +77,8 @@ public sealed unsafe partial class GameMemory
 {
     private readonly List<CodePatch> _patches = new();
 
-    /// <summary>Replaces 1-8 bytes of client code, or 1-4 bytes of its .rdata, inside one aligned 8-byte block,
-    /// only while they still equal <paramref name="original"/>. In code the range must not hold an instruction
-    /// start other than its first byte. Null when refused. Restored on Dispose and when the plugin unloads.</summary>
+    /// <summary>Replaces 1-8 bytes of client code, or 1-4 of its .rdata, in one aligned 8-byte block while they equal
+    /// <paramref name="original"/>; a code range holds no other instruction start. Null when refused; undone on Dispose and unload.</summary>
     public CodePatch? PatchCode(nint address, ReadOnlySpan<byte> original, ReadOnlySpan<byte> replacement)
     {
         if (!Available || address == 0)
@@ -118,11 +117,8 @@ public sealed unsafe partial class GameMemory
 
     private const int MaxCaveKey = 63;
 
-    /// <summary>Executable memory within 2 GB of the client exe, for code that a 5-byte jmp written with
-    /// <see cref="PatchCode"/> reaches (API level 18). <paramref name="build"/> gets the block's address and returns 1 to
-    /// <paramref name="capacity"/> bytes; the rest of the block is int3. It may be called twice. The block is written once
-    /// and never freed, because a thread may still run in it after its jump is removed: the same name and bytes get the
-    /// same block back after a reload, other bytes get a new block. Returns the address, or 0 when refused.</summary>
+    /// <summary>Executable memory within 2 GB of the client exe for a 5-byte jmp from <see cref="PatchCode"/> (API level 18); 0 when refused.
+    /// build gets the address, may run twice and returns 1 to capacity bytes. Never freed: the same name and bytes reuse the block after a reload.</summary>
     public nint WriteCodeCave(string name, int capacity, Func<nint, byte[]> build)
     {
         if (!Available || _released || string.IsNullOrEmpty(name) || capacity is < 1 or > MaxCodeCave)

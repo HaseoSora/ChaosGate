@@ -238,7 +238,7 @@ bool EnsureVeh()
         return false;
     void* expected = nullptr;
     if (!g_vehHandle.compare_exchange_strong(expected, h)) {
-        // Another thread won; drop ours.
+        // Another thread installed its handler first.
         RemoveVectoredExceptionHandler(h);
         return true;
     }

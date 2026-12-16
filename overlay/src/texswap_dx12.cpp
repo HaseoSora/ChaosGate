@@ -4430,7 +4430,7 @@ ReleaseFn ReleaseOrig(void** vt)
         if (cur && !any)
             any = (ReleaseFn)s.orig;
     }
-    // A vtable that took a patched Release pointer from one of ours: every D3D12 resource class shares one Release.
+    // A vtable that copied a patched Release pointer: every D3D12 resource class shares one Release.
     if (FirstSighting(Fnv(kFnvOffset, "dx12-late-relvt", 15)))
         Log("texswap: a resource Release came through an unlisted vtable; passed to the first patched class's Release");
     return any;
