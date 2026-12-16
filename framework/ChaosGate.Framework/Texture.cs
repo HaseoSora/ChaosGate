@@ -4,9 +4,8 @@ using System.Runtime.Loader;
 
 namespace ChaosGate;
 
-/// <summary>An RGBA image uploaded to the overlay, drawn with <c>Draw.Image</c>.
-/// Pixels are 8-bit RGBA in sRGB with straight (not premultiplied) alpha. Safe to create, update and dispose from any thread.
-/// Textures a plugin has not disposed are freed when it unloads. API level 7.</summary>
+/// <summary>An 8-bit sRGB RGBA image with straight alpha, drawn with <c>Draw.Image</c> (API level 7).
+/// Any thread may create, update and dispose it; textures a plugin leaves undisposed are freed when it unloads.</summary>
 public sealed unsafe class GameTexture : IDisposable
 {
     /// <summary>Largest width or height accepted.</summary>
@@ -28,10 +27,8 @@ public sealed unsafe class GameTexture : IDisposable
         _owner = owner;
     }
 
-    /// <summary>Uploads width x height pixels. stride is the bytes per row in rgba, 0 for width * 4.
-    /// Returns null when the overlay refuses it (size over <see cref="MaxSize"/>, too many textures or too much memory)
-    /// or the plugin has already been unloaded.
-    /// The image appears from the next frame on.</summary>
+    /// <summary>Uploads width x height pixels, shown from the next frame; stride is bytes per row in rgba, 0 for width * 4. Null after
+    /// unload or when the overlay refuses it (size over <see cref="MaxSize"/>, too many textures or too much memory).</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static GameTexture? Create(int width, int height, ReadOnlySpan<byte> rgba, int stride = 0)
     {

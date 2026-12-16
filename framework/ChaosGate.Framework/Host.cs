@@ -115,6 +115,11 @@ internal static unsafe class Host
                 PluginManager.Fault(e, error);
             else if (unbalanced)
                 StackWarning(e, "Draw");
+            if (!e.RestartToasted && e.RestartText is { } restart)
+            {
+                e.RestartToasted = true;
+                Notifications.Add("Restart the game", $"{e.Display.Name}: {restart}", NotifyKind.Warning);
+            }
         }
         PostFilter.Apply();
         // After the draws, so a plugin's Initialize and its first Draw fall in different frames.
@@ -129,7 +134,12 @@ internal static unsafe class Host
             if (hidden || !e.SettingsOpen || e.Instance is not { HasSettings: true })
                 continue;
             Exception? error = null;
-            Ui.SetNextWindowSize(new System.Numerics.Vector2(420 * Ui.Scale, 0), Cond.FirstUseEver);
+            // Height follows the content, so settings a plugin adds later never sit below the edge.
+            if (e.SettingsWidth > 0)
+                Ui.SetNextWindowSize(new System.Numerics.Vector2(e.SettingsWidth, 0), Cond.Always);
+            else
+                Ui.SetNextWindowSize(new System.Numerics.Vector2(420 * Ui.Scale, 0), Cond.FirstUseEver);
+            Ui.SetNextWindowSizeConstraints(new(160 * Ui.Scale, 0), new(float.MaxValue, Ui.DisplaySize.Y * 0.9f));
             Ui.PushFont(Font.Body, 15f);
             var fade = MenuFade.Alpha;
             if (fade < 1f)
@@ -140,6 +150,14 @@ internal static unsafe class Host
             Ui.ResetWindows(1, 1);
             if (shown)
             {
+                e.SettingsWidth = Ui.WindowSize.X;
+                if (e.RestartText is { } restart)
+                {
+                    Ui.PushStyleColor(StyleColor.Text, Theme.Current.Warn);
+                    Ui.TextWrapped(restart);
+                    Ui.PopStyleColor();
+                    Ui.Spacing();
+                }
                 try { e.Instance.DrawSettings(); }
                 catch (Exception ex) { error = ex; }
             }

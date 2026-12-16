@@ -10,10 +10,8 @@ param(
     # Accept whatever hash results, for a deliberate runtime change.
     [switch]$Repin
 )
-# Writes the CRT plugin's runtime into $Out: crt-runtime.zip (librashader, dxcompiler, the D3DX9 stub and the shaders),
-# crt-runtime.zip.sha256 and crt-runtime.dlls.sha256 (rel=sha per DLL) for the plugin build, and the licence notices
-# from the zip beside it.
-# Downloads are pinned by SHA-256 and only unpacked, never run.
+# Writes crt-runtime.zip (librashader, dxcompiler, the D3DX9 stub, the shaders), its .sha256, crt-runtime.dlls.sha256 and the
+# zip's licence notices into $Out. Downloads are pinned by SHA-256 and only unpacked, never run.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem

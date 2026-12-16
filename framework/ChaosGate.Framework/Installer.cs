@@ -627,7 +627,7 @@ internal static unsafe partial class Installer
     }
 
     private static int StatusRank(PluginEntry e) =>
-        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable ? 1 : e.Loaded || PluginManager.StartPending(e) ? 2 : e.Installed != null ? 3 : 4;
+        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable || e.RestartText != null ? 1 : e.Loaded || PluginManager.StartPending(e) ? 2 : e.Installed != null ? 3 : 4;
 
     private static (string Text, Vector4 Color) Status(PluginEntry e) =>
         e.Error != null ? ("ERROR", T.Bad)
@@ -635,6 +635,7 @@ internal static unsafe partial class Installer
         : e.Installing ? ("INSTALLING", T.Accent2)
         : PluginManager.HoldOf(e) is { } hold ? (hold.Badge, hold.Bad ? T.Bad : T.Warn)
         : e.Installed == null && e.Offer == null && e.Newest is { } n && PluginManager.RevokedBy(n) != null ? ("REVOKED", T.Bad)
+        : e.RestartText != null ? ("RESTART", T.Warn)
         : e.UpdateAvailable ? ("UPDATE", T.Warn)
         : e.Loaded ? ("ACTIVE", T.Good)
         : PluginManager.StartPending(e) ? ("LOADING", T.Accent2)
@@ -703,6 +704,10 @@ internal static unsafe partial class Installer
             Ui.TextColored(held.Bad ? T.Bad : T.Warn, held.Text);
         else if (e.Installed != null && !e.InstalledOfficial && !PluginManager.ForThisGame(e.Installed))
             Ui.TextColored(T.Warn, "Made for another game version. Loads because it is local.");
+        if (e.RestartText is { } restart)
+            Ui.TextColored(T.Warn, restart);
+        if (e.ReloadPaused)
+            Ui.TextColored(T.Warn, PluginManager.ReloadPausedText);
         if (e.Busy)
         {
             // The status badge shows DOWNLOADING or INSTALLING.

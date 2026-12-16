@@ -72,7 +72,6 @@ bool Parse(const Lib& lib, const std::string& path, libra_shader_preset_t* out, 
 // True when e is null; otherwise *why gets the error's first line and e is freed.
 bool Ok(const Lib& lib, libra_error_t e, std::string* why);
 
-// Frame options for this library and picture aspect.
 frame_vk_opt_t VkFrameOptions(const Lib& lib, float aspect);
 frame_d3d12_opt_t DxFrameOptions(const Lib& lib, float aspect);
 

@@ -204,10 +204,18 @@ internal sealed class PluginEntry
     internal PreparedLoad? Prepared;
     public PluginContext? PluginContext;
     public volatile PluginSession? Session;
-    // Hash of the installed files at the last load attempt, successful or not.
+    // Tree hash of the installed files at the last load attempt, successful or not; "" when it was not known yet.
     public string LoadedHash = "";
+    // Tree stamp at that load when its hash was not known yet; the first scan with this stamp supplies the hash.
+    public string LoadedStamp = "";
+    // Hot reload: when the last load attempt ran, changes in a row that came soon after one, and recent reloads.
+    public long LoadedTick;
+    public int QuickChanges;
+    public bool ReloadPaused;
+    public readonly List<long> ReloadTicks = new();
     // Hash of the plugins-available folder at the last auto-update attempt; a failed update is retried only after it changes.
     public string TriedAvailableHash = "";
+    public string TriedAvailableStamp = "";
     public bool RetryUpdate;
     public bool LoadAfterRetire;
     private string? _error;
@@ -226,6 +234,9 @@ internal sealed class PluginEntry
 
     public string? InstallError;
     public bool SettingsOpen;
+    public float SettingsWidth;
+    public bool RestartToasted;
+    public string? RestartText => !Loaded ? null : PluginContext?.RestartReason ?? (PluginManager.SwapNeedsRestart(this) ? PluginManager.SwapRestartText : null);
     public double DrawMs;
     public bool StackWarned;
     // Perf counters for the current minute.
@@ -348,13 +359,13 @@ internal static partial class PluginManager
 
 // Never reuse a level number: an older ChaosGate that accepted it would load a plugin it cannot run.
 #if CHAOSGATE_EXT
-    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
 #else
-    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
 #endif
 
     // First ChaosGate version that accepted each level. 2 and 4 are retired.
-    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5", [11] = "0.8.6", [12] = "0.8.7", [13] = "0.8.18", [14] = "0.8.25", [15] = "0.8.31", [16] = "0.8.32", [17] = "0.8.33", [18] = "0.8.33", [19] = "0.8.33", [20] = "0.8.33" };
+    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5", [11] = "0.8.6", [12] = "0.8.7", [13] = "0.8.18", [14] = "0.8.25", [15] = "0.8.31", [16] = "0.8.32", [17] = "0.8.33", [18] = "0.8.33", [19] = "0.8.33", [20] = "0.8.33", [21] = "0.8.34" };
 
     public static bool Accepts(int level) => ApiLevels.Contains(level);
 
@@ -597,6 +608,7 @@ internal static partial class PluginManager
         if (Install(e, null, (cur, ok) => { if (ok || !CopyCancelled) AutoUpdated(cur, ok, from, to); }, trackSource: true))
             return;
         e.TriedAvailableHash = Hash(e.Available);
+        e.TriedAvailableStamp = e.TriedAvailableHash.Length == 0 ? StampOrEmpty(e.Available.Directory) : "";
         AutoUpdated(e, false, from, to);
     }
 
@@ -825,6 +837,13 @@ internal static partial class PluginManager
         }
         e.LoadAfterRetire = false;
         e.LoadedHash = prep?.Hash ?? Hash(m);
+        e.LoadedStamp = e.LoadedHash.Length == 0 ? StampOrEmpty(m.Directory) : "";
+        e.LoadedTick = Environment.TickCount64;
+        if (e.ReloadPaused)
+        {
+            e.ReloadPaused = false;
+            e.ReloadTicks.Clear();
+        }
         if (!Accepts(m.ApiLevel))
         {
             e.Error = $"This plugin {Refusal(m.ApiLevel)}.";
