@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-
 namespace ChaosGate;
 
 // File work on plugin folders. Holds no state, so worker tasks can call it.
@@ -22,34 +20,12 @@ internal static class PluginFiles
         }
     }
 
-    /// <summary>SHA-256 of the folder's top-level files in name order; empty when one cannot be read.</summary>
-    public static string Hash(string dir)
-    {
-        try
-        {
-            using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            var buffer = new byte[81920];
-            foreach (var f in Directory.GetFiles(dir).OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
-            {
-                using var s = new FileStream(f, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
-                int n;
-                while ((n = s.Read(buffer, 0, buffer.Length)) > 0)
-                    sha.AppendData(buffer, 0, n);
-            }
-            return Convert.ToHexString(sha.GetHashAndReset());
-        }
-        catch (Exception)
-        {
-            return "";
-        }
-    }
-
     /// <summary>Names, sizes and write times of the folder's files, to tell whether a stored hash still applies. Throws when the folder is gone.</summary>
     public static string Stamp(string dir, bool tree)
     {
         var root = new DirectoryInfo(dir);
         long count = 0, size = 0, a = 0, b = 0;
-        foreach (var f in root.EnumerateFiles("*", tree ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly))
+        foreach (var f in tree ? PluginSignature.TreeFiles(dir) : root.EnumerateFiles())
         {
             var rel = f.FullName.Length > root.FullName.Length ? f.FullName[root.FullName.Length..].ToUpperInvariant() : f.Name.ToUpperInvariant();
             var len = f.Length;
@@ -68,8 +44,9 @@ internal static class PluginFiles
         Directory.CreateDirectory(to);
         foreach (var f in Directory.GetFiles(from))
             File.Copy(f, Path.Combine(to, Path.GetFileName(f)), overwrite: true);
-        foreach (var d in Directory.GetDirectories(from))
-            CopyDirectory(d, Path.Combine(to, Path.GetFileName(d)));
+        foreach (var d in new DirectoryInfo(from).EnumerateDirectories())
+            if ((d.Attributes & FileAttributes.ReparsePoint) == 0)
+                CopyDirectory(d.FullName, Path.Combine(to, d.Name));
     }
 
     /// <summary>True for install staging names: "Name.tag.new" or "Name.tag.old" with an 8-digit hex tag, or the untagged legacy "Name.new" or "Name.old".</summary>

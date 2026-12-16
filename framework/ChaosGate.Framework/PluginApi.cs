@@ -101,9 +101,8 @@ public sealed unsafe partial class GameInfo
     /// window as messages, so input trackers should ignore them.</summary>
     public bool OverlayMenuOpen => Native.Api->MenuOpen() != 0;
 
-    /// <summary>Changes a display setting live through the client's own console command handler (API level 5).
-    /// Accepted: "hdr on|off", "exposure 0.5-2", "ssao 0-1", "shadow_distance 0-24000", "distant_lod on|off",
-    /// "presentation_filter linear|nearest", "deflicker on|off". False when refused.</summary>
+    /// <summary>Changes a display setting live through the client's console command handler (API level 5); false when refused. Accepted:
+    /// "hdr on|off", "exposure 0.5-2", "ssao 0-1", "shadow_distance 0-24000", "distant_lod on|off", "presentation_filter linear|nearest", "deflicker on|off".</summary>
     public bool SetDisplay(string command)
     {
         if (Native.Api == null || string.IsNullOrWhiteSpace(command))
@@ -145,6 +144,15 @@ public sealed partial class PluginContext
     /// <summary>Shows a toast in the corner (any thread). Respects the user's notification setting.</summary>
     public void Notify(string title, string text = "", NotifyKind kind = NotifyKind.Info) =>
         Notifications.Add(title, text, kind);
+
+    private string? _restartReason;
+
+    /// <summary>Tells the player that a change shows only after restarting the game (API level 21, any thread); null clears it.
+    /// ChaosGate marks the plugin's card and settings window and shows a toast once per session.</summary>
+    public void RestartNeeded(string? reason) =>
+        Volatile.Write(ref _restartReason, string.IsNullOrWhiteSpace(reason) ? null : reason.Trim());
+
+    internal string? RestartReason => Volatile.Read(ref _restartReason);
 
     internal void RaiseWindowMessage(WindowMessage m) => WindowMessage?.Invoke(m);
     internal void RaiseUpdate() => Update?.Invoke();

@@ -70,10 +70,8 @@ public struct PostFilterSettings
     public bool FilterPluginWindows { get; set; }
 }
 
-/// <summary>A filter over the game's frame, drawn under the plugin windows unless
-/// <see cref="PostFilterSettings.FilterPluginWindows"/> is set (API level 17; presets and window order level 19).
-/// One plugin owns it at a time: the first to set it keeps it until it sets <see cref="PostFilterKind.Off"/>, calls
-/// <see cref="Clear"/> or unloads. It never runs while the game's own CRT filter is on (<see cref="GameInfo.Crt"/>).</summary>
+/// <summary>A filter over the game's frame, under the plugin windows unless <see cref="PostFilterSettings.FilterPluginWindows"/> (API level 17; presets and window order 19).
+/// The first plugin to set it owns it until <see cref="PostFilterKind.Off"/>, <see cref="Clear"/> or unload. Off while the game's CRT filter is on.</summary>
 public static unsafe class PostFilter
 {
     private static readonly object Lock = new();

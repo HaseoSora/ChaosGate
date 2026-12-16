@@ -127,9 +127,8 @@ internal static class ThirdParty
     // 15 to 50 us a name uncached; Rescan takes the keys of every official name again.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string[]> KeyCache = new(StringComparer.Ordinal);
 
-    /// <summary>A UTS #39 skeleton taken before and after NFKC, without format characters, blank letters, line separators,
-    /// spaces narrower than a thin space or uncomposed marks, and with single spaces. Lower and Upper case the name first,
-    /// so l, I, 1 and | are one letter as written, i and I lowered, and I, 1, | and an l among capitals raised.</summary>
+    /// <summary>UTS #39 skeleton before and after NFKC, without format characters, blank letters, line separators, sub-thin spaces or
+    /// uncomposed marks. As written l, I, 1 and | are one letter; Lower also joins i and I, Upper joins I, 1, | and an l among capitals.</summary>
     public static string Fold(string s, Look how)
     {
         var t = Strip(s);

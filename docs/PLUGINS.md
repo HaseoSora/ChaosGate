@@ -27,7 +27,7 @@ ChaosGate never changes game files, and plugins should not either.
    `<ChaosGate>\data` is the `data` folder next to `ChaosGate.exe`, or `%LOCALAPPDATA%\ChaosGate` when that folder is not writable.
 5. Start the game through ChaosGate, press Insert, and enable the plugin on the Installed page.
 
-After that, every build reloads the plugin in the running game, unless hot reload is off in the plugin manager's Settings.
+After that, every build reloads the plugin in the running game, unless hot reload is off in the plugin manager's Settings. A change to any file in the plugin's folder, subfolders included, counts as a build. Write files at runtime to `ConfigDirectory`, never to the plugin's own folder: a plugin whose folder changes again right after each load, or that reloads more than six times a minute, has its hot reload paused until it is switched off and on.
 
 A plugin outside this repo can reference `framework\ChaosGate.Framework.dll` from a ChaosGate install instead of the project. Keep `Private="false"` so the framework is not copied next to the plugin.
 
@@ -40,7 +40,7 @@ A plugin outside this repo can reference `framework\ChaosGate.Framework.dll` fro
 | `Author`, `Description`, `Tags` | Shown in the plugin manager. |
 | `Version` | `major.minor.patch`. A higher version in `plugins-available` or in the official list updates installed copies. |
 | `Assembly` | The plugin's DLL file name. |
-| `ApiLevel` | `1` for the standard API (ChaosGate 0.4.0 or later), `3` when the plugin uses `context.Memory` (0.6.0 or later), `5` when it uses `Game.SetDisplay`, `7` when it uses `GameTexture` (both 0.8.0 or later), `9` when it uses `Draw.Polygon` or `Draw.Polyline` (0.8.4 or later), `10` when it uses `TextureSwap` or `Png` (0.8.5 or later), `11` when it uses live texture swaps (`RequestTextureSwap(key, scale)`, `TextureSwap.Status`; 0.8.6 or later), `12` when it uses `TextPages` (0.8.7 or later), `13` when it reads `Colors.Background` (0.8.18 or later), `14` when it uses `GameMemory.CompareExchange` (0.8.25 or later), `15` when it uses `StreamedTexturePack` (0.8.31 or later), `16` when it uses `Memory.RootCapture` or `Memory.ArmRoot(slot, address, out why)` (0.8.32 or later), `17` when it uses `Game.Crt` or `PostFilter`, `18` when it uses `Memory.WriteCodeCave`, `19` when it uses `PostFilterKind.Preset` or `PostFilterSettings.FilterPluginWindows`, `20` when it uses `StreamedArtFormat` or `StreamedTexturePack.OpenCount` (all 0.8.33 or later). A ChaosGate that does not offer the level keeps the installed version and says the plugin needs a newer ChaosGate. |
+| `ApiLevel` | `1` for the standard API (ChaosGate 0.4.0 or later), `3` when the plugin uses `context.Memory` (0.6.0 or later), `5` when it uses `Game.SetDisplay`, `7` when it uses `GameTexture` (both 0.8.0 or later), `9` when it uses `Draw.Polygon` or `Draw.Polyline` (0.8.4 or later), `10` when it uses `TextureSwap` or `Png` (0.8.5 or later), `11` when it uses live texture swaps (`RequestTextureSwap(key, scale)`, `TextureSwap.Status`; 0.8.6 or later), `12` when it uses `TextPages` (0.8.7 or later), `13` when it reads `Colors.Background` (0.8.18 or later), `14` when it uses `GameMemory.CompareExchange` (0.8.25 or later), `15` when it uses `StreamedTexturePack` (0.8.31 or later), `16` when it uses `Memory.RootCapture` or `Memory.ArmRoot(slot, address, out why)` (0.8.32 or later), `17` when it uses `Game.Crt` or `PostFilter`, `18` when it uses `Memory.WriteCodeCave`, `19` when it uses `PostFilterKind.Preset` or `PostFilterSettings.FilterPluginWindows`, `20` when it uses `StreamedArtFormat` or `StreamedTexturePack.OpenCount` (all 0.8.33 or later), `21` when it uses `RestartNeeded` (0.8.34 or later). A ChaosGate that does not offer the level keeps the installed version and says the plugin needs a newer ChaosGate. |
 | `Changelog` | Shown in the plugin manager. `\n` starts a new line. |
 | `Clients` | Optional. Game client versions the plugin was made for, as the client exe reports them (`"v0.1.720a"`), or the exe's SHA-256. On any other client an official copy waits for an update instead of loading; a local copy still loads and its card says it was made for another game version. |
 
@@ -80,6 +80,7 @@ The plugin class implements `IChaosPlugin`:
 - `Update` event: every frame on the render thread, before `Draw`.
 - `WindowMessage` event: every window message on the window thread, before the game sees it. Set `Handled = true` (and `Result`) to keep it from the game.
 - `Notify(title, text, kind)`: a corner notification. Safe from any thread.
+- `RestartNeeded(reason)`: tells the player a change shows only after restarting the game (API level 21). The plugin's card shows RESTART with the reason, its settings window shows the reason at the top, and a toast appears once per session. Pass null to clear it. Safe from any thread. A plugin that asked for texture swaps while they were off this session gets the same alert without calling it.
 - `Game.WindowHandle`, `Game.IsFocused`, `Game.Time` (seconds), `Game.ClientVersion`.
 - `Game.TextInputOpen`: chat or the login box has the keyboard. Ignore hotkeys while it is true.
 - `Game.OverlayMenuOpen`: the plugin manager is open.
@@ -145,11 +146,21 @@ The list is a JSON file at any `https://` address on the default port, in the sa
       "Tags": ["qol"],
       "DownloadUrl": "https://example.org/files/MyPlugin-1.2.0.zip",
       "Size": 48213,
-      "Sha256": "<SHA-256 of the zip, 64 hex digits>"
+      "Sha256": "<SHA-256 of the zip, 64 lowercase hex digits>"
     }
   ]
 }
 ```
+
+A repository on GitHub, step by step:
+
+1. Build the plugin and zip the files of its output folder, with `plugin.json` at the top of the zip.
+2. Make a release in your GitHub repository, for example with the tag `v1.2.0`, and attach the zip. Its address is then `https://github.com/name/plugins/releases/download/v1.2.0/MyPlugin-1.2.0.zip`.
+3. Get the zip's size in bytes and its SHA-256: in PowerShell, `(Get-Item MyPlugin-1.2.0.zip).Length` and `(Get-FileHash MyPlugin-1.2.0.zip).Hash.ToLower()`. The hash must be lowercase.
+4. Write `repo.json` as above with that address, size and hash, and commit it to the repository's `main` branch.
+5. Give players its raw address, `https://raw.githubusercontent.com/name/plugins/main/repo.json`. They paste it into the box under Third-party repositories and press Add.
+
+For an update, release the new zip, edit the entry's `Version`, `DownloadUrl`, `Size` and `Sha256`, and commit `repo.json` again. Players get the update announced the next time ChaosGate checks for updates.
 
 - The zip holds the plugin folder's files, with `plugin.json` at the top. Its `InternalName`, `Version`, `Author`, `ApiLevel` and `Clients` must match the entry, and the `Assembly` must be in it.
 - `Size` and `Sha256` must match the zip exactly, or nothing is installed. `TreeSha256` is optional; when given, the unpacked files must match it.

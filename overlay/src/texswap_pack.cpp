@@ -376,7 +376,6 @@ uint64_t NowNs()
     return uint64_t(t.QuadPart / freq) * 1000000000ull + uint64_t(t.QuadPart % freq) * 1000000000ull / uint64_t(freq);
 }
 
-// BC art from packed into src as RGBA8.
 void DecodeArt(Request& r, const std::vector<uint8_t>& packed, std::vector<uint8_t>& src)
 {
     src.resize(size_t(r.atlas.artWidth) * r.atlas.artHeight * 4);
