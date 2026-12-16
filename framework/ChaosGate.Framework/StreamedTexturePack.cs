@@ -17,9 +17,8 @@ public enum StreamedArtFormat : uint
     Bc3 = 2,
 }
 
-/// <summary>One texture of a <see cref="StreamedTexturePack"/>: an exact RGBA8 UNORM key (format 37) and its art of
-/// ArtWidth x ArtHeight at ByteOffset in the pack file, in the texture's aspect ratio. BC art has sides that are
-/// multiples of 4 and an offset that is a multiple of its block size; it is decoded to RGBA8 before the upload.</summary>
+/// <summary>One texture of a <see cref="StreamedTexturePack"/>: an exact RGBA8 UNORM key (format 37) and ArtWidth x ArtHeight art at
+/// ByteOffset, in the texture's aspect ratio. BC art has sides in multiples of 4 and a block-aligned offset; it is decoded to RGBA8 for upload.</summary>
 [StructLayout(LayoutKind.Sequential)]
 public readonly struct StreamedTexture
 {
@@ -59,9 +58,8 @@ public readonly struct StreamedTexture
     }
 }
 
-/// <summary>Texture replacements read from a file when the game uploads them (plugin API level 15). A texture shows as
-/// the game drew it until its art is loaded, then changes at the next frame; the art is scaled to maxScale times the
-/// texture's size (at most 2048). Like <see cref="TextureSwap"/>, packs are refused while texture swap is off.</summary>
+/// <summary>Texture replacements read from a file when the game uploads them (plugin API level 15), scaled to maxScale times the texture
+/// (at most 2048). The game's texture shows until the art is loaded. Refused while texture swap is off, like <see cref="TextureSwap"/>.</summary>
 public sealed unsafe class StreamedTexturePack : IDisposable
 {
     private static readonly HashSet<StreamedTexturePack> Unowned = new();
@@ -79,9 +77,8 @@ public sealed unsafe class StreamedTexturePack : IDisposable
         _owner = owner;
     }
 
-    /// <summary>Opens the pack file and its index. Returns null when the overlay refuses them; the reason is in the
-    /// overlay log. The file is read until <see cref="Dispose"/>, and must not change meanwhile. At most 4 packs and
-    /// 20000 textures per pack.</summary>
+    /// <summary>Opens the pack file, which is read until <see cref="Dispose"/> and must not change meanwhile. At most 4 packs and
+    /// 20000 textures per pack. Null when the overlay refuses them; the overlay log says why.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static StreamedTexturePack? Register(string path, ReadOnlySpan<StreamedTexture> textures, int maxScale = 4)
     {

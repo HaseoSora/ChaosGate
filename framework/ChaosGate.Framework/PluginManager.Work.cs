@@ -181,9 +181,7 @@ internal static partial class PluginManager
 
     public const string ReloadPausedText = "Hot reload paused: the plugin keeps changing its own files. Turn it off and on to resume.";
 
-    // A plugin that changes its own folder after each load would reload forever. Two changes in a row each within
-    // QuickChangeMs of a load, or more than MaxReloadsPerWindow reloads in ReloadWindowMs, pause it until it is loaded
-    // some other way.
+    // A plugin that changes its own folder after each load would reload forever; it stays paused until loaded some other way.
     private static bool ReloadHeld(PluginEntry e)
     {
         if (e.ReloadPaused)

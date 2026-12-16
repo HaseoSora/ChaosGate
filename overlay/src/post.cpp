@@ -155,7 +155,7 @@ void Build(const FrameFacts& f)
 #ifdef CG_TEST
     TestSteps();
 #endif
-    // Never both filters at once: without a single read of the game's setting ours stays off.
+    // Never both filters at once: the overlay's filter stays off until the game's setting has been read.
     if (g_req.kind == kOff)
         g_status = kStatusOff;
     else if (!g_gameRead)

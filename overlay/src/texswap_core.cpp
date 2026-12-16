@@ -77,7 +77,7 @@ void ReadConfig()
         g_cfg.uploadFromEnv = true;
     if (g_cfg.enabled) {
         wchar_t promote[1024] = L"";
-        // Missing before the framework's first write: hold its default keys (PluginManager.DefaultKeys) already.
+        // Same as PluginManager.DefaultKeys, for sessions before the framework first writes the key.
         GetPrivateProfileStringW(L"texswap", L"promote", L"256x256 exact 07a96b822b7f00c6 x1", promote, 1024, ini.c_str());
         try {
             ParsePromote(promote);

@@ -233,7 +233,7 @@ bool Patch(VSlot& s, const char* name, void** slot, void* hook)
     return true;
 }
 
-// Puts the original back while the entry is still ours; a hook placed on top of ours keeps calling through it.
+// Puts the original back only while the entry still holds this hook; a hook placed on top keeps calling through it.
 void Unpatch(VSlot& s)
 {
     if (!s.active)

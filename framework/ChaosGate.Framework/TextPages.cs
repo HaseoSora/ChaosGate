@@ -37,10 +37,8 @@ public static unsafe class TextPages
     /// <summary>True when the overlay accepts text-page settings: texture swaps were on at game start.</summary>
     public static bool Available => Native.Api != null && TextureSwap.State >= TextureSwapState.On;
 
-    /// <summary>Sets the font the pages are decoded with. <paramref name="palette"/>: the 16 RGBA values the game uploads for
-    /// levels 0..15 (R in the low byte, alpha as uploaded), all distinct. <paramref name="half"/>: halfCount cells of 7x16
-    /// levels, <paramref name="full"/>: fullCount cells of 14x16 levels, row-major, top row first. Clears the glyph set when
-    /// its size no longer fits. False when refused (layer unavailable or data out of range).</summary>
+    /// <summary>Sets the decoding font: palette holds the 16 distinct RGBA values the game uploads for levels 0..15 (R in the low byte),
+    /// half and full hold halfCount 7x16 and fullCount 14x16 level cells, row-major. Clears a glyph set that does not fit. False when refused.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static bool SetFont(ReadOnlySpan<uint> palette, ReadOnlySpan<byte> half, int halfCount, ReadOnlySpan<byte> full, int fullCount)
     {
@@ -73,9 +71,8 @@ public static unsafe class TextPages
         return true;
     }
 
-    /// <summary>Sets the HD glyph set for one scale (2..8). <paramref name="ramp"/>: 256 RGBA values (R in the low byte) the glyph
-    /// bytes map to; entry 0 is always the page background. <paramref name="half"/> and <paramref name="full"/>: one byte per HD
-    /// pixel, for every glyph of the font, cells of 7k x 16k and 14k x 16k, row-major, top row first. Needs a font.</summary>
+    /// <summary>Sets the HD glyph set for one scale (2..8); needs a font. ramp: 256 RGBA values (R in the low byte) for the glyph bytes, entry 0 the
+    /// page background. half and full: one byte per HD pixel for every font glyph, in 7k x 16k and 14k x 16k cells, row-major.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static bool SetGlyphs(int scale, ReadOnlySpan<uint> ramp, ReadOnlySpan<byte> half, ReadOnlySpan<byte> full)
     {

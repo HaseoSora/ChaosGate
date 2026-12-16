@@ -109,9 +109,8 @@ public sealed unsafe partial class TextureSwap : IDisposable
 
     private const int MaxSide = 2048;
 
-    /// <summary>Same as <see cref="Register(TextureKey, ReadOnlySpan{byte}, int, string?)"/> with the pixels read from an
-    /// 8-bit PNG (RGB, RGBA, grey or indexed), at the texture's size or 2..8 times it for HD art.
-    /// Throws when the file is missing, not a supported PNG, or of another size.</summary>
+    /// <summary>As <see cref="Register(TextureKey, ReadOnlySpan{byte}, int, string?)"/> with an 8-bit PNG (RGB, RGBA, grey or indexed) at the
+    /// texture's size or 2..8 times it. Throws when the file is missing, not a supported PNG, or of another size.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static TextureSwap? RegisterPng(TextureKey key, string path, string? name = null)
     {

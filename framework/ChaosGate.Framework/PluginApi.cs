@@ -101,9 +101,8 @@ public sealed unsafe partial class GameInfo
     /// window as messages, so input trackers should ignore them.</summary>
     public bool OverlayMenuOpen => Native.Api->MenuOpen() != 0;
 
-    /// <summary>Changes a display setting live through the client's own console command handler (API level 5).
-    /// Accepted: "hdr on|off", "exposure 0.5-2", "ssao 0-1", "shadow_distance 0-24000", "distant_lod on|off",
-    /// "presentation_filter linear|nearest", "deflicker on|off". False when refused.</summary>
+    /// <summary>Changes a display setting live through the client's console command handler (API level 5); false when refused. Accepted:
+    /// "hdr on|off", "exposure 0.5-2", "ssao 0-1", "shadow_distance 0-24000", "distant_lod on|off", "presentation_filter linear|nearest", "deflicker on|off".</summary>
     public bool SetDisplay(string command)
     {
         if (Native.Api == null || string.IsNullOrWhiteSpace(command))
