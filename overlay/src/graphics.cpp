@@ -14,6 +14,7 @@
 #include "log.h"
 #include "memory.h"
 #include "overlay.h"
+#include "ultrawide.h"
 
 namespace cg::graphics {
 namespace {
@@ -372,6 +373,10 @@ void Tick()
         crt::ClientUnavailable("the client was not found");
     else
         crt::Tick(g_appState == kReady ? g_app : 0);
+    if (ultrawide::Enabled()) {
+        const crt::State c = crt::Get();
+        ultrawide::NoteAspect(c.available ? c.aspect : ultrawide::kAspectUnknown);
+    }
     const uint8_t state = g_state.load();
     if (state == kUnavailable)
         return;

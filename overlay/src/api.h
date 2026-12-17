@@ -6,9 +6,9 @@
 namespace cg::api {
 
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 30;
+constexpr uint32_t kApiVersion = 32;
 #else
-constexpr uint32_t kApiVersion = 29;
+constexpr uint32_t kApiVersion = 31;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -295,6 +295,8 @@ struct NativeApi {
     uint8_t (*postFilterMessage)(char* out, uint32_t size);
     // After Begin: the framework's own window, drawn above a post filter that covers plugin windows.
     void (*uiOwnWindow)();
+    // Values of ultrawide::State.
+    uint8_t (*ultrawideState)();
 };
 
 // Filled in by the framework's Initialize.
