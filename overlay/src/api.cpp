@@ -19,6 +19,7 @@
 #include "texswap.h"
 #include "texswap_dx12.h"
 #include "texswap_pack.h"
+#include "ultrawide.h"
 #include "vkcommon.h"
 #ifdef CG_EXT
 #include "ext/ext.h"
@@ -582,6 +583,7 @@ const NativeApi kTable = {
     TexStreamOpen2,
     PostFilterMessage,
     UiOwnWindow,
+    ultrawide::State,
 };
 
 } // namespace

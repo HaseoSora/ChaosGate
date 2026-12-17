@@ -1,4 +1,6 @@
 #include "dx12.h"
+#include "shaderpatch.h"
+#include "ultrawide.h"
 
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
@@ -852,6 +854,7 @@ void Render(IDXGISwapChain* sc)
         snprintf(g_swapText, sizeof(g_swapText), "%s, flags %s", SwapEffectName(d.SwapEffect), flags);
         stats.swapWidth = d.Width;
         stats.swapHeight = d.Height;
+        ultrawide::NoteSwapchain(ultrawide::Dx, d.Width, d.Height);
         stats.swapFormat = (int)d.Format;
         stats.swapImages = d.BufferCount;
         stats.presentMode = SwapEffectName(d.SwapEffect);
@@ -902,6 +905,8 @@ void ResizeQueues(UINT count, IUnknown* const* queues);
 
 void OnPresent(IDXGISwapChain* sc, const char* via)
 {
+    if (ultrawide::Enabled())
+        ultrawide::PublishChat(ultrawide::Dx);
     LateCapture(sc, via);
     stats.presents++;
     perf::MinuteTick();
@@ -1505,6 +1510,13 @@ HRESULT STDMETHODCALLTYPE HkCreateSc(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_C
     const HRESULT hr = ((CreateScFn)g_createSc.orig)(f, dev, d, out);
     if (SUCCEEDED(hr))
         Guard("CreateSwapChain", [dev] { OnFactoryQueue(dev); });
+    if (SUCCEEDED(hr) && out && *out && ultrawide::Enabled()) {
+        DXGI_SWAP_CHAIN_DESC desc{};
+        if (SUCCEEDED((*out)->GetDesc(&desc))) {
+            ultrawide::NoteWindow(ultrawide::Dx, desc.OutputWindow);
+            ultrawide::NoteSwapchain(ultrawide::Dx, desc.BufferDesc.Width, desc.BufferDesc.Height);
+        }
+    }
     return hr;
 }
 
@@ -1514,6 +1526,12 @@ HRESULT STDMETHODCALLTYPE HkCreateScHwnd(IDXGIFactory2* f, IUnknown* dev, HWND h
     const HRESULT hr = ((CreateScHwndFn)g_createScHwnd.orig)(f, dev, hw, d, fs, o, out);
     if (SUCCEEDED(hr))
         Guard("CreateSwapChainForHwnd", [dev] { OnFactoryQueue(dev); });
+    if (SUCCEEDED(hr) && out && *out && ultrawide::Enabled()) {
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        ultrawide::NoteWindow(ultrawide::Dx, hw);
+        if (SUCCEEDED((*out)->GetDesc1(&desc)))
+            ultrawide::NoteSwapchain(ultrawide::Dx, desc.Width, desc.Height);
+    }
     return hr;
 }
 
@@ -1582,6 +1600,8 @@ bool ResolveImports()
     return false;
 }
 
+#include "ultrawide_dx12_hook.inc"
+
 bool InstallHooks()
 {
     WNDCLASSEXW wc = {};
@@ -1628,6 +1648,10 @@ bool InstallHooks()
                 w->Release();
             }
         }
+    }
+    if (SUCCEEDED(hr)) {
+        InstallShaderPatchHook(dev);
+        InstallUltrawideHudHook(dev);
     }
     if (SUCCEEDED(hr)) {
         D3D12_COMMAND_QUEUE_DESC qd = {};

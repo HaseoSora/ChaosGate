@@ -1,6 +1,8 @@
 #include "vkcommon.h"
 #include <vulkan/vk_layer.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -18,9 +20,10 @@
 #include "perf.h"
 #include "renderer.h"
 #include "texswap.h"
+#include "shaderpatch.h"
+#include "ultrawide.h"
 
 namespace {
-
 template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(handle); }
 
 #define CG_INSTANCE_FUNCS(X) \
@@ -34,7 +37,7 @@ template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(han
     X(CreateImageView) X(DestroyImageView) X(CreateFramebuffer) X(DestroyFramebuffer) \
     X(CreateRenderPass) X(DestroyRenderPass) X(CreateCommandPool) X(DestroyCommandPool) \
     X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdBeginRenderPass) X(CmdEndRenderPass) \
+    X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) X(CreateShaderModule) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) X(QueueWaitIdle)
 
 #define CG_DECLARE(name) PFN_vk##name name = nullptr;
@@ -58,6 +61,10 @@ struct DeviceData {
     std::vector<VkQueueFamilyProperties> families;
     std::unordered_map<VkQueue, uint32_t> queueFamily;
     CG_DEVICE_FUNCS(CG_DECLARE)
+    void* key = nullptr;
+    // What the game would get for these without this layer's hook, resolved when it asks.
+    std::atomic<PFN_vkBeginCommandBuffer> nextBegin{nullptr};
+    std::atomic<PFN_vkEndCommandBuffer> nextEnd{nullptr};
 };
 
 struct SwapchainData {
@@ -101,6 +108,20 @@ DeviceData* FindDevice(void* key)
     std::lock_guard<std::mutex> lk(g_mapLock);
     auto it = g_devices.find(key);
     return it == g_devices.end() ? nullptr : it->second;
+}
+
+// Last device seen by the command recording hooks, read without g_mapLock; cleared before the device is freed.
+std::atomic<DeviceData*> g_recordDevice{nullptr};
+
+DeviceData* RecordDevice(void* key)
+{
+    DeviceData* d = g_recordDevice.load(std::memory_order_acquire);
+    if (d && d->key == key)
+        return d;
+    d = FindDevice(key);
+    if (d)
+        g_recordDevice.store(d, std::memory_order_release);
+    return d;
 }
 
 SwapchainData* FindSwapchain(VkSwapchainKHR sc)
@@ -194,6 +215,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateWin32SurfaceKHR(VkInstance instance, con
         std::lock_guard<std::mutex> lk(g_mapLock);
         g_surfaces[*out] = ci->hwnd;
     }
+    if (r == VK_SUCCESS)
+        cg::ultrawide::NoteWindow(cg::ultrawide::Vk, ci->hwnd);
     cg::Log("vkCreateWin32SurfaceKHR hwnd=%p result=%d", (void*)ci->hwnd, r);
     return r;
 }
@@ -270,6 +293,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateDevice(VkPhysicalDevice physical, const 
         }
     }
     cg::texswap::OnCreateDevice(Key(*out), *out, gdpa, d->setLoaderData, d->props, memProps, d->families.data(), n, blitFormats);
+    d->key = Key(*out);
     {
         std::lock_guard<std::mutex> lk(g_mapLock);
         g_devices[Key(*out)] = d;
@@ -320,6 +344,8 @@ VKAPI_ATTR void VKAPI_CALL CG_DestroyDevice(VkDevice device, const VkAllocationC
     d->DestroyDevice(device, alloc);
     cg::Log("vkDestroyDevice presents=%llu overlay_frames=%llu", (unsigned long long)cg::stats.presents.load(),
             (unsigned long long)cg::stats.overlayFrames.load());
+    DeviceData* recording = d;
+    g_recordDevice.compare_exchange_strong(recording, nullptr);
     delete d;
 }
 
@@ -419,6 +445,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateSwapchainKHR(VkDevice device, const VkSw
     cg::stats.swapchainsCreated++;
     cg::stats.swapWidth = s->extent.width;
     cg::stats.swapHeight = s->extent.height;
+    cg::ultrawide::NoteSwapchain(cg::ultrawide::Vk, s->extent.width, s->extent.height);
     cg::stats.swapFormat = s->format;
     cg::stats.swapImages = n;
     cg::stats.presentMode = PresentModeName(s->presentMode);
@@ -721,6 +748,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_QueuePresentKHR(VkQueue queue, const VkPresent
     DeviceData* d = FindDevice(Key(queue));
     if (!d)
         return VK_ERROR_DEVICE_LOST;
+    if (cg::ultrawide::Enabled())
+        cg::ultrawide::PublishChat(cg::ultrawide::Vk);
     cg::stats.presents++;
     cg::perf::MinuteTick();
     cg::memory::NewFrame();
@@ -776,6 +805,92 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetInstanceProcAddr(VkInstance insta
     return d ? d->gipa(instance, name) : nullptr;
 }
 
+bool IsHudViewport(const VkViewport& v)
+{
+    return v.x == 0 && v.y == 3584 && v.width == 4096 && v.height == -3584 && v.minDepth == 0 && v.maxDepth == 1;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info)
+{
+    DeviceData* d = RecordDevice(Key(cmd));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    cg::ultrawide::HudReset(cmd);
+    const auto next = d->nextBegin.load(std::memory_order_relaxed);
+    return (next ? next : d->BeginCommandBuffer)(cmd, info);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_EndCommandBuffer(VkCommandBuffer cmd)
+{
+    DeviceData* d = RecordDevice(Key(cmd));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    cg::ultrawide::HudReset(cmd);
+    const auto next = d->nextEnd.load(std::memory_order_relaxed);
+    return (next ? next : d->EndCommandBuffer)(cmd);
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                            const VkViewport* viewports)
+{
+    DeviceData* d = RecordDevice(Key(cmd));
+    if (!d)
+        return;
+    if (first == 0 && count && viewports)
+        cg::ultrawide::HudViewport(cmd, count == 1 && IsHudViewport(viewports[0]));
+    d->CmdSetViewport(cmd, first, count, viewports);
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkRect2D* rects)
+{
+    DeviceData* d = RecordDevice(Key(cmd));
+    if (!d)
+        return;
+    cg::ultrawide::HudScissor hud;
+    if (first == 0 && count == 1 && rects &&
+        cg::ultrawide::Scissor(cg::ultrawide::Vk, cmd, rects->offset.x, rects->offset.y,
+                               rects->offset.x + int32_t(rects->extent.width),
+                               rects->offset.y + int32_t(rects->extent.height), hud)) {
+        if (hud.setViewport) {
+            const VkViewport viewport{hud.viewportX, 3584, 4096, -3584, 0, 1};
+            d->CmdSetViewport(cmd, 0, 1, &viewport);
+        }
+        if (hud.remap) {
+            VkRect2D rect = *rects;
+            rect.offset.x = hud.left;
+            rect.extent.width = uint32_t(hud.right - hud.left);
+            d->CmdSetScissor(cmd, 0, 1, &rect);
+            return;
+        }
+    }
+    d->CmdSetScissor(cmd, first, count, rects);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* ci,
+                                                    const VkAllocationCallbacks* alloc, VkShaderModule* out)
+{
+    DeviceData* d = FindDevice(Key(device));
+    if (!d || !d->CreateShaderModule)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return cg::shaderpatch::CreateVk(d->CreateShaderModule, device, ci, alloc, out);
+}
+
+// Chains to texswap's hook when it has one, as the game would have.
+void ResolveRecordingChain(VkDevice device, const char* name)
+{
+    const bool begin = !strcmp(name, "vkBeginCommandBuffer");
+    if (!device || (!begin && strcmp(name, "vkEndCommandBuffer")))
+        return;
+    DeviceData* d = FindDevice(Key(device));
+    if (!d)
+        return;
+    PFN_vkVoidFunction hook = cg::texswap::DeviceHook(name, Key(device));
+    if (begin)
+        d->nextBegin.store(hook ? reinterpret_cast<PFN_vkBeginCommandBuffer>(hook) : d->BeginCommandBuffer);
+    else
+        d->nextEnd.store(hook ? reinterpret_cast<PFN_vkEndCommandBuffer>(hook) : d->EndCommandBuffer);
+}
+
 PFN_vkVoidFunction DeviceHook(const char* name)
 {
     CG_HOOK(DestroyDevice)
@@ -784,6 +899,15 @@ PFN_vkVoidFunction DeviceHook(const char* name)
     CG_HOOK(CreateSwapchainKHR)
     CG_HOOK(DestroySwapchainKHR)
     CG_HOOK(QueuePresentKHR)
+    if (cg::shaderpatch::VkWanted()) {
+        CG_HOOK(CreateShaderModule)
+    }
+    if (cg::ultrawide::Enabled()) {
+        CG_HOOK(BeginCommandBuffer)
+        CG_HOOK(EndCommandBuffer)
+        CG_HOOK(CmdSetViewport)
+        CG_HOOK(CmdSetScissor)
+    }
     return nullptr;
 }
 
@@ -791,8 +915,10 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetDeviceProcAddr(VkDevice device, c
 {
     if (!strcmp(name, "vkGetDeviceProcAddr"))
         return (PFN_vkVoidFunction)&CG_GetDeviceProcAddr;
-    if (PFN_vkVoidFunction f = DeviceHook(name))
+    if (PFN_vkVoidFunction f = DeviceHook(name)) {
+        ResolveRecordingChain(device, name);
         return f;
+    }
     if (!device)
         return nullptr;
     if (PFN_vkVoidFunction f = cg::texswap::DeviceHook(name, Key(device)))

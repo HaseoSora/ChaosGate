@@ -1,0 +1,14 @@
+{
+  "InternalName": "FragmentUltrawide",
+  "Name": "Fragment Ultrawide",
+  "Author": "HaseoSora",
+  "Version": "0.3.0",
+  "Description": "Fits the game to ultrawide screens, with the HUD at the edges and clickable chat. Needs Aspect ratio on Widescreen (16:9); restart the game after turning it on or off.",
+  "Changelog": "0.3.0: first version.",
+  "Assembly": "FragmentUltrawide.dll",
+  "Tags": [
+    "hud",
+    "ultrawide"
+  ],
+  "ApiLevel": 22
+}
