@@ -29,6 +29,8 @@ namespace {
 std::atomic<uint32_t> pendingChatControls{};
 std::atomic<uint32_t> visibleChatControls{};
 std::atomic<uint32_t> visibleDx12ChatControls{};
+bool WideTestEnabled();
+bool EdgeChatEnabled();
 #endif
 
 template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(handle); }
@@ -44,7 +46,7 @@ template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(han
     X(CreateImageView) X(DestroyImageView) X(CreateFramebuffer) X(DestroyFramebuffer) \
     X(CreateRenderPass) X(DestroyRenderPass) X(CreateCommandPool) X(DestroyCommandPool) \
     X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdBeginRenderPass) X(CmdEndRenderPass) \
+    X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) X(CreateShaderModule) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) X(QueueWaitIdle)
 
 #define CG_DECLARE(name) PFN_vk##name name = nullptr;
@@ -736,7 +738,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_QueuePresentKHR(VkQueue queue, const VkPresent
     if (!d)
         return VK_ERROR_DEVICE_LOST;
 #ifdef CG_ULTRAWIDE
-    visibleChatControls.store(pendingChatControls.exchange(0));
+    if (EdgeChatEnabled())
+        visibleChatControls.store(pendingChatControls.exchange(0));
 #endif
     cg::stats.presents++;
     cg::perf::MinuteTick();
@@ -883,8 +886,7 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetViewport(VkCommandBuffer cmd, uint32_t first
             }
         }
     }
-    auto set = reinterpret_cast<PFN_vkCmdSetViewport>(d->gdpa(d->device, "vkCmdSetViewport"));
-    set(cmd, first, count, viewports);
+    d->CmdSetViewport(cmd, first, count, viewports);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CG_EndCommandBuffer(VkCommandBuffer cmd)
@@ -906,7 +908,7 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first,
     auto* d = FindDevice(Key(cmd));
     if (!d)
         return;
-    auto set = reinterpret_cast<PFN_vkCmdSetScissor>(d->gdpa(d->device, "vkCmdSetScissor"));
+    const auto set = d->CmdSetScissor;
     if (WideTestEnabled() && first == 0 && count == 1 && rects) {
         const auto& rect = *rects;
         const bool minimap = rect.offset.x == 3472 &&
@@ -933,8 +935,7 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first,
                     pendingChatControls.fetch_or(chatClip.controls);
                 if (it->second != shift) {
                     const VkViewport viewport{float(shift), 3584, 4096, -3584, 0, 1};
-                    auto setViewport = reinterpret_cast<PFN_vkCmdSetViewport>(d->gdpa(d->device, "vkCmdSetViewport"));
-                    setViewport(cmd, 0, 1, &viewport);
+                    d->CmdSetViewport(cmd, 0, 1, &viewport);
                     it->second = shift;
                 }
             }
@@ -957,7 +958,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateShaderModule(VkDevice device, const VkSh
     DeviceData* d = FindDevice(Key(device));
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
-    auto create = reinterpret_cast<PFN_vkCreateShaderModule>(d->gdpa(device, "vkCreateShaderModule"));
+    const auto create = d->CreateShaderModule;
     if (!create)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1150,10 +1151,12 @@ PFN_vkVoidFunction DeviceHook(const char* name)
     CG_HOOK(DestroySwapchainKHR)
     CG_HOOK(QueuePresentKHR)
 #ifdef CG_ULTRAWIDE
-    CG_HOOK(CreateShaderModule)
-    CG_HOOK(CmdSetViewport)
-    CG_HOOK(EndCommandBuffer)
-    CG_HOOK(CmdSetScissor)
+    if (WideTestEnabled()) {
+        CG_HOOK(CreateShaderModule)
+        CG_HOOK(CmdSetViewport)
+        CG_HOOK(EndCommandBuffer)
+        CG_HOOK(CmdSetScissor)
+    }
 #endif
     return nullptr;
 }
@@ -1218,15 +1221,17 @@ void SetDx12ChatControls(uint32_t controls)
 
 bool RouteChatMouse(HWND window, UINT message, LPARAM& position)
 {
+    if (message != WM_MOUSEMOVE && message != WM_LBUTTONDOWN &&
+        message != WM_LBUTTONUP && message != WM_LBUTTONDBLCLK)
+        return false;
     const bool dx12 = renderer::Active() == renderer::Dx12;
-    if ((!dx12 && !EdgeChatEnabled()) || (message != WM_MOUSEMOVE && message != WM_LBUTTONDOWN &&
-        message != WM_LBUTTONUP && message != WM_LBUTTONDBLCLK))
+    const uint32_t controls = dx12 ? visibleDx12ChatControls.load() : visibleChatControls.load();
+    if (!controls)
         return false;
 
     RECT client{};
     if (!GetClientRect(window, &client) || client.right != 2560 || client.bottom != 1080)
         return false;
-    const uint32_t controls = dx12 ? visibleDx12ChatControls.load() : visibleChatControls.load();
     const int screenX = static_cast<short>(LOWORD(position));
     const int screenY = static_cast<short>(HIWORD(position));
     const int x = screenX * 4096 / 1920;

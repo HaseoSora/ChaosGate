@@ -176,7 +176,8 @@ std::atomic<uint32_t> g_dx12ChatControls{};
 
 void PublishDx12ChatFrame()
 {
-    ultrawide::SetDx12ChatControls(g_dx12ChatControls.exchange(0));
+    if (g_ultrawideScissor.active)
+        ultrawide::SetDx12ChatControls(g_dx12ChatControls.exchange(0));
 }
 
 void STDMETHODCALLTYPE HkUltrawideViewports(ID3D12GraphicsCommandList* list, UINT count, const D3D12_VIEWPORT* viewports)
