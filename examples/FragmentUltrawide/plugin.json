@@ -3,7 +3,7 @@
   "Name": "Fragment Ultrawide",
   "Author": "HaseoSora",
   "Version": "0.3.0",
-  "Description": "Adds a 21:9 aspect ratio with an edge HUD and clickable chat in Vulkan and DX12. Restart the game after turning it on or off. Needs Aspect ratio set to Widescreen (16:9) and ChaosGate 0.8.35 or newer.",
+  "Description": "Fits the game to ultrawide screens, with the HUD at the edges and clickable chat. Needs Aspect ratio on Widescreen (16:9); restart the game after turning it on or off.",
   "Assembly": "FragmentUltrawide.dll",
   "Tags": [
     "hud",
