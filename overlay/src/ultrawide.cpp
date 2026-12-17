@@ -209,15 +209,17 @@ uint8_t StartAspect()
     return AspectFromSettings(text.data(), text.size());
 }
 
-// Windowed and exclusive fullscreen use <resolution>; borderless fills the monitor.
+// Windowed uses <resolution>; borderless and the client's fullscreen fill the monitor.
 uint64_t ExpectedSize(HWND window)
 {
     const std::string& text = Settings();
     const std::string mode = Tag(text, "display_mode");
-    if (mode == "windowed" || mode == "fullscreen") {
-        const std::string res = Tag(text, "resolution");
+    const std::string res = Tag(text, "resolution");
+    Log("ultrawide: settings.xml %s, display_mode '%s', resolution '%s'", text.empty() ? "not found" : "read",
+        mode.c_str(), res.c_str());
+    if (mode == "windowed") {
         unsigned w = 0, h = 0;
-        if (std::sscanf(res.c_str(), "%ux%u", &w, &h) == 2 && w && h)
+        if (std::sscanf(res.c_str(), " %u x %u", &w, &h) == 2 && w >= kMinWidth && h >= kMinHeight)
             return Pack(w, h);
         return 0;
     }
