@@ -22,6 +22,7 @@
 #include "post.h"
 #include "host.h"
 #include "textures.h"
+#include "ultrawide_chat.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -442,6 +443,10 @@ LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (block)
         return m == WM_INPUT ? DefWindowProcW(h, m, w, l) : 0;
+#ifdef CG_ULTRAWIDE
+    if (ultrawide::RouteChatMouse(h, m, l) && m != WM_MOUSEMOVE)
+        CallWindowProcW(orig, h, WM_MOUSEMOVE, w, l);
+#endif
     return CallWindowProcW(orig, h, m, w, l);
 }
 

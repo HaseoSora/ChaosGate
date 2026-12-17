@@ -1,0 +1,13 @@
+{
+  "InternalName": "FragmentUltrawide",
+  "Name": "Fragment Ultrawide",
+  "Author": "HaseoSora",
+  "Version": "0.2.0",
+  "Description": "Adds a 21:9 aspect ratio with an edge HUD and clickable chat in Vulkan and DX12. Requires ChaosGate ultrawide support. Restart the game after changing the plugin setting.",
+  "Assembly": "FragmentUltrawide.dll",
+  "Tags": [
+    "hud",
+    "ultrawide"
+  ],
+  "ApiLevel": 1
+}

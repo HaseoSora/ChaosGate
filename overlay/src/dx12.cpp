@@ -5,6 +5,9 @@
 
 #include <atomic>
 #include <new>
+#include <mutex>
+#include <unordered_map>
+#include "ultrawide_chat.h"
 #include <cstdio>
 #include <cstring>
 
@@ -900,8 +903,15 @@ void Render(IDXGISwapChain* sc)
 void LateCapture(IDXGISwapChain* sc, const char* at);
 void ResizeQueues(UINT count, IUnknown* const* queues);
 
+#ifdef CG_ULTRAWIDE
+void PublishDx12ChatFrame();
+#endif
+
 void OnPresent(IDXGISwapChain* sc, const char* via)
 {
+#ifdef CG_ULTRAWIDE
+    PublishDx12ChatFrame();
+#endif
     LateCapture(sc, via);
     stats.presents++;
     perf::MinuteTick();
@@ -1582,6 +1592,8 @@ bool ResolveImports()
     return false;
 }
 
+#include "ultrawide_dx12_hook.inc"
+
 bool InstallHooks()
 {
     WNDCLASSEXW wc = {};
@@ -1629,6 +1641,13 @@ bool InstallHooks()
             }
         }
     }
+#ifdef CG_ULTRAWIDE
+    if (SUCCEEDED(hr))
+    {
+        InstallUltrawidePipelineHook(dev);
+        InstallUltrawideHudHook(dev);
+    }
+#endif
     if (SUCCEEDED(hr)) {
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;

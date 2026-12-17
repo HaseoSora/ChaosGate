@@ -13,7 +13,7 @@ mkdir -p "$OUT/obj"
 
 DEFS=(-DIMGUI_USER_CONFIG='"cg_imconfig.h"' -DIMGUI_IMPL_VULKAN_NO_PROTOTYPES -DVK_NO_PROTOTYPES -DVK_USE_PLATFORM_WIN32_KHR
       -DIMGUI_IMPL_WIN32_DISABLE_GAMEPAD -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -DNDEBUG
-      -DWIDL_EXPLICIT_AGGREGATE_RETURNS)
+      -DWIDL_EXPLICIT_AGGREGATE_RETURNS -DCG_ULTRAWIDE)
 INCS=(-I"$HERE/src" -I"$TP/imgui" -I"$TP/imgui/backends" -I"$TP/Vulkan-Headers/include" -I"$TP/librashader/include")
 FLAGS=(-ffile-prefix-map="$HERE/.."=/chaosgate -std=c++20 -O2 -g0 -Wall -Wno-unused-function -ffunction-sections -fdata-sections)
 

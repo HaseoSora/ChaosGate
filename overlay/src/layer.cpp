@@ -1,8 +1,12 @@
 #include "vkcommon.h"
 #include <vulkan/vk_layer.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -18,8 +22,14 @@
 #include "perf.h"
 #include "renderer.h"
 #include "texswap.h"
+#include "ultrawide_chat.h"
 
 namespace {
+#ifdef CG_ULTRAWIDE
+std::atomic<uint32_t> pendingChatControls{};
+std::atomic<uint32_t> visibleChatControls{};
+std::atomic<uint32_t> visibleDx12ChatControls{};
+#endif
 
 template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(handle); }
 
@@ -58,6 +68,10 @@ struct DeviceData {
     std::vector<VkQueueFamilyProperties> families;
     std::unordered_map<VkQueue, uint32_t> queueFamily;
     CG_DEVICE_FUNCS(CG_DECLARE)
+#ifdef CG_ULTRAWIDE
+    std::mutex hudViewportLock;
+    std::unordered_map<VkCommandBuffer, int32_t> hudViewportShifts;
+#endif
 };
 
 struct SwapchainData {
@@ -721,6 +735,9 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_QueuePresentKHR(VkQueue queue, const VkPresent
     DeviceData* d = FindDevice(Key(queue));
     if (!d)
         return VK_ERROR_DEVICE_LOST;
+#ifdef CG_ULTRAWIDE
+    visibleChatControls.store(pendingChatControls.exchange(0));
+#endif
     cg::stats.presents++;
     cg::perf::MinuteTick();
     cg::memory::NewFrame();
@@ -776,6 +793,354 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetInstanceProcAddr(VkInstance insta
     return d ? d->gipa(instance, name) : nullptr;
 }
 
+#ifdef CG_ULTRAWIDE
+// Opt-in replay-derived test for Epitaph v0.1.825a at 2560x1080.
+#ifdef CG_ULTRAWIDE
+bool UltrawidePluginEnabled()
+{
+    const auto home = std::filesystem::path(cg::HomeDir());
+    if (GetFileAttributesW((home / L"plugins/FragmentUltrawide/plugin.json").c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+
+    // The framework writes ordinary JSON with a top-level Enabled string array.
+    // Read that array at startup, before the managed plugin host starts.
+    std::ifstream file(home / L"plugins.json", std::ios::binary);
+    std::string state(65536, '\0');
+    file.read(state.data(), static_cast<std::streamsize>(state.size()));
+    state.resize(static_cast<size_t>(file.gcount()));
+    constexpr std::string_view enabledKey = "\"Enabled\"";
+    const auto key = state.find(enabledKey);
+    if (key == std::string::npos)
+        return false;
+    const auto colon = state.find_first_not_of(" \t\r\n", key + enabledKey.size());
+    if (colon == std::string::npos || state[colon] != ':')
+        return false;
+    const auto array = state.find_first_not_of(" \t\r\n", colon + 1);
+    if (array == std::string::npos || state[array] != '[')
+        return false;
+    const auto end = state.find(']', array + 1);
+    const auto plugin = state.find("\"FragmentUltrawide\"", array + 1);
+    return end != std::string::npos && plugin < end;
+}
+#endif
+
+bool WideTestEnabled()
+{
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        const DWORD length = GetEnvironmentVariableW(L"CHAOSGATE_VULKAN_WIDE_TEST", value, 2);
+#ifdef CG_ULTRAWIDE
+        if (length == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+            return cg::ultrawide::PluginEnabledAtLaunch();
+#endif
+        return length == 1 && value[0] == L'1';
+    }();
+    return enabled;
+}
+
+bool EdgeHudEnabled()
+{
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        const DWORD length = GetEnvironmentVariableW(L"CHAOSGATE_VULKAN_EDGE_HUD_TEST", value, 2);
+#ifdef CG_ULTRAWIDE
+        if (length == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+            return cg::ultrawide::PluginEnabledAtLaunch();
+#endif
+        return length == 1 && value[0] == L'1';
+    }();
+    return WideTestEnabled() && enabled;
+}
+
+bool EdgeChatEnabled()
+{
+    static const bool requested = [] {
+        wchar_t value[2]{};
+        const DWORD length = GetEnvironmentVariableW(L"CHAOSGATE_EDGE_CHAT_TEST", value, 2);
+        if (length != 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND)
+            return length == 1 && value[0] == L'1';
+        return cg::ultrawide::PluginEnabledAtLaunch();
+    }();
+    return requested && EdgeHudEnabled();
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
+                                            const VkViewport* viewports)
+{
+    auto* d = FindDevice(Key(cmd));
+    if (!d)
+        return;
+    if (EdgeHudEnabled() && first == 0 && count && viewports) {
+        std::lock_guard lock(d->hudViewportLock);
+        d->hudViewportShifts.erase(cmd);
+        const auto& v = viewports[0];
+        if (count == 1 && v.x == 0 && v.y == 3584 && v.width == 4096 &&
+            v.height == -3584 && v.minDepth == 0 && v.maxDepth == 1) {
+            try {
+                d->hudViewportShifts.try_emplace(cmd, 0);
+            } catch (...) {
+                // Keep the game's viewport if command-buffer tracking is unavailable.
+            }
+        }
+    }
+    auto set = reinterpret_cast<PFN_vkCmdSetViewport>(d->gdpa(d->device, "vkCmdSetViewport"));
+    set(cmd, first, count, viewports);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_EndCommandBuffer(VkCommandBuffer cmd)
+{
+    auto* d = FindDevice(Key(cmd));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (EdgeHudEnabled()) {
+        std::lock_guard lock(d->hudViewportLock);
+        d->hudViewportShifts.erase(cmd);
+    }
+    if (auto hook = cg::texswap::DeviceHook("vkEndCommandBuffer", Key(cmd)))
+        return reinterpret_cast<PFN_vkEndCommandBuffer>(hook)(cmd);
+    return d->EndCommandBuffer(cmd);
+}
+
+VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkRect2D* rects)
+{
+    auto* d = FindDevice(Key(cmd));
+    if (!d)
+        return;
+    auto set = reinterpret_cast<PFN_vkCmdSetScissor>(d->gdpa(d->device, "vkCmdSetScissor"));
+    if (WideTestEnabled() && first == 0 && count == 1 && rects) {
+        const auto& rect = *rects;
+        const bool minimap = rect.offset.x == 3472 &&
+            (rect.offset.y == 200 || rect.offset.y == 152) &&
+            rect.extent.width == 584 && rect.extent.height == 904;
+        // Chat remains in the original fitted area so its mouse targets retain
+        // their original positions. Transform only the clips for its text.
+        const auto chatClip = cg::ultrawide::ClassifyChatClip(rect.offset.x, rect.offset.y,
+            int(rect.extent.width), int(rect.extent.height));
+        const bool chat = chatClip.matched;
+        const bool status = rect.offset.x == 0 && rect.offset.y == 1608 &&
+            rect.extent.width == 1696 && rect.extent.height == 1976;
+        const bool townMapIcons = rect.offset.x == 2248 && rect.offset.y == 0 &&
+            rect.extent.width == 1848 && rect.extent.height == 2152;
+        const bool prompts = rect.offset.x == 2248 && rect.offset.y == 1432 &&
+            rect.extent.width == 1848 && rect.extent.height == 2152;
+        int32_t shift = 0;
+        if (EdgeHudEnabled()) {
+            std::lock_guard lock(d->hudViewportLock);
+            if (auto it = d->hudViewportShifts.find(cmd); it != d->hudViewportShifts.end()) {
+                const bool edgeChat = chat && EdgeChatEnabled();
+                shift = status || edgeChat ? -512 : (minimap || townMapIcons || prompts ? 512 : 0);
+                if (edgeChat && chatClip.controls)
+                    pendingChatControls.fetch_or(chatClip.controls);
+                if (it->second != shift) {
+                    const VkViewport viewport{float(shift), 3584, 4096, -3584, 0, 1};
+                    auto setViewport = reinterpret_cast<PFN_vkCmdSetViewport>(d->gdpa(d->device, "vkCmdSetViewport"));
+                    setViewport(cmd, 0, 1, &viewport);
+                    it->second = shift;
+                }
+            }
+        }
+        if (minimap || chat || (shift && (status || townMapIcons || prompts))) {
+            VkRect2D adjusted = rect;
+            adjusted.offset.x = rect.offset.x * 3 / 4 + 512 + shift;
+            adjusted.extent.width = (uint32_t(rect.offset.x) + rect.extent.width) * 3 / 4
+                - uint32_t(rect.offset.x) * 3 / 4;
+            set(cmd, first, count, &adjusted);
+            return;
+        }
+    }
+    set(cmd, first, count, rects);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL CG_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* ci,
+                                                    const VkAllocationCallbacks* alloc, VkShaderModule* out)
+{
+    DeviceData* d = FindDevice(Key(device));
+    if (!d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    auto create = reinterpret_cast<PFN_vkCreateShaderModule>(d->gdpa(device, "vkCreateShaderModule"));
+    if (!create)
+        return VK_ERROR_INITIALIZATION_FAILED;
+
+    constexpr size_t sourceWords = 694;
+    constexpr size_t presentWords = 3095;
+    constexpr size_t feedbackWords = 2600;
+    constexpr size_t currentFeedbackWords = 3051;
+    if (!WideTestEnabled() || !ci || !ci->pCode ||
+        (ci->codeSize != sourceWords * sizeof(uint32_t) && ci->codeSize != presentWords * sizeof(uint32_t) &&
+         ci->codeSize != feedbackWords * sizeof(uint32_t) &&
+         ci->codeSize != currentFeedbackWords * sizeof(uint32_t)))
+        return create(device, ci, alloc, out);
+
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    const auto* bytes = reinterpret_cast<const unsigned char*>(ci->pCode);
+    for (size_t i = 0; i < ci->codeSize; ++i)
+        hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
+    if (ci->codeSize == presentWords * sizeof(uint32_t) && hash == 0xca4658f7d2c85c11ULL) {
+        // Remap the swapchain's horizontal position into the original fitted rectangle.
+        constexpr uint32_t constants[] = {
+            0x4002b, 3, 592, 0x3f400000, 0x4002b, 3, 593, 0x3f800000,
+            0x4002b, 3, 594, 0x43a00000, 0x4002b, 3, 595, 0,
+            0x5002c, 9, 596, 592, 593, 0x5002c, 9, 597, 594, 595,
+        };
+        constexpr uint32_t position[] = {0x50085, 9, 598, 587, 596, 0x50081, 9, 599, 598, 597};
+        std::array<uint32_t, presentWords + std::size(constants) + std::size(position)> code;
+        auto dest = std::copy_n(ci->pCode, 761, code.begin());
+        dest = std::copy(std::begin(constants), std::end(constants), dest);
+        dest = std::copy(ci->pCode + 761, ci->pCode + 3070, dest);
+        dest = std::copy(std::begin(position), std::end(position), dest);
+        std::copy(ci->pCode + 3070, ci->pCode + presentWords, dest);
+        code[3] = 600;
+        code[3074 + std::size(constants) + std::size(position)] = 599;
+        VkShaderModuleCreateInfo patched = *ci;
+        patched.pCode = code.data();
+        patched.codeSize = code.size() * sizeof(uint32_t);
+        if (create(device, &patched, alloc, out) == VK_SUCCESS) {
+            cg::Log("ultrawide test: Vulkan presentation shader replacement accepted");
+            return VK_SUCCESS;
+        }
+        return create(device, ci, alloc, out);
+    }
+    if (ci->codeSize == feedbackWords * sizeof(uint32_t) && hash == 0xa13156e4d8aa7202ULL) {
+        // Match the scene-copy sample coordinates to the centered 0.75 viewport
+        // transform. The inserted SPIR-V only remaps UVs on 4096x3584 inputs.
+        constexpr size_t declarationsEnd = 603;
+        constexpr size_t inputConstruct = 696;
+        constexpr size_t inputConstructEnd = 708;
+        constexpr uint32_t constants[] = {
+            0x4002b, 0x3, 0x1c8, 0x3f400000, 0x4002b, 0x3, 0x1c9, 0x3e000000,
+            0x4002b, 0x8, 0x1ca, 0x1000, 0x4002b, 0x8, 0x1cb, 0xe00,
+        };
+        constexpr uint32_t remappedInputs[] = {
+            0x4003d, 0x4, 0x1cc, 0xd, 0x50067, 0x41, 0x1cd, 0x1cc,
+            0x33, 0x50051, 0x8, 0x1ce, 0x1cd, 0x0, 0x50051, 0x8,
+            0x1cf, 0x1cd, 0x1, 0x500aa, 0xc, 0x1d0, 0x1ce, 0x1ca,
+            0x500aa, 0xc, 0x1d1, 0x1cf, 0x1cb, 0x500a7, 0xc, 0x1d2,
+            0x1d0, 0x1d1, 0x50051, 0x3, 0x1d3, 0x18, 0x0, 0x50085,
+            0x3, 0x1d4, 0x1d3, 0x1c8, 0x50081, 0x3, 0x1d5, 0x1d4,
+            0x1c9, 0x60052, 0x7, 0x1d6, 0x1d5, 0x18, 0x0, 0x600a9,
+            0x7, 0x1d7, 0x1d2, 0x1d6, 0x18, 0x50051, 0x3, 0x1d8,
+            0x29, 0x0, 0x50085, 0x3, 0x1d9, 0x1d8, 0x1c8, 0x50081,
+            0x3, 0x1da, 0x1d9, 0x1c9, 0x60052, 0x7, 0x1db, 0x1da,
+            0x29, 0x0, 0x600a9, 0x7, 0x1dc, 0x1d2, 0x1db, 0x29,
+            0xc0050, 0xa, 0x12, 0x15, 0x1d7, 0x1a, 0x1d, 0x1f,
+            0x22, 0x24, 0x27, 0x1dc,
+        };
+        std::array<uint32_t, feedbackWords + std::size(constants) + std::size(remappedInputs)
+            - (inputConstructEnd - inputConstruct)> code;
+        auto dest = std::copy_n(ci->pCode, declarationsEnd, code.begin());
+        dest = std::copy(std::begin(constants), std::end(constants), dest);
+        dest = std::copy(ci->pCode + declarationsEnd, ci->pCode + inputConstruct, dest);
+        dest = std::copy(std::begin(remappedInputs), std::end(remappedInputs), dest);
+        std::copy(ci->pCode + inputConstructEnd, ci->pCode + feedbackWords, dest);
+        code[3] = 477;
+        VkShaderModuleCreateInfo patched = *ci;
+        patched.pCode = code.data();
+        patched.codeSize = code.size() * sizeof(uint32_t);
+        if (create(device, &patched, alloc, out) == VK_SUCCESS) {
+            cg::Log("ultrawide test: Vulkan scene-copy shader replacement accepted");
+            return VK_SUCCESS;
+        }
+        return create(device, ci, alloc, out);
+    }
+    if (ci->codeSize == currentFeedbackWords * sizeof(uint32_t) && hash == 0xf1bf00fe4bc1d827ULL) {
+        // Match the scene-copy sample coordinates to the centered 0.75 viewport
+        // transform. The inserted SPIR-V only remaps UVs on 4096x3584 inputs.
+        constexpr size_t declarationsEnd = 654;
+        constexpr size_t inputConstruct = 752;
+        constexpr size_t inputConstructEnd = 764;
+        constexpr uint32_t constants[] = {
+            0x4002b, 0x3, 0x21f, 0x3f400000, 0x4002b, 0x3, 0x220, 0x3e000000,
+            0x4002b, 0x8, 0x221, 0x1000, 0x4002b, 0x8, 0x222, 0xe00,
+        };
+        constexpr uint32_t remappedInputs[] = {
+            0x4003d, 0x4, 0x223, 0xd, 0x50067, 0x41, 0x224, 0x223,
+            0x33, 0x50051, 0x8, 0x225, 0x224, 0x0, 0x50051, 0x8,
+            0x226, 0x224, 0x1, 0x500aa, 0xc, 0x227, 0x225, 0x221,
+            0x500aa, 0xc, 0x228, 0x226, 0x222, 0x500a7, 0xc, 0x229,
+            0x227, 0x228, 0x50051, 0x3, 0x22a, 0x18, 0x0, 0x50085,
+            0x3, 0x22b, 0x22a, 0x21f, 0x50081, 0x3, 0x22c, 0x22b,
+            0x220, 0x60052, 0x7, 0x22d, 0x22c, 0x18, 0x0, 0x600a9,
+            0x7, 0x22e, 0x229, 0x22d, 0x18, 0x50051, 0x3, 0x22f,
+            0x29, 0x0, 0x50085, 0x3, 0x230, 0x22f, 0x21f, 0x50081,
+            0x3, 0x231, 0x230, 0x220, 0x60052, 0x7, 0x232, 0x231,
+            0x29, 0x0, 0x600a9, 0x7, 0x233, 0x229, 0x232, 0x29,
+            0xc0050, 0xa, 0x12, 0x15, 0x22e, 0x1a, 0x1d, 0x1f,
+            0x22, 0x24, 0x27, 0x233,
+        };
+        std::array<uint32_t, currentFeedbackWords + std::size(constants) + std::size(remappedInputs)
+            - (inputConstructEnd - inputConstruct)> code;
+        auto dest = std::copy_n(ci->pCode, declarationsEnd, code.begin());
+        dest = std::copy(std::begin(constants), std::end(constants), dest);
+        dest = std::copy(ci->pCode + declarationsEnd, ci->pCode + inputConstruct, dest);
+        dest = std::copy(std::begin(remappedInputs), std::end(remappedInputs), dest);
+        std::copy(ci->pCode + inputConstructEnd, ci->pCode + currentFeedbackWords, dest);
+        code[3] = 564;
+        VkShaderModuleCreateInfo patched = *ci;
+        patched.pCode = code.data();
+        patched.codeSize = code.size() * sizeof(uint32_t);
+        if (create(device, &patched, alloc, out) == VK_SUCCESS) {
+            cg::Log("ultrawide test: Vulkan scene-copy shader replacement accepted");
+            return VK_SUCCESS;
+        }
+        return create(device, ci, alloc, out);
+    }
+    if (hash != 0xb25268a4d3fc774aULL)
+        return create(device, ci, alloc, out);
+
+    constexpr size_t functionStart = 437;
+    constexpr size_t positionStore = 625;
+    // SPIR-V constants: 0.75, 1, and vec4(0.75, 1, 1, 1).
+    constexpr uint32_t constants[] = {
+        0x4002b, 3, 97, 0x3f400000,
+        0x4002b, 3, 98, 0x3f800000,
+        0x7002c, 4, 99, 97, 98, 98, 98,
+    };
+    // Multiply the original Position value by the vector, then store it.
+    constexpr uint32_t position[] = {0x50085, 4, 100, 88, 99, 0x3003e, 33, 100};
+    std::array<uint32_t, sourceWords + std::size(constants) + std::size(position) - 3> code;
+    auto dest = std::copy_n(ci->pCode, functionStart, code.begin());
+    dest = std::copy(std::begin(constants), std::end(constants), dest);
+    dest = std::copy(ci->pCode + functionStart, ci->pCode + positionStore, dest);
+    dest = std::copy(std::begin(position), std::end(position), dest);
+    std::copy(ci->pCode + positionStore + 3, ci->pCode + sourceWords, dest);
+    code[3] = 101; // SPIR-V bound includes the four new result IDs.
+
+    if (EdgeChatEnabled()) {
+#include "ultrawide_chat_spirv.inc"
+        std::array<uint32_t, sourceWords + std::size(constants) + std::size(chatBackdropDeclarations)
+            + 5 + std::size(chatBackdropPosition) - 3> chatCode;
+        auto tail = std::copy_n(ci->pCode, functionStart, chatCode.begin());
+        tail = std::copy(std::begin(constants), std::end(constants), tail);
+        tail = std::copy(std::begin(chatBackdropDeclarations), std::end(chatBackdropDeclarations), tail);
+        tail = std::copy(ci->pCode + functionStart, ci->pCode + positionStore, tail);
+        tail = std::copy_n(position, 5, tail);
+        tail = std::copy(std::begin(chatBackdropPosition), std::end(chatBackdropPosition), tail);
+        std::copy(ci->pCode + positionStore + 3, ci->pCode + sourceWords, tail);
+        chatCode[3] = chatBackdropBound;
+        VkShaderModuleCreateInfo chatModule = *ci;
+        chatModule.pCode = chatCode.data();
+        chatModule.codeSize = chatCode.size() * sizeof(uint32_t);
+        const VkResult result = create(device, &chatModule, alloc, out);
+        if (result == VK_SUCCESS) {
+            cg::Log("ultrawide test: Vulkan edge chat shader accepted");
+            return result;
+        }
+        cg::Log("ultrawide test: Vulkan edge chat shader refused (%d)", int(result));
+    }
+
+    VkShaderModuleCreateInfo patched = *ci;
+    patched.pCode = code.data();
+    patched.codeSize = code.size() * sizeof(uint32_t);
+    const VkResult result = create(device, &patched, alloc, out);
+    if (result == VK_SUCCESS) {
+        cg::Log("ultrawide test: Vulkan vertex shader replacement accepted");
+        return result;
+    }
+    cg::Log("ultrawide test: Vulkan vertex shader replacement refused (%d); using original", int(result));
+    return create(device, ci, alloc, out);
+}
+#endif
+
 PFN_vkVoidFunction DeviceHook(const char* name)
 {
     CG_HOOK(DestroyDevice)
@@ -784,6 +1149,12 @@ PFN_vkVoidFunction DeviceHook(const char* name)
     CG_HOOK(CreateSwapchainKHR)
     CG_HOOK(DestroySwapchainKHR)
     CG_HOOK(QueuePresentKHR)
+#ifdef CG_ULTRAWIDE
+    CG_HOOK(CreateShaderModule)
+    CG_HOOK(CmdSetViewport)
+    CG_HOOK(EndCommandBuffer)
+    CG_HOOK(CmdSetScissor)
+#endif
     return nullptr;
 }
 
@@ -829,6 +1200,61 @@ VKAPI_ATTR VkResult VKAPI_CALL Counted_QueueWaitIdle(VkQueue queue)
 }
 
 } // namespace
+
+#ifdef CG_ULTRAWIDE
+namespace cg::ultrawide {
+#ifdef CG_ULTRAWIDE
+bool PluginEnabledAtLaunch()
+{
+    static const bool enabled = UltrawidePluginEnabled();
+    return enabled;
+}
+#endif
+
+void SetDx12ChatControls(uint32_t controls)
+{
+    visibleDx12ChatControls.store(controls);
+}
+
+bool RouteChatMouse(HWND window, UINT message, LPARAM& position)
+{
+    const bool dx12 = renderer::Active() == renderer::Dx12;
+    if ((!dx12 && !EdgeChatEnabled()) || (message != WM_MOUSEMOVE && message != WM_LBUTTONDOWN &&
+        message != WM_LBUTTONUP && message != WM_LBUTTONDBLCLK))
+        return false;
+
+    RECT client{};
+    if (!GetClientRect(window, &client) || client.right != 2560 || client.bottom != 1080)
+        return false;
+    const uint32_t controls = dx12 ? visibleDx12ChatControls.load() : visibleChatControls.load();
+    const int screenX = static_cast<short>(LOWORD(position));
+    const int screenY = static_cast<short>(HIWORD(position));
+    const int x = screenX * 4096 / 1920;
+    const int y = screenY * 3584 / 1080;
+    if (screenX < 0 || screenY < 0)
+        return false;
+
+    constexpr int tabs[] = {8, 192, 360, 552, 720, 912};
+    bool hit = false;
+    for (uint32_t i = 0; i < 5; ++i) {
+        if (x >= tabs[i] && x < tabs[i+1]) {
+            hit = (y >= 2197 && y < 2283 && (controls & (1u << i))) ||
+                  (y >= 2283 && y < 2368 && (controls & (1u << (i+5))));
+            break;
+        }
+    }
+    if (x >= 8 && x < 150) {
+        hit |= y >= 2821 && y < 2907 && (controls & (1u << 10));
+        constexpr int rows[] = {2564, 2650, 2736, 2821};
+        for (uint32_t i = 0; i < 3; ++i)
+            hit |= y >= rows[i] && y < rows[i+1] && (controls & (1u << (i+11)));
+    }
+    if (hit)
+        position = MAKELPARAM(screenX + 320, screenY);
+    return hit;
+}
+}
+#endif
 
 namespace cg::overlay {
 
