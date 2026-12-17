@@ -26,7 +26,7 @@ uint8_t State();
 
 // The client's aspect_mode: 0 original (4:3), 1 widescreen, 2 stretch.
 constexpr uint8_t kAspectUnknown = 0xFF;
-// Render thread, once per frame: the mode read from the client, or kAspectUnknown.
+// Render thread, once per frame: the mode read from the client, or kAspectUnknown (ignored).
 void NoteAspect(uint8_t aspect);
 // settings.xml text, and the --aspect-mode command line switch; kAspectUnknown when absent or not recognised.
 uint8_t AspectFromSettings(const char* text, size_t size);
