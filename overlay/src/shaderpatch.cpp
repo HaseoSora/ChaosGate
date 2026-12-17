@@ -1,6 +1,7 @@
 #include "shaderpatch.h"
 
 #include <cstring>
+#include <string>
 
 #include "log.h"
 #include "ultrawide.h"
@@ -90,14 +91,45 @@ bool IsShaderPart(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type)
     }
 }
 
+#ifdef CG_TEST
+// Test builds keep the stock module in logs for offline checks; an existing file is kept.
+void DumpStock(const char* name, uint64_t hash, const void* data, size_t size)
+{
+    std::wstring file = HomeDir() + L"\\logs\\shader-";
+    for (const char* c = name; *c; ++c)
+        file += *c == ' ' ? L'-' : wchar_t(static_cast<unsigned char>(*c));
+    wchar_t tail[32];
+    swprintf(tail, 32, L"-%016llx.bin", static_cast<unsigned long long>(hash));
+    file += tail;
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    DWORD written = 0;
+    const bool ok = WriteFile(h, data, DWORD(size), &written, nullptr) && written == size;
+    CloseHandle(h);
+    if (!ok)
+        DeleteFileW(file.c_str());
+    else
+        Log("shader patch: stock %s saved (%zu bytes)", name, size);
+}
+#endif
+
 template<class Patch, class Code>
 size_t ApplyAll(const std::vector<Patch>& list, size_t size, uint64_t hash, Code& code, const Patch** applied,
                 size_t capacity)
 {
     size_t n = 0;
+#ifdef CG_TEST
+    bool dumped = false;
+#endif
     for (const Patch& p : list) {
         if (p.size != size || p.hash != hash)
             continue;
+#ifdef CG_TEST
+        if (!dumped)
+            DumpStock(p.name, hash, code.data(), size);
+        dumped = true;
+#endif
         Code before = code;
         if (n < capacity && p.apply(code)) {
             applied[n++] = &p;

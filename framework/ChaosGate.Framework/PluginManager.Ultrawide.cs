@@ -11,13 +11,19 @@ internal static partial class PluginManager
 {
     // What the overlay read from overlay.ini at this game start, and what the next start will read.
     private static bool _uwNow, _uwNext, _uwKnown;
+    // The overlay's ultrawide state this session: 2 resized since the shaders were built, 3 Aspect ratio not Widescreen.
+    private static byte _uwNative;
     private static string? _uwError;
+    // Display name of a plugin that counted at the last sync that turned ultrawide on, for the off toast.
+    private static string? _uwOwner;
 
     // Plugins that asked for ultrawide at any point this session, so a withdrawn request still explains the restart.
     private static readonly HashSet<string> UwAsked = new(StringComparer.OrdinalIgnoreCase);
 
     public const string UltrawideOnText = "Restart the game to turn ultrawide on.";
     public const string UltrawideOffText = "Restart the game to turn ultrawide off.";
+    public const string UltrawideResizeText = "Restart the game to use ultrawide at this size.";
+    public const string UltrawideAspectText = "Set Aspect ratio to Widescreen (16:9) and restart the game.";
 
     // Render thread, first frame: the overlay has already read overlay.ini for this start.
     private static void ReadUltrawideNow()
@@ -50,27 +56,62 @@ internal static partial class PluginManager
         Entries.TryGetValue(name, out var e) && e.Installed != null && e.Error == null
         && HoldOf(e) == null && IsEnabled(e) && Accepts(e.Installed.ApiLevel);
 
+    // Render thread, each frame: the shader patches fit the start size and a Widescreen Aspect ratio only.
+    public static unsafe void PollUltrawide()
+    {
+        var state = _uwNow && Native.Api != null && Native.Api->UltrawideState != null ? Native.Api->UltrawideState() : (byte)0;
+        if (state is not (2 or 3))
+            state = 0;
+        if (state == _uwNative)
+            return;
+        _uwNative = state;
+        StatusChanged();
+        if (state != 0)
+            foreach (var e in Entries.Values)
+                if (e.PluginContext?.RestartReason == null && UltrawideRestart(e) is UltrawideResizeText or UltrawideAspectText)
+                    e.RestartToasted = false;
+    }
+
     public static string? UltrawideRestart(PluginEntry e)
     {
-        if (_uwNext == _uwNow || e.Installed == null)
+        if (e.Installed == null)
             return null;
+        var requested = State.Ultrawide.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase);
+        if (_uwNext == _uwNow)
+            return !_uwNow || _uwNative == 0 || !e.Loaded || !requested ? null
+                : _uwNative == 3 ? UltrawideAspectText : UltrawideResizeText;
         if (_uwNext)
-            return e.Loaded && State.Ultrawide.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase) ? UltrawideOnText : null;
-        return UwAsked.Contains(e.InternalName) || State.Ultrawide.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase) ? UltrawideOffText : null;
+            return e.Loaded && requested ? UltrawideOnText : null;
+        return UwAsked.Contains(e.InternalName) || requested ? UltrawideOffText : null;
+    }
+
+    // The draw loop toasts loaded plugins only; a disabled, stopped or uninstalled requester is toasted here.
+    private static void ToastUltrawideOff()
+    {
+        Notifications.Add("Restart the game", (_uwOwner is { } owner ? owner + ": " : "") + UltrawideOffText, NotifyKind.Warning);
+        foreach (var e in Entries.Values)
+            if (UltrawideRestart(e) == UltrawideOffText)
+                e.RestartToasted = true;
     }
 
     // Brings overlay.ini [ultrawide] enabled in line with the requests; returns whether ultrawide will be on at the next start.
     public static bool SyncUltrawide()
     {
-        var wanted = State.Ultrawide.Any(CountsForUltrawide);
+        var owner = State.Ultrawide.FirstOrDefault(CountsForUltrawide);
+        var wanted = owner != null;
+        if (owner != null)
+            _uwOwner = Entries[owner].Display.Name;
         try
         {
             var changed = OverlayIni.SyncUltrawide(OverlayIniPath, wanted);
             if (changed || !_uwKnown || wanted != _uwNext)
                 Host.Log($"ultrawide {(wanted ? "on" : "off")} from the next game start");
+            var turnedOff = !wanted && _uwNext && _uwNow;
             if (wanted != _uwNext)
                 StatusChanged();
             _uwNext = wanted;
+            if (turnedOff)
+                ToastUltrawideOff();
             _uwKnown = true;
             _uwError = null;
             return wanted;

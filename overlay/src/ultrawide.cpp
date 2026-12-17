@@ -5,10 +5,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cctype>
 #include <cstring>
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <string_view>
 
 #include "log.h"
 #include "renderer.h"
@@ -47,12 +49,20 @@ struct Side {
     bool unknownLogged = false;
     bool idleLogged = false;
     std::atomic<bool> armed{false};
+    std::atomic<bool> resized{false};
     std::atomic<uint32_t> idlePresents{0};
     std::atomic<uint32_t> pendingChat{0};
     std::atomic<uint32_t> visibleChat{0};
 };
 
 Side g_side[2];
+
+// From the client each frame; kAspectUnknown until read.
+std::atomic<uint8_t> g_aspect{kAspectUnknown};
+// Set once when the start mode was read as other than widescreen and nothing was patched.
+std::atomic<bool> g_startAspectWrong{false};
+
+bool AspectWrong(uint8_t aspect) { return aspect != kAspectUnknown && aspect != 1; }
 
 constexpr uint64_t Pack(uint32_t w, uint32_t h) { return (uint64_t(w) << 32) | h; }
 constexpr uint32_t Width(uint64_t size) { return uint32_t(size >> 32); }
@@ -71,12 +81,16 @@ void Update(Backend b)
     Side& s = g_side[b];
     const uint64_t build = s.build.load(std::memory_order_relaxed);
     const uint64_t swap = s.swap.load(std::memory_order_relaxed);
-    const bool on = s.world && s.present && build && swap == build;
+    const bool aspectWrong = AspectWrong(g_aspect.load(std::memory_order_relaxed));
+    const bool on = s.world && s.present && build && swap == build && !aspectWrong;
+    s.resized.store(s.world && s.present && build && swap && swap != build, std::memory_order_relaxed);
     if (on == s.armed.load(std::memory_order_relaxed))
         return;
     s.armed.store(on, std::memory_order_release);
     if (on)
         Log("ultrawide: %s on at %ux%u, world scale %.4f", kName[b], Width(swap), Height(swap), s.geo.k);
+    else if (aspectWrong)
+        Log("ultrawide: %s HUD left in place: Aspect ratio is not Widescreen (16:9); set it and restart the game", kName[b]);
     else
         Log("ultrawide: %s HUD left in place: swapchain is %ux%u, shaders were made for %ux%u; restart the game at this size",
             kName[b], Width(swap), Height(swap), Width(build), Height(build));
@@ -96,9 +110,66 @@ BOOL CALLBACK LargestWindow(HWND window, LPARAM param)
     return TRUE;
 }
 
+uint8_t AspectValue(std::string v)
+{
+    for (char& c : v)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    const size_t first = v.find_first_not_of(" \t\r\n\"'");
+    const size_t last = v.find_last_not_of(" \t\r\n\"'");
+    v = first == std::string::npos ? std::string() : v.substr(first, last - first + 1);
+    if (v == "original")
+        return 0;
+    if (v == "widescreen" || v == "wide" || v == "auto" || v == "16:9")
+        return 1;
+    if (v == "stretch")
+        return 2;
+    return kAspectUnknown;
+}
+
+// The client reads Settings\Public\settings.xml next to its exe; --aspect-mode on the command line wins.
+uint8_t StartAspect()
+{
+    const uint8_t cli = AspectFromCommandLine(GetCommandLineW());
+    if (cli != kAspectUnknown)
+        return cli;
+    wchar_t exe[MAX_PATH * 2];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
+    if (!n || n >= std::size(exe))
+        return kAspectUnknown;
+    std::wstring path(exe, n);
+    const size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        return kAspectUnknown;
+    path = path.substr(0, slash) + L"\\Settings\\Public\\settings.xml";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return kAspectUnknown;
+    std::string text(1 << 20, '\0');
+    DWORD got = 0;
+    const bool ok = ReadFile(h, text.data(), DWORD(text.size()), &got, nullptr);
+    CloseHandle(h);
+    return ok ? AspectFromSettings(text.data(), got) : kAspectUnknown;
+}
+
+bool StartAspectWidescreen()
+{
+    static const bool wide = [] {
+        const uint8_t mode = StartAspect();
+        if (!AspectWrong(mode))
+            return true;
+        Log("ultrawide: set Aspect ratio to Widescreen (16:9); left unchanged");
+        g_startAspectWrong.store(true, std::memory_order_relaxed);
+        return false;
+    }();
+    return wide;
+}
+
 // Shader constants come from the size known when the first patched shader is made.
 const Geometry* Build(Backend b)
 {
+    if (!StartAspectWidescreen())
+        return nullptr;
     Side& s = g_side[b];
     std::lock_guard lock(s.lock);
     if (s.build.load(std::memory_order_relaxed))
@@ -419,6 +490,65 @@ void NoteWindow(Backend b, HWND window)
 }
 
 bool Armed(Backend b) { return g_side[b].armed.load(std::memory_order_acquire); }
+
+uint8_t AspectFromSettings(const char* text, size_t size)
+{
+    const std::string_view all(text, size);
+    constexpr std::string_view open = "<aspect_mode>", close = "</aspect_mode>";
+    const size_t at = all.find(open);
+    if (at == std::string_view::npos)
+        return kAspectUnknown;
+    const size_t from = at + open.size();
+    const size_t to = all.find(close, from);
+    if (to == std::string_view::npos || to - from > 32)
+        return kAspectUnknown;
+    return AspectValue(std::string(all.substr(from, to - from)));
+}
+
+uint8_t AspectFromCommandLine(const wchar_t* line)
+{
+    if (!line)
+        return kAspectUnknown;
+    const std::wstring_view all(line);
+    constexpr std::wstring_view flag = L"--aspect-mode";
+    const size_t at = all.find(flag);
+    if (at == std::wstring_view::npos)
+        return kAspectUnknown;
+    size_t i = at + flag.size();
+    if (i < all.size() && all[i] != L'=' && all[i] != L' ' && all[i] != L'\t')
+        return kAspectUnknown;
+    while (i < all.size() && (all[i] == L'=' || all[i] == L' ' || all[i] == L'\t'))
+        ++i;
+    std::string value;
+    for (; i < all.size() && all[i] != L' ' && all[i] != L'\t' && value.size() < 32; ++i)
+        value += all[i] < 0x80 ? char(all[i]) : '?';
+    return AspectValue(value);
+}
+
+void NoteAspect(uint8_t aspect)
+{
+    if (!Enabled() || g_aspect.exchange(aspect, std::memory_order_relaxed) == aspect)
+        return;
+    for (int b = 0; b < 2; ++b) {
+        std::lock_guard lock(g_side[b].lock);
+        Update(Backend(b));
+    }
+}
+
+uint8_t State()
+{
+    if (!Enabled())
+        return 0;
+    if (g_startAspectWrong.load(std::memory_order_relaxed))
+        return 3;
+    const bool patched = g_side[Vk].build.load(std::memory_order_relaxed) || g_side[Dx].build.load(std::memory_order_relaxed);
+    if (patched && AspectWrong(g_aspect.load(std::memory_order_relaxed)))
+        return 3;
+    for (const Side& s : g_side)
+        if (s.resized.load(std::memory_order_relaxed))
+            return 2;
+    return Armed(Vk) || Armed(Dx) ? 1 : 0;
+}
 
 void AddVkPatches(std::vector<shaderpatch::VkPatch>& list)
 {

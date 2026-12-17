@@ -36,6 +36,10 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ## Changelog
 
+### 0.8.35
+
+- Plugins can ask for ultrawide from the next game start (API level 22).
+
 ### 0.8.34
 
 - Works with client 0.1.825a.
