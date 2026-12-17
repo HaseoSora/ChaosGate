@@ -78,8 +78,22 @@ void Update(Backend b)
     if (on)
         Log("ultrawide: %s on at %ux%u, world scale %.4f", kName[b], Width(swap), Height(swap), s.geo.k);
     else
-        Log("ultrawide: %s off: swapchain is %ux%u, shaders were made for %ux%u", kName[b], Width(swap), Height(swap),
-            Width(build), Height(build));
+        Log("ultrawide: %s HUD left in place: swapchain is %ux%u, shaders were made for %ux%u; restart the game at this size",
+            kName[b], Width(swap), Height(swap), Width(build), Height(build));
+}
+
+// Largest visible top-level client area of this process; DX12 can make shaders before its swapchain.
+BOOL CALLBACK LargestWindow(HWND window, LPARAM param)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    RECT client{};
+    if (pid == GetCurrentProcessId() && IsWindowVisible(window) && GetClientRect(window, &client)) {
+        auto& best = *reinterpret_cast<uint64_t*>(param);
+        if (uint64_t(client.right) * uint64_t(client.bottom) > uint64_t(Width(best)) * Height(best))
+            best = Pack(uint32_t(client.right), uint32_t(client.bottom));
+    }
+    return TRUE;
 }
 
 // Shader constants come from the size known when the first patched shader is made.
@@ -92,6 +106,8 @@ const Geometry* Build(Backend b)
     uint64_t size = s.swap.load(std::memory_order_relaxed);
     if (!size)
         size = s.window.load(std::memory_order_relaxed);
+    if (!size)
+        EnumWindows(&LargestWindow, reinterpret_cast<LPARAM>(&size));
     const uint64_t w = Width(size), h = Height(size);
     if (!w || !h) {
         if (!s.unknownLogged)

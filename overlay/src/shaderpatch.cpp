@@ -191,13 +191,17 @@ HRESULT CreateDx(CreatePipelineFn next, ID3D12Device2* device, const D3D12_PIPEL
     try {
         for (size_t offset = 0; offset < desc->SizeInBytes;) {
             const size_t remaining = desc->SizeInBytes - offset;
-            if (remaining < sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE))
+            if (remaining < sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE)) {
+                Report(applied, n, false, long(S_FALSE));
                 return next(device, desc, iid, out);
+            }
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;
             std::memcpy(&type, stream + offset, sizeof(type));
             const size_t step = PipelinePartSize(type);
-            if (!step || step > remaining)
+            if (!step || step > remaining) {
+                Report(applied, n, false, long(S_FALSE));
                 return next(device, desc, iid, out);
+            }
             if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO) {
                 PipelinePart<D3D12_CACHED_PIPELINE_STATE> part;
                 std::memcpy(&part, stream + offset, sizeof(part));
