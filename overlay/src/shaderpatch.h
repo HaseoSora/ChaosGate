@@ -9,8 +9,7 @@
 
 // Shared shader-module patch registry for vkCreateShaderModule and ID3D12Device2::CreatePipelineState.
 // A patch matches on the game's original module (size in bytes and FNV-1a 64 hash) and edits the working copy.
-// Patches matching the same module run in list order on one working copy; a later entry sees the earlier entries'
-// output. When an apply fails it leaves the copy as it was; when the driver refuses the result the original is used.
+// Same-module patches run in list order on one copy; a refused result falls back to the original.
 // Rewrites the DXBC container hash (bytes 4..19); defined in ultrawide_dx12_world.inc.
 void DxbcFixChecksum(unsigned char* blob, size_t size);
 
@@ -35,7 +34,7 @@ struct DxPatch {
 
 uint64_t Fnv1a(const void* data, size_t size);
 
-// Fixed after the first call. Install the hooks only when these are true.
+// Fixed after the first call.
 bool VkWanted();
 bool DxWanted();
 

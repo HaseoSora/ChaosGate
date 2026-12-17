@@ -11,7 +11,7 @@ internal static partial class PluginManager
 {
     // What the overlay read from overlay.ini at this game start, and what the next start will read.
     private static bool _uwNow, _uwNext, _uwKnown;
-    // The overlay's ultrawide state this session: 2 resized since the shaders were built, 3 Aspect ratio not Widescreen.
+    // Last ultrawide::State read from the overlay.
     private static byte _uwNative;
     // Alert states already toasted this session, one bit per state.
     private static int _uwToasted;

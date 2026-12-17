@@ -9,7 +9,6 @@
 namespace cg::shaderpatch {
 namespace {
 
-// Order matters: entries for the same module run in this order.
 const std::vector<VkPatch>& VkList()
 {
     static const std::vector<VkPatch> list = [] {
