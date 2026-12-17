@@ -185,7 +185,7 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<byte*, StreamedTexture*, uint, uint, uint> TexStreamOpen2;
     public delegate* unmanaged<byte*, uint, byte> PostFilterMessage;
     public delegate* unmanaged<void> UiOwnWindow;
-    public delegate* unmanaged<byte> UltrawideState;
+    public delegate* unmanaged[SuppressGCTransition]<byte> UltrawideState;
 }
 
 [StructLayout(LayoutKind.Sequential)]

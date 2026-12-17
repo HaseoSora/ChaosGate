@@ -50,6 +50,8 @@ struct Side {
     bool idleLogged = false;
     std::atomic<bool> armed{false};
     std::atomic<bool> resized{false};
+    // Update's log lines already written, one bit per kind, so flapping states stay quiet.
+    uint32_t updateLogged = 0;
     std::atomic<uint32_t> idlePresents{0};
     std::atomic<uint32_t> pendingChat{0};
     std::atomic<uint32_t> visibleChat{0};
@@ -87,6 +89,10 @@ void Update(Backend b)
     if (on == s.armed.load(std::memory_order_relaxed))
         return;
     s.armed.store(on, std::memory_order_release);
+    const uint32_t kind = on ? 1u : aspectWrong ? 2u : 4u;
+    if (s.updateLogged & kind)
+        return;
+    s.updateLogged |= kind;
     if (on)
         Log("ultrawide: %s on at %ux%u, world scale %.4f", kName[b], Width(swap), Height(swap), s.geo.k);
     else if (aspectWrong)
@@ -511,23 +517,34 @@ uint8_t AspectFromCommandLine(const wchar_t* line)
         return kAspectUnknown;
     const std::wstring_view all(line);
     constexpr std::wstring_view flag = L"--aspect-mode";
-    const size_t at = all.find(flag);
-    if (at == std::wstring_view::npos)
-        return kAspectUnknown;
-    size_t i = at + flag.size();
-    if (i < all.size() && all[i] != L'=' && all[i] != L' ' && all[i] != L'\t')
-        return kAspectUnknown;
-    while (i < all.size() && (all[i] == L'=' || all[i] == L' ' || all[i] == L'\t'))
-        ++i;
-    std::string value;
-    for (; i < all.size() && all[i] != L' ' && all[i] != L'\t' && value.size() < 32; ++i)
-        value += all[i] < 0x80 ? char(all[i]) : '?';
-    return AspectValue(value);
+    auto space = [](wchar_t c) { return c == L' ' || c == L'\t'; };
+    // The last valid switch wins.
+    uint8_t mode = kAspectUnknown;
+    for (size_t at = 0; at + flag.size() <= all.size(); ++at) {
+        if (at > 0 && !space(all[at - 1]) && all[at - 1] != L'"')
+            continue;
+        if (CompareStringOrdinal(all.data() + at, int(flag.size()), flag.data(), int(flag.size()), TRUE) != CSTR_EQUAL)
+            continue;
+        size_t i = at + flag.size();
+        if (i < all.size() && all[i] != L'=' && !space(all[i]))
+            continue;
+        while (i < all.size() && (all[i] == L'=' || space(all[i]) || all[i] == L'"'))
+            ++i;
+        std::string value;
+        for (; i < all.size() && !space(all[i]) && all[i] != L'"' && value.size() < 32; ++i)
+            value += all[i] < 0x80 ? char(all[i]) : '?';
+        const uint8_t v = AspectValue(value);
+        if (v != kAspectUnknown)
+            mode = v;
+        at = i - 1;
+    }
+    return mode;
 }
 
 void NoteAspect(uint8_t aspect)
 {
-    if (!Enabled() || g_aspect.exchange(aspect, std::memory_order_relaxed) == aspect)
+    // An unreadable frame keeps the last mode read.
+    if (!Enabled() || aspect == kAspectUnknown || g_aspect.exchange(aspect, std::memory_order_relaxed) == aspect)
         return;
     for (int b = 0; b < 2; ++b) {
         std::lock_guard lock(g_side[b].lock);

@@ -13,6 +13,8 @@ internal static partial class PluginManager
     private static bool _uwNow, _uwNext, _uwKnown;
     // The overlay's ultrawide state this session: 2 resized since the shaders were built, 3 Aspect ratio not Widescreen.
     private static byte _uwNative;
+    // Alert states already toasted this session, one bit per state.
+    private static int _uwToasted;
     private static string? _uwError;
     // Display name of a plugin that counted at the last sync that turned ultrawide on, for the off toast.
     private static string? _uwOwner;
@@ -66,10 +68,13 @@ internal static partial class PluginManager
             return;
         _uwNative = state;
         StatusChanged();
-        if (state != 0)
+        if (state != 0 && (_uwToasted & (1 << state)) == 0)
+        {
+            _uwToasted |= 1 << state;
             foreach (var e in Entries.Values)
                 if (e.PluginContext?.RestartReason == null && UltrawideRestart(e) is UltrawideResizeText or UltrawideAspectText)
                     e.RestartToasted = false;
+        }
     }
 
     public static string? UltrawideRestart(PluginEntry e)

@@ -39,6 +39,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 ### 0.8.35
 
 - Plugins can ask for ultrawide from the next game start (API level 22).
+- Ultrawide says when a resize or the Aspect ratio setting needs a restart, and when turning it off needs one.
 
 ### 0.8.34
 
