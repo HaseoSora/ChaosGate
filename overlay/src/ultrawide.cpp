@@ -192,7 +192,8 @@ const Geometry* Build(Backend b)
         s.unknownLogged = true;
         return nullptr;
     }
-    if (w * 9 <= h * 16) {
+    // 1% margin: some 16:9 panel sizes measure slightly wider than 16:9.
+    if (w * 9 * 100 <= h * 16 * 101) {
         if (!s.narrowLogged)
             Log("ultrawide: %s window %llux%llu is not wider than 16:9; left unchanged", kName[b],
                 (unsigned long long)w, (unsigned long long)h);
