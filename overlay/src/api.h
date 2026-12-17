@@ -295,8 +295,7 @@ struct NativeApi {
     uint8_t (*postFilterMessage)(char* out, uint32_t size);
     // After Begin: the framework's own window, drawn above a post filter that covers plugin windows.
     void (*uiOwnWindow)();
-    // ultrawide::State (ultrawide.h): 0 off, 1 on, 2 resized since the shaders were built, 3 Aspect ratio not
-    // Widescreen. 2 and 3 need a restart.
+    // Values of ultrawide::State.
     uint8_t (*ultrawideState)();
 };
 
