@@ -20,6 +20,18 @@ void NoteWindow(Backend b, HWND window);
 // Lock-free: true while the world and presentation patches are in and the swapchain is the size they were built for.
 bool Armed(Backend b);
 
+// Any thread: 0 off, 1 on, 2 the swapchain changed size after the shaders were built, 3 Aspect ratio is not
+// Widescreen (16:9). 2 and 3 need a restart.
+uint8_t State();
+
+// The client's aspect_mode: 0 original (4:3), 1 widescreen, 2 stretch.
+constexpr uint8_t kAspectUnknown = 0xFF;
+// Render thread, once per frame: the mode read from the client, or kAspectUnknown.
+void NoteAspect(uint8_t aspect);
+// settings.xml text, and the --aspect-mode command line switch; kAspectUnknown when absent or not recognised.
+uint8_t AspectFromSettings(const char* text, size_t size);
+uint8_t AspectFromCommandLine(const wchar_t* line);
+
 // Patch entries, appended only when Enabled().
 void AddVkPatches(std::vector<shaderpatch::VkPatch>& list);
 void AddDxPatches(std::vector<shaderpatch::DxPatch>& list);

@@ -69,6 +69,7 @@ internal static unsafe class Host
         Ui.ResetDisabled();
         Ui.ResetWindows(0);
         PluginManager.FinishRetired();
+        PluginManager.PollUltrawide();
         if (!_pluginsStarted)
         {
             _pluginsStarted = true;
