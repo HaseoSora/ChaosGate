@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -41,11 +42,14 @@ struct Side {
     std::mutex lock;
     std::atomic<uint64_t> swap{0};
     std::atomic<uint64_t> window{0};
+    std::atomic<HWND> hwnd{nullptr};
     std::atomic<uint64_t> build{0};
     Geometry geo;
     bool world = false;
     bool present = false;
     bool narrowLogged = false;
+    // Set when the first shader was left stock, so the others stay stock too.
+    bool declined = false;
     bool unknownLogged = false;
     bool idleLogged = false;
     std::atomic<bool> armed{false};
@@ -102,6 +106,11 @@ void Update(Backend b)
             kName[b], Width(swap), Height(swap), Width(build), Height(build));
 }
 
+struct Found {
+    uint64_t size = 0;
+    HWND window = nullptr;
+};
+
 // Largest visible top-level client area of this process; DX12 can make shaders before its swapchain.
 BOOL CALLBACK LargestWindow(HWND window, LPARAM param)
 {
@@ -109,11 +118,32 @@ BOOL CALLBACK LargestWindow(HWND window, LPARAM param)
     GetWindowThreadProcessId(window, &pid);
     RECT client{};
     if (pid == GetCurrentProcessId() && IsWindowVisible(window) && GetClientRect(window, &client)) {
-        auto& best = *reinterpret_cast<uint64_t*>(param);
-        if (uint64_t(client.right) * uint64_t(client.bottom) > uint64_t(Width(best)) * Height(best))
-            best = Pack(uint32_t(client.right), uint32_t(client.bottom));
+        auto& best = *reinterpret_cast<Found*>(param);
+        if (uint64_t(client.right) * uint64_t(client.bottom) > uint64_t(Width(best.size)) * Height(best.size)) {
+            best.size = Pack(uint32_t(client.right), uint32_t(client.bottom));
+            best.window = window;
+        }
     }
     return TRUE;
+}
+
+constexpr uint32_t kMinWidth = 320, kMinHeight = 200;
+
+// Text of the first <name>...</name> in settings.xml, lower case; empty when absent.
+std::string Tag(const std::string& text, std::string_view name)
+{
+    const std::string open = "<" + std::string(name) + ">", close = "</" + std::string(name) + ">";
+    const size_t at = text.find(open);
+    if (at == std::string::npos)
+        return {};
+    const size_t from = at + open.size();
+    const size_t to = text.find(close, from);
+    if (to == std::string::npos || to - from > 32)
+        return {};
+    std::string v = text.substr(from, to - from);
+    for (char& c : v)
+        c = char(std::tolower(static_cast<unsigned char>(c)));
+    return v;
 }
 
 uint8_t AspectValue(std::string v)
@@ -132,30 +162,70 @@ uint8_t AspectValue(std::string v)
     return kAspectUnknown;
 }
 
-// The client reads Settings\Public\settings.xml next to its exe; --aspect-mode on the command line wins.
+std::string ReadSmallFile(const std::wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        return {};
+    std::string text(1 << 20, '\0');
+    DWORD got = 0;
+    const bool ok = ReadFile(h, text.data(), DWORD(text.size()), &got, nullptr);
+    CloseHandle(h);
+    text.resize(ok ? got : 0);
+    return text;
+}
+
+// The client keeps Settings\Public\settings.xml one folder above Data\Epitaph.exe.
+const std::string& Settings()
+{
+    static const std::string text = [] {
+        wchar_t exe[MAX_PATH * 2];
+        const DWORD n = GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
+        if (!n || n >= std::size(exe))
+            return std::string();
+        std::wstring dir(exe, n);
+        for (int up = 0; up < 2; ++up) {
+            const size_t slash = dir.find_last_of(L"\\/");
+            if (slash == std::wstring::npos)
+                break;
+            dir.resize(slash);
+            std::string t = ReadSmallFile(dir + L"\\Settings\\Public\\settings.xml");
+            if (!t.empty())
+                return t;
+        }
+        return std::string();
+    }();
+    return text;
+}
+
+// --aspect-mode on the command line wins over settings.xml.
 uint8_t StartAspect()
 {
     const uint8_t cli = AspectFromCommandLine(GetCommandLineW());
     if (cli != kAspectUnknown)
         return cli;
-    wchar_t exe[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
-    if (!n || n >= std::size(exe))
-        return kAspectUnknown;
-    std::wstring path(exe, n);
-    const size_t slash = path.find_last_of(L"\\/");
-    if (slash == std::wstring::npos)
-        return kAspectUnknown;
-    path = path.substr(0, slash) + L"\\Settings\\Public\\settings.xml";
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return kAspectUnknown;
-    std::string text(1 << 20, '\0');
-    DWORD got = 0;
-    const bool ok = ReadFile(h, text.data(), DWORD(text.size()), &got, nullptr);
-    CloseHandle(h);
-    return ok ? AspectFromSettings(text.data(), got) : kAspectUnknown;
+    const std::string& text = Settings();
+    return AspectFromSettings(text.data(), text.size());
+}
+
+// Windowed and exclusive fullscreen use <resolution>; borderless fills the monitor.
+uint64_t ExpectedSize(HWND window)
+{
+    const std::string& text = Settings();
+    const std::string mode = Tag(text, "display_mode");
+    if (mode == "windowed" || mode == "fullscreen") {
+        const std::string res = Tag(text, "resolution");
+        unsigned w = 0, h = 0;
+        if (std::sscanf(res.c_str(), "%ux%u", &w, &h) == 2 && w && h)
+            return Pack(w, h);
+        return 0;
+    }
+    MONITORINFO info{sizeof(info)};
+    HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
+    if (!monitor || !GetMonitorInfoW(monitor, &info))
+        return 0;
+    return Pack(uint32_t(info.rcMonitor.right - info.rcMonitor.left), uint32_t(info.rcMonitor.bottom - info.rcMonitor.top));
 }
 
 bool StartAspectWidescreen()
@@ -180,16 +250,32 @@ const Geometry* Build(Backend b)
     std::lock_guard lock(s.lock);
     if (s.build.load(std::memory_order_relaxed))
         return &s.geo;
+    if (s.declined)
+        return nullptr;
     uint64_t size = s.swap.load(std::memory_order_relaxed);
+    HWND window = s.hwnd.load(std::memory_order_relaxed);
     if (!size)
         size = s.window.load(std::memory_order_relaxed);
-    if (!size)
-        EnumWindows(&LargestWindow, reinterpret_cast<LPARAM>(&size));
+    if (!size) {
+        Found found;
+        EnumWindows(&LargestWindow, reinterpret_cast<LPARAM>(&found));
+        size = found.size;
+        window = found.window;
+    }
+    // The DX12 client makes its shaders while its window is still a small placeholder (64x64).
+    if (Width(size) < kMinWidth || Height(size) < kMinHeight) {
+        const uint64_t expected = ExpectedSize(window);
+        if (expected)
+            Log("ultrawide: %s window is %ux%u while the game makes its shaders; using %ux%u from its display settings",
+                kName[b], Width(size), Height(size), Width(expected), Height(expected));
+        size = expected;
+    }
     const uint64_t w = Width(size), h = Height(size);
     if (!w || !h) {
         if (!s.unknownLogged)
             Log("ultrawide: %s window size unknown when the game made its shaders; left unchanged", kName[b]);
         s.unknownLogged = true;
+        s.declined = true;
         return nullptr;
     }
     // 1% margin: some 16:9 panel sizes measure slightly wider than 16:9.
@@ -198,6 +284,7 @@ const Geometry* Build(Backend b)
             Log("ultrawide: %s window %llux%llu is not wider than 16:9; left unchanged", kName[b],
                 (unsigned long long)w, (unsigned long long)h);
         s.narrowLogged = true;
+        s.declined = true;
         return nullptr;
     }
     Geometry& g = s.geo;
@@ -492,6 +579,8 @@ void NoteWindow(Backend b, HWND window)
     RECT client{};
     if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
         return;
+    HWND noWindow = nullptr;
+    g_side[b].hwnd.compare_exchange_strong(noWindow, window);
     uint64_t none = 0;
     g_side[b].window.compare_exchange_strong(none, Pack(uint32_t(client.right), uint32_t(client.bottom)));
 }
