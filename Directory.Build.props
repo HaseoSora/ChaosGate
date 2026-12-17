@@ -3,6 +3,6 @@
     <PathMap>$(MSBuildThisFileDirectory)=/chaosgate/</PathMap>
     <Deterministic>true</Deterministic>
     <!-- Release version of the launcher and the framework; publish.ps1 reads it here. -->
-    <ChaosGateVersion>0.8.35</ChaosGateVersion>
+    <ChaosGateVersion>0.8.35.3</ChaosGateVersion>
   </PropertyGroup>
 </Project>

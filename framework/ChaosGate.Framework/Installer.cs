@@ -25,9 +25,11 @@ internal static unsafe partial class Installer
     private const float CardTitleSize = 16f, CardTextSize = 14f, CardMetaSize = 12f;
 
     // Stored names; the combo shows the matching label.
-    private static readonly string[] SortModes = { "Name", "Status", "Author" };
-    private static readonly string[] SortLabels = { "By name", "By status", "By author" };
-    private static readonly string[] SortLabelsNoAuthor = { "By name", "By status" };
+    private static readonly string[] SortModes = { "Name", "Status", "Author", "Updated" };
+    private static readonly string[] SortLabels = { "By name", "By status", "By author", "Recently updated" };
+    private static readonly string[] SortModesNoAuthor = { "Name", "Status", "Updated" };
+    private static readonly string[] SortLabelsNoAuthor = { "By name", "By status", "Recently updated" };
+    private const float SortWidth = 150;
     private const InputTextFlags EscapeClearsAll = (InputTextFlags)(1 << 7);
 
     private static Page _page = Page.Installed;
@@ -508,19 +510,19 @@ internal static unsafe partial class Installer
         var showTags = tags.Length > 2;
         if (_tag >= tags.Length || !showTags)
             _tag = 0;
-        var sortLabels = c.Authors > 1 ? SortLabels : SortLabelsNoAuthor;
+        var (sortModes, sortLabels) = c.Authors > 1 ? (SortModes, SortLabels) : (SortModesNoAuthor, SortLabelsNoAuthor);
 
-        var reserve = (130 + (showTags ? 150 : 0) + 20) * Ui.Scale;
+        var reserve = (SortWidth + (showTags ? 150 : 0) + 20) * Ui.Scale;
         Ui.SetNextItemWidth(Math.Max(160 * Z, Ui.ContentRegionAvail.X - reserve));
         Ui.InputTextWithHint("##search", "Search", ref _search, 64, EscapeClearsAll);
         Ui.SameLine();
-        Ui.SetNextItemWidth(130 * Ui.Scale);
-        var sort = Array.IndexOf(SortModes, S.Sort);
-        if (sort < 0 || sort >= sortLabels.Length)
+        Ui.SetNextItemWidth(SortWidth * Ui.Scale);
+        var sort = Array.IndexOf(sortModes, S.Sort);
+        if (sort < 0)
             sort = 0;
         if (Ui.Combo("##sort", ref sort, sortLabels))
         {
-            S.Sort = SortModes[sort];
+            S.Sort = sortModes[sort];
             S.Save();
         }
         if (showTags)
@@ -585,7 +587,8 @@ internal static unsafe partial class Installer
         foreach (var e in PluginManager.Entries.Values)
         {
             var state = (e.Installed != null ? 1 : 0) | (e.Error != null ? 2 : 0) | (PluginManager.HoldOf(e) != null ? 4 : 0)
-                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.StartPending(e) ? 32 : 0);
+                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.StartPending(e) ? 32 : 0)
+                        | (e.RestartText != null ? 64 : 0);
             var display = e.Display;
             if (n == _cardsState.Length)
                 Array.Resize(ref _cardsState, Math.Max(16, n * 2));
@@ -616,14 +619,33 @@ internal static unsafe partial class Installer
             var tag = tags[_tag];
             q = q.Where(e => e.Display.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase));
         }
-        q = S.Sort switch
-        {
-            "Status" => q.OrderBy(StatusRank).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
-            "Author" => q.OrderBy(e => e.Display.Author, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
-            _ => q.OrderBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
-        };
-        _cards = q.ToList();
+        _cards = Sorted(q, S.Sort).ToList();
         return _cards;
+    }
+
+    internal static IEnumerable<PluginEntry> Sorted(IEnumerable<PluginEntry> q, string sort) => sort switch
+    {
+        "Status" => q.OrderBy(StatusRank).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
+        "Author" => q.OrderBy(e => e.Display.Author, StringComparer.OrdinalIgnoreCase).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
+        // yyyy-MM-dd orders as text; "" (no listed date) sorts last.
+        "Updated" => q.OrderByDescending(UpdatedOn, StringComparer.Ordinal).ThenBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
+        _ => q.OrderBy(e => e.Display.Name, StringComparer.OrdinalIgnoreCase),
+    };
+
+    // Newest signed-list release date among the offered and the installed version.
+    internal static string UpdatedOn(PluginEntry e)
+    {
+        var best = "";
+        Take(e.Remote?.Entry.Released);
+        Take(e.ThirdParty?.Entry.Released);
+        Take(PluginManager.ListedEntry(e.Display)?.Released);
+        return best;
+
+        void Take(string? d)
+        {
+            if (d != null && string.CompareOrdinal(d, best) > 0 && SignedLists.ValidDate(d))
+                best = d;
+        }
     }
 
     private static int StatusRank(PluginEntry e) =>
