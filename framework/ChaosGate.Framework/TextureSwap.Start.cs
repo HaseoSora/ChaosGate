@@ -65,9 +65,11 @@ internal static partial class OverlayIni
         return true;
     }
 
-    private static void Write(string path, string key, string? value)
+    private static void Write(string path, string key, string? value) => Write(path, Section, key, value);
+
+    private static void Write(string path, string section, string key, string? value)
     {
-        if (!WritePrivateProfileStringW(Section, key, value, path))
+        if (!WritePrivateProfileStringW(section, key, value, path))
             throw new IOException($"{Path.GetFileName(path)} could not be written (error {Marshal.GetLastPInvokeError()})");
     }
 
