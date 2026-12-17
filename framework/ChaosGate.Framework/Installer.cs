@@ -587,7 +587,8 @@ internal static unsafe partial class Installer
         foreach (var e in PluginManager.Entries.Values)
         {
             var state = (e.Installed != null ? 1 : 0) | (e.Error != null ? 2 : 0) | (PluginManager.HoldOf(e) != null ? 4 : 0)
-                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.StartPending(e) ? 32 : 0);
+                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.StartPending(e) ? 32 : 0)
+                        | (e.RestartText != null ? 64 : 0);
             var display = e.Display;
             if (n == _cardsState.Length)
                 Array.Resize(ref _cardsState, Math.Max(16, n * 2));

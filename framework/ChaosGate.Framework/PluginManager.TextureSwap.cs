@@ -51,7 +51,8 @@ internal static partial class PluginManager
     // The upload hooks are chosen at game start, so a request made while they are off waits for the next start.
     public static bool SwapNeedsRestart(PluginEntry e) =>
         _texSwapNext && TextureSwap.State is TextureSwapState.Off or TextureSwapState.LogOnly
-        && State.TextureSwap.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase);
+        && (State.TextureSwap.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase)
+            || State.TextureKeys.TryGetValue(e.InternalName, out var keys) && keys.Count > 0);
 
     public static string PromoteText(TextureKey key, int scale) => $"{key} x{scale}";
 
