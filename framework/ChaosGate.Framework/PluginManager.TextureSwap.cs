@@ -136,6 +136,7 @@ internal static partial class PluginManager
     // Brings overlay.ini [texswap] enabled and promote in line with the requests; returns whether swaps will be on at the next start.
     public static bool SyncTextureSwap()
     {
+        SyncUltrawide();
         var promote = PromoteValue();
         // Default keys alone are no request: they must not undo an enabled=0 set by hand.
         var wanted = PromoteValue(withDefaults: false) != null || State.TextureSwap.Any(n => Entries.TryGetValue(n, out var e) && e.Installed != null && e.Error == null
