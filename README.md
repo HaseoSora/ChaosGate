@@ -36,10 +36,12 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ## Changelog
 
-### 0.8.35
+### 0.8.36
 
-- Plugins can ask for ultrawide from the next game start (API level 22).
+- Plugins can ask for ultrawide from the next game start (API level 22). Fragment Ultrawide by HaseoSora uses it, on Vulkan and DX12.
 - Ultrawide says when a resize or the Aspect ratio setting needs a restart, and when turning it off needs one.
+- The plugin browser can sort by Recently updated.
+- Texture plugins that need a restart now say so.
 
 ### 0.8.34
 
