@@ -120,7 +120,7 @@ public sealed class Worker : MarshalByRefObject
             Exception inner = ex;
             while ((inner is TargetInvocationException || inner is TypeInitializationException) && inner.InnerException != null)
                 inner = inner.InnerException;
-            // Only our own reflection failures mean an unsupported layout; errors thrown inside official code are failures.
+            // Only reflection failures raised here mean an unsupported layout; errors thrown inside official code are failures.
             if (inner == ex && (inner is MissingMemberException || inner is TargetParameterCountException || inner is AmbiguousMatchException
                 || inner is InvalidCastException || inner is ArgumentException))
             {

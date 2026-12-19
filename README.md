@@ -1,6 +1,6 @@
 # ChaosGate
 
-Unofficial launcher and plugin host for Re-Epitaph (.hack//fragment).
+Unofficial launcher and plugin host for .hack//Epitaph (.hack//fragment).
 
 ![ChaosGate launcher](docs/launcher.png)
 
@@ -93,4 +93,4 @@ bcdec (MIT or Unlicense) decodes BC1 to BC7 in the overlay. rgbcx (MIT or public
 
 [Mozilla Public License 2.0](LICENSE). Plugins can use any license. Code in `third_party/` keeps its own.
 
-Not affiliated with the Re-Epitaph team or the owners of .hack.
+Not affiliated with the .hack//Epitaph team or the owners of .hack.
