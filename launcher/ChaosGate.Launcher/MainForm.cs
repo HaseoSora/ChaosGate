@@ -469,7 +469,7 @@ public sealed class MainForm : Form
         return true;
     }
 
-    private const string Notice = "Unofficial community launcher and plugin host for Re-Epitaph, not affiliated with the Re-Epitaph team "
+    private const string Notice = "Unofficial community launcher and plugin host for .hack//Epitaph, not affiliated with the .hack//Epitaph team "
                                 + "or the owners of .hack. Use it at your own risk and follow the server's rules.";
 
     private const string Facts = "- Game files are never changed. Only games it starts load the overlay.\n"
