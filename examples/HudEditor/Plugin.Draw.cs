@@ -184,7 +184,7 @@ public sealed partial class Plugin
         switch (HudLayout.Status)
         {
             case HudLayoutStatus.Off:
-                Ui.TextColored(Colors.Warn, "HUD layout is off in overlay.ini ([hudlayout] enabled=0).");
+                Ui.TextColored(Colors.Warn, "Restart the game to turn HUD layout on.");
                 break;
             case HudLayoutStatus.OtherPlugin:
                 Ui.TextColored(Colors.Warn, "Another plugin controls the HUD layout.");

@@ -2,13 +2,10 @@
 #include <cstdint>
 #include <windows.h>
 
-// HUD layout: moves and scales groups of the game's HUD. The client draws its HUD into a 4096x3584 target and clips
-// each part of it (chat, minimap, party status, prompts, ...) with its own scissor rect. A group is a set of rules that
-// match those rects; while a scissor of a moved group is set, the viewport and the scissor are moved and scaled
-// together, so everything that group draws lands in its new place. Nothing in the game's memory is changed.
-//
-// On unless overlay.ini [hudlayout] enabled=0, read once at start. With ultrawide armed, groups move from where
-// ultrawide puts them: the HUD target then spans the whole window and ultrawide's own moves come first.
+// Moves and scales groups of the client's HUD. The HUD is drawn into a 4096x3584 target with one scissor rect per part;
+// while a moved group's scissor is set, the viewport and scissor move with it.
+// Off unless overlay.ini [hudlayout] enabled=1, read once at start. With ultrawide armed, groups move from where
+// ultrawide puts them.
 namespace cg::hudlayout {
 
 constexpr uint32_t kMaxGroups = 24;

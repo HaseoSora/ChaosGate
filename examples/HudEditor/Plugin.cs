@@ -49,6 +49,7 @@ public sealed partial class Plugin : IChaosPlugin
     public void Initialize(PluginContext context)
     {
         _ctx = context;
+        context.RequestHudLayout(true);
         _config = context.LoadConfig<Config>();
         Normalize();
         _stateFile = Path.GetFullPath(Path.Combine(context.ConfigDirectory, "..", "..", "plugins.json"));
@@ -107,7 +108,7 @@ public sealed partial class Plugin : IChaosPlugin
         _config.ShowVanilla = (_config.ShowVanilla ?? new()).Where(k => !string.IsNullOrWhiteSpace(k)).Distinct().ToList();
         if (_config.Version < 2)
         {
-            // 1.3.2: panels of plugins that were merged into UI Suite or renamed keep their place.
+            // Panels of plugins that were merged or renamed keep their place.
             MovePanels(_config.Panels);
             foreach (var preset in _config.Presets)
                 MovePanels(preset.Panels);

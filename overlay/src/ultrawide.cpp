@@ -381,9 +381,7 @@ bool VkPresent(std::vector<uint32_t>& code)
     return true;
 }
 
-// Scene copy: UVs of inputs shaped like the 4096x3584 scene (width * 3584 == height * 4096, so its reduced copies
-// too) become u * k + (1 - k) / 2.
-// The two client builds differ in layout and ids.
+// Scene copy: UVs of 4096x3584 inputs become u * k + (1 - k) / 2. The two client builds differ in layout and ids.
 bool SceneCopy(std::vector<uint32_t>& code, size_t words, size_t declarationsEnd, size_t inputConstruct, uint32_t a,
                uint32_t bound)
 {
@@ -397,8 +395,8 @@ bool SceneCopy(std::vector<uint32_t>& code, size_t words, size_t declarationsEnd
     const uint32_t remapped[] = {
         0x4003d, 0x4, a + 4, 0xd, 0x50067, 0x41, a + 5, a + 4,
         0x33, 0x50051, 0x8, a + 6, a + 5, 0x0, 0x50051, 0x8,
-        a + 7, a + 5, 0x1, 0x50084, 0x8, a + 8, a + 6, a + 3,
-        0x50084, 0x8, a + 9, a + 7, a + 2, 0x500aa, 0xc, a + 10,
+        a + 7, a + 5, 0x1, 0x500aa, 0xc, a + 8, a + 6, a + 2,
+        0x500aa, 0xc, a + 9, a + 7, a + 3, 0x500a7, 0xc, a + 10,
         a + 8, a + 9, 0x50051, 0x3, a + 11, 0x18, 0x0, 0x50085,
         0x3, a + 12, a + 11, a, 0x50081, 0x3, a + 13, a + 12,
         a + 1, 0x60052, 0x7, a + 14, a + 13, 0x18, 0x0, 0x600a9,

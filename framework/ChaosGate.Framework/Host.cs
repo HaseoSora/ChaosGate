@@ -87,7 +87,7 @@ internal static unsafe class Host
                 continue;
             }
             Native.Api->UiCheckpoint();
-            fixed (byte* owner = HudLayout.OwnerKey(e.InternalName))
+            fixed (byte* owner = e.OwnerKey)
                 Native.Api->UiPanelsBegin(owner);
             Exception? error = null;
             var bytes = Perf.Bytes;

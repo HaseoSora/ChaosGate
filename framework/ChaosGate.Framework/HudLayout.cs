@@ -59,10 +59,10 @@ public readonly record struct HudClip(HudRect Rect, uint Hits, int Group);
 
 public enum HudLayoutStatus
 {
-    /// <summary>Turned off with [hudlayout] enabled=0 in overlay.ini.</summary>
+    /// <summary>No plugin asked for it with <see cref="PluginContext.RequestHudLayout"/> before this game start.</summary>
     Off = 0,
     Ready = 1,
-    /// <summary>Not used since groups move on top of Fragment Ultrawide.</summary>
+    /// <summary>Not used.</summary>
     UltrawideOn = 2,
     /// <summary>The renderer's hooks are not in yet (before the game draws its first frame).</summary>
     Starting = 3,
@@ -73,7 +73,8 @@ public enum HudLayoutStatus
 
 /// <summary>Moves, scales and hides parts of the game's HUD (API level 23). The game draws each part of its HUD with its
 /// own clip rect; a <see cref="HudGroup"/> names those rects, and ChaosGate draws them elsewhere. Game memory is not
-/// changed. The first plugin to set a layout owns it until <see cref="Clear"/> or unload.</summary>
+/// changed. The first plugin to set a layout owns it until <see cref="Clear"/> or unload. Groups move only from a game
+/// start after a plugin called <see cref="PluginContext.RequestHudLayout"/>; panels need no request.</summary>
 public static unsafe class HudLayout
 {
     public const int Width = 4096, Height = 3584, MaxGroups = 24;
@@ -87,7 +88,7 @@ public static unsafe class HudLayout
     public static bool Set(IReadOnlyList<HudGroup> groups)
     {
         var caller = AssemblyLoadContext.GetLoadContext(Assembly.GetCallingAssembly()) as PluginLoadContext;
-        if (caller is { Released: true } || Native.Api == null || groups.Count > MaxGroups)
+        if (Native.Api == null || groups.Count > MaxGroups)
             return false;
         var native = new NativeHudGroup[groups.Count];
         for (var i = 0; i < groups.Count; i++)
@@ -114,7 +115,7 @@ public static unsafe class HudLayout
         }
         lock (Lock)
         {
-            if (_owner != null && _owner != caller)
+            if (caller is { Released: true } || (_owner != null && _owner != caller))
                 return false;
             byte ok;
             fixed (NativeHudGroup* p = native)
@@ -207,12 +208,13 @@ public static unsafe class HudLayout
         return Native.Api->HudLayoutInfo(&info, (uint)sizeof(NativeHudInfo)) != 0 ? info : null;
     }
 
-    /// <summary>Replaces the plugin panel moves (render thread). False when another plugin owns the layout.</summary>
+    /// <summary>Replaces the plugin panel moves from the next plugin drawn. Any thread. False when another plugin owns
+    /// them.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static bool SetPanels(IReadOnlyList<PanelMove> moves)
     {
         var caller = AssemblyLoadContext.GetLoadContext(Assembly.GetCallingAssembly()) as PluginLoadContext;
-        if (caller is { Released: true } || Native.Api == null || moves.Count > 256)
+        if (Native.Api == null || moves.Count > 256)
             return false;
         var native = new NativePanelMove[moves.Count];
         for (var i = 0; i < moves.Count; i++)
@@ -231,7 +233,7 @@ public static unsafe class HudLayout
         }
         lock (Lock)
         {
-            if (_panelOwner != null && _panelOwner != caller)
+            if (caller is { Released: true } || (_panelOwner != null && _panelOwner != caller))
                 return false;
             byte ok;
             fixed (NativePanelMove* p = native)

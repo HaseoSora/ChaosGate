@@ -27,6 +27,8 @@ internal sealed class PluginState
     public List<string> Ultrawide { get; set; } = new();
     // Plugins that asked for Smooth Fields at the next start.
     public List<string> SmoothFields { get; set; } = new();
+    // Plugins that asked for the HUD layout hooks at the next start.
+    public List<string> HudLayout { get; set; } = new();
     // Third-party plugin list addresses, in the order they were added.
     public List<string> Repos { get; set; } = new();
 }
@@ -202,6 +204,20 @@ internal sealed class PluginEntry
     public PluginManifest Display => _installed ?? Offer ?? _available ?? _remote?.Manifest ?? _third?.Manifest ?? _last!;
     public string InternalName => Display.InternalName;
 
+    private string? _ownerName;
+    private byte[] _ownerKey = { 0 };
+    // InternalName for uiPanelsBegin, made again only when the name changes.
+    internal byte[] OwnerKey
+    {
+        get
+        {
+            var name = InternalName;
+            if (!ReferenceEquals(name, _ownerName))
+                (_ownerKey, _ownerName) = (HudLayout.OwnerKey(name), name);
+            return _ownerKey;
+        }
+    }
+
     public PluginLoadContext? Context;
     private IChaosPlugin? _instance;
     public IChaosPlugin? Instance { get => _instance; set { _instance = value; PluginManager.StatusChanged(); } }
@@ -241,7 +257,7 @@ internal sealed class PluginEntry
     public bool SettingsOpen;
     public float SettingsWidth;
     public bool RestartToasted;
-    public string? RestartText => !Loaded ? PluginManager.UltrawideRestart(this) ?? PluginManager.SmoothFieldsRestart(this) : PluginContext?.RestartReason ?? (PluginManager.SwapNeedsRestart(this) ? PluginManager.SwapRestartText : null) ?? PluginManager.UltrawideRestart(this) ?? PluginManager.SmoothFieldsRestart(this);
+    public string? RestartText => !Loaded ? PluginManager.UltrawideRestart(this) ?? PluginManager.SmoothFieldsRestart(this) ?? PluginManager.HudLayoutRestart(this) : PluginContext?.RestartReason ?? (PluginManager.SwapNeedsRestart(this) ? PluginManager.SwapRestartText : null) ?? PluginManager.UltrawideRestart(this) ?? PluginManager.SmoothFieldsRestart(this) ?? PluginManager.HudLayoutRestart(this);
     public double DrawMs;
     public bool StackWarned;
     // Perf counters for the current minute.
@@ -424,6 +440,7 @@ internal static partial class PluginManager
         _renderThread = Environment.CurrentManagedThreadId;
         ReadUltrawideNow();
         ReadSmoothFieldsNow();
+        ReadHudLayoutNow();
         _starting = Task.Run(StartOnWorker);
     }
 
@@ -784,6 +801,7 @@ internal static partial class PluginManager
         State.TextureKeys.Remove(e.InternalName);
         State.Ultrawide.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         State.SmoothFields.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
+        State.HudLayout.RemoveAll(n => n.Equals(e.InternalName, StringComparison.OrdinalIgnoreCase));
         SaveState();
         ForgetOrigin(e.InternalName);
         ForgetThirdOrigin(e.InternalName);
@@ -1148,6 +1166,7 @@ internal static partial class PluginManager
             s.TextureSwap = (s.TextureSwap ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.Ultrawide = (s.Ultrawide ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.SmoothFields = (s.SmoothFields ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
+            s.HudLayout = (s.HudLayout ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TestingPlugins = (s.TestingPlugins ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.Repos = (s.Repos ?? new List<string>()).Select(u => ThirdParty.NormalizeUrl(u ?? "", out _)).OfType<string>()
                 .Where(u => !PluginSignature.PluginUrl(u) && !PluginSignature.AppUrl(u)).Distinct(StringComparer.Ordinal).Take(ThirdParty.MaxRepos).ToList();
