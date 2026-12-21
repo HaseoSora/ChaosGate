@@ -23,6 +23,10 @@ public sealed partial class Plugin : IChaosPlugin
 
     // Edit mode, shown over the game; switched in the settings window or with Ctrl+F7.
     private bool _editing;
+    // While editing or the settings are open, every piece is sent so DrawnGroups and StockRect cover them all;
+    // otherwise only changed ones, so the overlay's HUD hooks stay idle with nothing moved.
+    private bool _allPieces;
+    private double _settingsSeen = double.NegativeInfinity;
     private volatile bool _toggleRequested;
     private readonly ConcurrentQueue<(uint Msg, int Wheel)> _mouse = new();
     private bool _backdropHovered;
@@ -241,6 +245,12 @@ public sealed partial class Plugin : IChaosPlugin
         // First, so a panel that just started or stopped placing itself is in the same frame's Apply.
         PublishSelfPlaced();
         PublishLocksAndVanilla();
+        var all = _editing || _ctx.Game.Time - _settingsSeen < 0.5;
+        if (all != _allPieces)
+        {
+            _allPieces = all;
+            _dirty = true;
+        }
         if (_dirty)
         {
             _dirty = false;
@@ -413,7 +423,7 @@ public sealed partial class Plugin : IChaosPlugin
             Scale = p.Scale,
             Interactive = p.Clickable,
             Hidden = p.Hidden && !FallsBack(p),
-        }).ToList();
+        }).Where(g => _allPieces || g.Hidden || g.Scale != 1 || g.OffsetX != 0 || g.OffsetY != 0).ToList();
         HudLayout.Set(groups);
         HudLayout.SetPanels(_config.Panels
             .Where(p => (p.OffsetX != 0 || p.OffsetY != 0 || p.Scale != 1 || p.Hidden) && SelfPlaced(p.Key) == null
