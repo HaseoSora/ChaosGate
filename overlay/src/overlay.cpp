@@ -56,7 +56,9 @@ std::string g_iniPath;
 std::string g_clientPath;
 std::string g_clientVersion;
 double g_shownAt = -1.0;
+#ifdef CG_TEST
 bool g_showDemo = false;
+#endif
 std::atomic<bool> g_diagnostics{false};
 
 bool g_styleLinear = false;
@@ -718,9 +720,9 @@ void DrawUi(const FrameInfo& t)
                     VK_API_VERSION_MINOR(stats.deviceApi), VK_API_VERSION_PATCH(stats.deviceApi),
                     VK_API_VERSION_MAJOR(t.apiVersion), VK_API_VERSION_MINOR(t.apiVersion));
             row("Text input", "%s", g_textInput < 0 ? "unknown (renders off the window thread)" : g_textInput ? "on" : "off");
-            row("Framework", "%s", host::Status());
-            row("Client", "%s", g_clientVersion.empty() ? "?" : g_clientVersion.c_str());
-            row("Base", "%p", (void*)GetModuleHandleW(nullptr));
+            row("Plugin host", "%s", host::Status());
+            row("Game version", "%s", g_clientVersion.empty() ? "?" : g_clientVersion.c_str());
+            row("Base address", "%p", (void*)GetModuleHandleW(nullptr));
             char crtText[160], postText[96];
             crt::Describe(crtText, sizeof(crtText));
             post::Describe(postText, sizeof(postText));
@@ -729,7 +731,9 @@ void DrawUi(const FrameInfo& t)
             ImGui::EndTable();
         }
         ImGui::Separator();
+#ifdef CG_TEST
         ImGui::Checkbox("Show the ImGui demo window", &g_showDemo);
+#endif
         if (ImGui::Button("Write diagnostics to the log")) {
             Log("diagnostics: fps=%.1f presents=%llu swap=%ux%u fmt=%d images=%u mode=%s window=%.0fx%.0f gpu=\"%s\" client=%s base=%p%s",
                 io.Framerate, (unsigned long long)stats.presents.load(), t.width, t.height, t.format, t.images,
@@ -744,8 +748,10 @@ void DrawUi(const FrameInfo& t)
         else
             g_visible = false;
     }
+#ifdef CG_TEST
     if (g_showDemo)
         ImGui::ShowDemoWindow(&g_showDemo);
+#endif
 }
 
 #ifdef CG_TEST

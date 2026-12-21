@@ -25,7 +25,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 ## Features
 
 - Plugin manager in game (Insert). It minimizes to its title bar, fades while you hold a slider so the HUD behind it shows, and scales with the game window.
-- Official plugins come from a signed list. You can add third-party plugin lists under Settings, General, Sources. Their plugins show a THIRD-PARTY badge and update only from their own list.
+- Official plugins come from a signed list. You can add third-party plugin lists under Settings, Plugins. Their plugins show a THIRD-PARTY badge and update only from their own list.
 - A third-party plugin whose name the official list takes is held and shows CONFLICT. You can uninstall it or replace it with the official plugin.
 - Uninstalling a plugin can delete its settings too.
 - Text boxes copy and paste through the Windows clipboard.
@@ -58,7 +58,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 - Fixed the black block and corner garbage with 3D 1 curvature on Vulkan.
 - New option "Filter plugin windows too" in the CRT plugin. ChaosGate's own windows, the plugin manager and toasts stay sharp above the filter.
 - Copy and paste work in ChaosGate text boxes.
-- Third-party plugin repositories, under Settings, General, Sources.
+- Third-party plugin repositories, under Settings, Plugins.
 - A third-party plugin whose name the official list takes is held, and can be replaced with the official one.
 - Names that only look like an official plugin's name are refused.
 - Uninstalling a plugin can delete its settings.

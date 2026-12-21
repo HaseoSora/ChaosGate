@@ -16,7 +16,7 @@ public sealed record LauncherTheme(string Name, Color Back, Color Panel, Color F
         new("ALTIMIT OS", H(0x120A04), H(0x1C1209), H(0x2A1A0C), H(0xCC6733), H(0xF2E6D4), H(0x9A7A58), H(0xFE9900), H(0xCC9866), H(0x9CD8A0), H(0xF6E27A), H(0xE86048)),
         new("Gate Hacking", H(0x00070A), H(0x032024), H(0x032D30), H(0x3CCCCD), H(0xFFFFFF), H(0x6A9AB0), H(0x05F3F8), H(0xDBCA38), H(0x5AE8A0), H(0xF4A305), H(0xFF5A5A)),
         new("R:2 Crimson", H(0x0B090A), H(0x1E0A0A), H(0x2E1012), H(0x6E2228), H(0xF5F5F5), H(0x8E8786), H(0xD8404A), H(0xE8C46A), H(0x7CC8A0), H(0xF0A050), H(0xFF6A9A)),
-        new("Classic", H(0x0F0F12), H(0x16161A), H(0x24242B), H(0x3C3C48), H(0xE6E6EA), H(0x8C8C99), H(0x5A8CE6), H(0xE0A050), H(0x78D196), H(0xEBBF63), H(0xEB6E6E)),
+        new("Slate", H(0x0F0F12), H(0x16161A), H(0x24242B), H(0x3C3C48), H(0xE6E6EA), H(0x8C8C99), H(0x5A8CE6), H(0xE0A050), H(0x78D196), H(0xEBBF63), H(0xEB6E6E)),
     };
 
     public static LauncherTheme Current { get; } = Load();
@@ -88,6 +88,8 @@ public sealed record LauncherTheme(string Name, Color Back, Color Panel, Color F
             name = "ChaosGate";
         else if (name.Equals("ALTIMIT", StringComparison.OrdinalIgnoreCase))
             name = "ALTIMIT OS";
+        else if (name.Equals("Classic", StringComparison.OrdinalIgnoreCase))
+            name = "Slate";
         return All.FirstOrDefault(t => t.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
     }
 

@@ -2,7 +2,7 @@ using System.Numerics;
 
 namespace ChaosGate;
 
-// "Scale with window": resizing the manager zooms everything in it. The window size is the stored state (overlay-imgui.ini).
+// Resizing the manager zooms everything in it; the window size is the stored state (overlay-imgui.ini).
 internal static partial class Installer
 {
     private static float _zoom = 1f, _zoomScale, _snapZoom = 1f;

@@ -486,11 +486,16 @@ public static unsafe class Ui
     public static void PushFont(Font font, float size = 0f) => A->PushFont((int)font, size * Zoom);
     public static void PopFont() => A->PopFont();
 
-    public static bool ColorEdit(string label, ref Vector4 color, bool alpha = false)
+    public static bool ColorEdit(string label, ref Vector4 color, bool alpha = false) => ColorEdit(label, ref color, alpha, 0);
+
+    // ImGuiColorEditFlags_DisplayHSV: hue, saturation and value fields instead of RGB.
+    internal const int ColorEditHsv = 1 << 21;
+
+    internal static bool ColorEdit(string label, ref Vector4 color, bool alpha, int flags)
     {
         var c = stackalloc float[4] { color.X, color.Y, color.Z, color.W };
         bool r;
-        fixed (byte* l = U(label)) r = A->ColorEdit4(l, c, alpha ? 0 : 1 << 1) != 0;
+        fixed (byte* l = U(label)) r = A->ColorEdit4(l, c, flags | (alpha ? 0 : 1 << 1)) != 0;
         color = new Vector4(c[0], c[1], c[2], alpha ? c[3] : 1f);
         return r;
     }
