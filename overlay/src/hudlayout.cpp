@@ -328,7 +328,16 @@ bool Set(const Group* groups, uint32_t count)
         l.active |= l.moved[i];
         l.interactive |= l.moved[i] && !(g.flags & kHidden) && (g.flags & kInteractive);
     }
-    const bool wasActive = g_layout.load(std::memory_order_relaxed)->active;
+    const Layout* old = g_layout.load(std::memory_order_relaxed);
+    const bool wasActive = old->active;
+    for (uint32_t i = 0; i < kMaxGroups; ++i) {
+        const bool same = i < count && i < old->count && old->groups[i].ruleCount == l.groups[i].ruleCount &&
+            !std::memcmp(old->groups[i].rules, l.groups[i].rules, sizeof(Rule) * l.groups[i].ruleCount);
+        if (!same) {
+            g_groupSeen[i].store(0, std::memory_order_relaxed);
+            g_groupSide[i].store(0, std::memory_order_relaxed);
+        }
+    }
     g_layout.store(&l, std::memory_order_release);
     if (!count && wasActive) {
         g_drainUntil.store(GetTickCount64() + kDrainMs);
