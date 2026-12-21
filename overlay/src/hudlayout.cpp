@@ -411,16 +411,16 @@ bool OnViewport(const void* list, const Viewport& game, float hudUnit, Viewport&
         return false;
     const uint32_t live = Live();
     const Layout* l = g_layout.load(std::memory_order_acquire);
-    if (!l->active && !(live & kDiscoverLive)) {
-        if (Track* t = FindTrack(list, live))
-            t->list = nullptr;
-        return false;
-    }
     Track& t = TrackFor(list, live);
     t.hud = hudViewport;
     t.unit = hudViewport ? hudUnit : 1;
     t.haveGame = true;
     t.game = game;
+    // Nothing moved: the game's viewport stands, the track only keeps the unit for marking drawn groups.
+    if (!l->active && !(live & kDiscoverLive)) {
+        t.applied = Transform{};
+        return false;
+    }
     if (!hudViewport)
         t.applied = Transform{};
     if (t.applied.Identity())
