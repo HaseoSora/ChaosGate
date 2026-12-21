@@ -847,7 +847,8 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetViewport(VkCommandBuffer cmd, uint32_t first
     } else if (first == 0 && count == 1 && viewports) {
         const VkViewport& v = viewports[0];
         cg::hudlayout::Viewport moved;
-        if (cg::hudlayout::OnViewport(cmd, {v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth}, IsHudViewport(v), moved)) {
+        const cg::hudlayout::Viewport game{v.x, v.y, v.width, v.height, v.minDepth, v.maxDepth};
+        if (cg::hudlayout::OnViewport(cmd, game, cg::hudlayout::HudUnit(game, true), moved)) {
             const VkViewport out{moved.x, moved.y, moved.width, moved.height, moved.minDepth, moved.maxDepth};
             d->CmdSetViewport(cmd, 0, 1, &out);
             return;

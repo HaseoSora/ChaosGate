@@ -140,6 +140,8 @@ struct Track {
     const void* list = nullptr;
     uint32_t epoch = 0;
     bool hud = false;
+    // Target units per HUD unit.
+    float unit = 1;
     bool haveGame = false;
     Viewport game{};
     // The transform the viewport set last was made with; Identity when it is the game's (or ultrawide's) own.
@@ -389,8 +391,22 @@ void Reset(const void* list)
         t->list = nullptr;
 }
 
-bool OnViewport(const void* list, const Viewport& game, bool hudViewport, Viewport& out)
+float HudUnit(const Viewport& v, bool flipped)
 {
+    if (v.x != 0 || v.minDepth != 0 || v.maxDepth != 1 || !(v.width >= 512))
+        return 0;
+    const float height = flipped ? -v.height : v.height;
+    if (v.y != (flipped ? height : 0))
+        return 0;
+    const float k = v.width / 512;
+    if (k != std::floor(k) || k > 8 || height != 448 * k)
+        return 0;
+    return k / 8;
+}
+
+bool OnViewport(const void* list, const Viewport& game, float hudUnit, Viewport& out)
+{
+    const bool hudViewport = hudUnit > 0;
     if (!(g_live.load(std::memory_order_relaxed) & kLiveBits))
         return false;
     const uint32_t live = Live();
@@ -402,6 +418,7 @@ bool OnViewport(const void* list, const Viewport& game, bool hudViewport, Viewpo
     }
     Track& t = TrackFor(list, live);
     t.hud = hudViewport;
+    t.unit = hudViewport ? hudUnit : 1;
     t.haveGame = true;
     t.game = game;
     if (!hudViewport)
@@ -427,16 +444,21 @@ bool OnScissor(const void* list, int32_t left, int32_t top, int32_t right, int32
     // With groups set but none moved, only which groups are drawn is noted, for the editor.
     if (!l->count && !discovering)
         return t && t->hud && t->haveGame && Restore(t, t->game, out);
-    const int group = FindGroup(*l, left, top, right, bottom);
+    const float unit = t && t->hud ? t->unit : 1;
+    const auto hud = [unit](int32_t v) { return int32_t(std::lround(v / unit)); };
+    const int32_t hl = hud(left), ht = hud(top), hr = hud(right), hb = hud(bottom);
+    const int group = FindGroup(*l, hl, ht, hr, hb);
     if (group >= 0) {
         g_groupSeen[group].store(GetTickCount64(), std::memory_order_relaxed);
         g_groupSide[group].store(0, std::memory_order_relaxed);
     }
     if (discovering && t && t->hud)
-        Record(left, top, right, bottom, group);
+        Record(hl, ht, hr, hb, group);
     if (!t || !t->hud || !t->haveGame)
         return false;
     Transform want = group >= 0 && l->moved[group] ? MakeTransform(l->groups[group], 0, Wide{}) : Transform{};
+    want.x *= unit;
+    want.y *= unit;
     if (!want.Identity() && !Fits(Apply(t->game, want)))
         want = Transform{};
     if (!(want == t->applied)) {
