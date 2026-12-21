@@ -3,9 +3,11 @@
 #include <cmath>
 #include <cstddef>
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -54,21 +56,27 @@ void UiSuppress(uint8_t on)
     g_scratch->PushClipRect(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), false);
 }
 
-// Panel layout (api.h). Render thread only, like every ImGui call.
+// Panel layout (api.h). Render thread, except UiPanelsSet.
 struct PanelMove {
     std::string key;
     float x, y, scale;
     bool hidden;
 };
 std::vector<PanelMove> g_panelMoves;
+// UiPanelsSet leaves its moves here for the next UiPanelsBegin.
+std::mutex g_panelPendingLock;
+std::vector<PanelMove> g_panelPending;
+std::atomic<bool> g_panelHasPending{false};
 std::vector<UiPanel> g_panelsDrawing, g_panelsSeen;
 int g_panelsFrame = -1;
+// Panels are measured only while moves are set or UiPanelsSeen was called in the last kPanelsAskedFrames frames.
+constexpr int kPanelsAskedFrames = 120;
+int g_panelsAsked = -kPanelsAskedFrames - 1;
 bool g_panelCall = false;
 std::string g_panelOwner;
 std::vector<ImGuiWindow*> g_panelWindows;
 int g_panelFgVtx = 0;
-// Foreground drawing of the call, in runs by the window that was current while it was drawn: drawing a plugin does
-// with foreground on inside its window's Begin/End belongs to that window.
+// Foreground vertices from start on were drawn while window was current, and belong to it.
 struct FgRun {
     int start;
     ImGuiWindow* window;
@@ -144,14 +152,22 @@ struct Bounds {
 
 void UiPanelsBegin(const char* owner)
 {
+    if (g_panelHasPending.load(std::memory_order_acquire)) {
+        std::lock_guard lock(g_panelPendingLock);
+        g_panelMoves.swap(g_panelPending);
+        g_panelPending.clear();
+        g_panelHasPending.store(false, std::memory_order_relaxed);
+    }
     const int frame = ImGui::GetFrameCount();
     if (frame != g_panelsFrame) {
         g_panelsSeen.swap(g_panelsDrawing);
         g_panelsDrawing.clear();
         g_panelsFrame = frame;
     }
-    g_panelCall = owner && *owner;
-    g_panelOwner = g_panelCall ? owner : "";
+    g_panelCall = owner && *owner && (!g_panelMoves.empty() || frame - g_panelsAsked <= kPanelsAskedFrames);
+    if (!g_panelCall)
+        return;
+    g_panelOwner = owner;
     g_panelWindows.clear();
     g_panelRuns.clear();
     g_panelFgVtx = Fg()->VtxBuffer.Size;
@@ -240,12 +256,15 @@ uint8_t UiPanelsSet(const UiPanelMove* moves, uint32_t count, uint32_t size)
             return 0;
         next.push_back({std::string(m.key, strnlen(m.key, sizeof(m.key))), m.offsetX, m.offsetY, m.scale, (m.flags & 2) != 0});
     }
-    g_panelMoves.swap(next);
+    std::lock_guard lock(g_panelPendingLock);
+    g_panelPending.swap(next);
+    g_panelHasPending.store(true, std::memory_order_release);
     return 1;
 }
 
 uint32_t UiPanelsSeen(UiPanel* out, uint32_t max)
 {
+    g_panelsAsked = ImGui::GetFrameCount();
     const auto& list = g_panelsFrame == ImGui::GetFrameCount() ? g_panelsSeen : g_panelsDrawing;
     const uint32_t n = std::min<uint32_t>(max, uint32_t(list.size()));
     for (uint32_t i = 0; i < n && out; ++i)

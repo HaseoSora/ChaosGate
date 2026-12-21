@@ -103,6 +103,7 @@ internal static partial class PluginManager
     public static bool SyncUltrawide()
     {
         SyncSmoothFields();
+        SyncHudLayout();
         var owner = State.Ultrawide.FirstOrDefault(CountsForUltrawide);
         var wanted = owner != null;
         if (owner != null)

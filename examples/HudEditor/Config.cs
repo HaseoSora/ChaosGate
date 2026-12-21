@@ -14,7 +14,7 @@ public sealed class Config
     public List<PanelSetting> Panels { get; set; } = new();
     public List<Preset> Presets { get; set; } = new();
     /// <summary>Game HUD parts and menus that plugins hide (they say so under HudEditor.Vanilla:&lt;id&gt;) which the
-    /// player wants the game to show anyway (1.4.0).</summary>
+    /// player wants the game to show anyway.</summary>
     public List<string> ShowVanilla { get; set; } = new();
 }
 
@@ -40,7 +40,7 @@ public sealed class PieceSetting
     public float Scale { get; set; } = 1f;
     public bool Hidden { get; set; }
     public bool Clickable { get; set; }
-    /// <summary>Kept where it is: the editor doesn't move, size or reset it (1.4.0).</summary>
+    /// <summary>Kept where it is: the editor doesn't move, size or reset it.</summary>
     public bool Locked { get; set; }
     /// <summary>Plugins enabled when the piece was hidden. While every plugin known to replace it that was among them
     /// is off, the piece shows again, so turning off a chat or HUD mod never leaves the game without that part.</summary>
@@ -59,7 +59,7 @@ public sealed class PanelSetting
     public float Scale { get; set; } = 1f;
     public bool Hidden { get; set; }
     /// <summary>Kept where it is: the editor doesn't move, size or reset it, and a plugin that places its own window
-    /// is told (HudEditor.Locked:&lt;key&gt;) so its own dragging stops too (1.4.0).</summary>
+    /// is told (HudEditor.Locked:&lt;key&gt;) so its own dragging stops too.</summary>
     public bool Locked { get; set; }
 }
 
@@ -83,9 +83,7 @@ public static class BuiltIn
     /// under this prefix + its internal name, as a string[]. Without it, an enabled replacer replaces all its pieces.</summary>
     public const string ReplacesPrefix = "HudEditor.Replaces:";
 
-    /// <summary>Panel keys of plugins that were merged or renamed (UI Suite 1.0 took in Skill Bar, Chatbox Replacer,
-    /// Status Effects Layout and Title Screen Black Bars; the menu that was UI Suite 0.3 is now UI Menu). Checked in this
-    /// order: the first prefix that matches is moved.</summary>
+    /// <summary>Panel keys of renamed or merged plugins. The first prefix that matches is moved.</summary>
     public static readonly (string From, string To)[] RenamedPanels =
     {
         ("UiSuite/Menu Button", "UiMenu/Menu Button"),

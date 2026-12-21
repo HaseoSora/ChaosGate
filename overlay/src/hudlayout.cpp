@@ -47,6 +47,11 @@ std::atomic<int8_t> g_groupSide[kMaxGroups];
 
 // Clip discovery runs while a plugin asked for the list in the last few seconds.
 std::atomic<uint64_t> g_discoverUntil{0};
+
+// Hook fast path. Bit 0: the layout has groups. Bit 1: clip discovery is on. The rest counts each time both were off and
+// one turned on, so tracks kept from before that are dropped.
+constexpr uint32_t kGroupsLive = 1, kDiscoverLive = 2, kLiveBits = 3, kEpochStep = 4;
+std::atomic<uint32_t> g_live{0};
 struct SeenEntry {
     Seen seen;
     uint64_t last;
@@ -103,6 +108,11 @@ Viewport Apply(const Viewport& v, const Transform& t)
     return {v.x * t.scale + t.x, v.y * t.scale + t.y, v.width * t.scale, v.height * t.scale, v.minDepth, v.maxDepth};
 }
 
+// Scissor edges stay within [0, kMaxEdge] so right - left fits a VkExtent2D and D3D12_RECT without overflow.
+constexpr float kMaxEdge = 65536;
+
+int32_t Edge(float v) { return v > 0 ? int32_t(std::min(v, kMaxEdge)) : 0; }
+
 void ApplyRect(const Transform& t, float left, float top, float right, float bottom, ScissorOut& out)
 {
     out.remap = true;
@@ -110,14 +120,15 @@ void ApplyRect(const Transform& t, float left, float top, float right, float bot
         out.left = out.top = out.right = out.bottom = 0;
         return;
     }
-    out.left = std::max(0, int32_t(std::floor(left * t.scale + t.x)));
-    out.top = std::max(0, int32_t(std::floor(top * t.scale + t.y)));
-    out.right = std::max(out.left, int32_t(std::ceil(right * t.scale + t.x)));
-    out.bottom = std::max(out.top, int32_t(std::ceil(bottom * t.scale + t.y)));
+    out.left = Edge(std::floor(left * t.scale + t.x));
+    out.top = Edge(std::floor(top * t.scale + t.y));
+    out.right = std::max(out.left, Edge(std::ceil(right * t.scale + t.x)));
+    out.bottom = std::max(out.top, Edge(std::ceil(bottom * t.scale + t.y)));
 }
 
 struct Track {
     const void* list = nullptr;
+    uint32_t epoch = 0;
     bool hud = false;
     bool haveGame = false;
     Viewport game{};
@@ -130,25 +141,56 @@ struct Track {
 thread_local Track t_track[4];
 thread_local unsigned t_next;
 
-Track* FindTrack(const void* list)
+Track* FindTrack(const void* list, uint32_t live)
 {
-    for (Track& t : t_track)
-        if (t.list == list)
+    const uint32_t epoch = live / kEpochStep;
+    for (Track& t : t_track) {
+        if (t.list != list)
+            continue;
+        if (t.epoch == epoch)
             return &t;
+        t.list = nullptr;
+        return nullptr;
+    }
     return nullptr;
 }
 
-Track& TrackFor(const void* list)
+Track& TrackFor(const void* list, uint32_t live)
 {
-    if (Track* t = FindTrack(list))
+    if (Track* t = FindTrack(list, live))
         return *t;
     Track& t = t_track[t_next++ & 3];
     t = Track{};
     t.list = list;
+    t.epoch = live / kEpochStep;
     return t;
 }
 
-bool Discovering() { return GetTickCount64() < g_discoverUntil.load(std::memory_order_relaxed); }
+bool Discovering() { return GetTickCount64() < g_discoverUntil.load(); }
+
+void SetLive(uint32_t bit, bool on)
+{
+    uint32_t v = g_live.load();
+    for (;;) {
+        uint32_t next = on ? v | bit : v & ~bit;
+        if (on && !(v & kLiveBits))
+            next += kEpochStep;
+        if (next == v || g_live.compare_exchange_weak(v, next))
+            return;
+    }
+}
+
+// Recording thread. Ends discovery once its time is up; SeenClips sets the bit after renewing the time.
+uint32_t Live()
+{
+    const uint32_t v = g_live.load(std::memory_order_relaxed);
+    if (!(v & kDiscoverLive) || Discovering())
+        return v;
+    SetLive(kDiscoverLive, false);
+    if (Discovering())
+        SetLive(kDiscoverLive, true);
+    return g_live.load(std::memory_order_relaxed);
+}
 
 void Record(int32_t left, int32_t top, int32_t right, int32_t bottom, int group)
 {
@@ -175,6 +217,8 @@ void Record(int32_t left, int32_t top, int32_t right, int32_t bottom, int group)
     g_seen[slot] = {{left, top, right, bottom, 1, group}, now};
 }
 
+bool InRange(int32_t v, int32_t size) { return v >= -size && v <= 2 * size; }
+
 bool Valid(const Group& g)
 {
     if (!(g.scale >= 0.25f && g.scale <= 4.0f) || !std::isfinite(g.offsetX) || !std::isfinite(g.offsetY) ||
@@ -182,7 +226,8 @@ bool Valid(const Group& g)
         return false;
     if (g.ruleCount == 0 || g.ruleCount > kMaxRules || g.right <= g.left || g.bottom <= g.top)
         return false;
-    return true;
+    return InRange(g.left, kHudWidth) && InRange(g.right, kHudWidth) && InRange(g.top, kHudHeight) &&
+           InRange(g.bottom, kHudHeight);
 }
 
 ultrawide::Backend ActiveBackend() { return renderer::Active() == renderer::Dx12 ? ultrawide::Dx : ultrawide::Vk; }
@@ -214,9 +259,9 @@ bool Enabled()
 {
     static const bool enabled = [] {
         const std::wstring ini = HomeDir() + L"\\overlay.ini";
-        const bool on = GetPrivateProfileIntW(L"hudlayout", L"enabled", 1, ini.c_str()) == 1;
-        if (!on)
-            Log("hudlayout: off in overlay.ini");
+        const bool on = GetPrivateProfileIntW(L"hudlayout", L"enabled", 0, ini.c_str()) == 1;
+        if (on)
+            Log("hudlayout: on");
         return on;
     }();
     return enabled;
@@ -256,6 +301,7 @@ bool Set(const Group* groups, uint32_t count)
         l.interactive |= l.moved[i] && !(g.flags & kHidden) && (g.flags & kInteractive);
     }
     g_layout.store(&l, std::memory_order_release);
+    SetLive(kGroupsLive, count != 0);
     return true;
 }
 
@@ -274,7 +320,9 @@ uint32_t SeenGroups()
 uint32_t SeenClips(Seen* out, uint32_t max)
 {
     const uint64_t now = GetTickCount64();
-    g_discoverUntil.store(now + 3000, std::memory_order_relaxed);
+    g_discoverUntil.store(now + 3000);
+    if (Enabled())
+        SetLive(kDiscoverLive, true);
     SeenEntry copy[kMaxSeen];
     uint32_t n = 0;
     {
@@ -292,21 +340,30 @@ uint32_t SeenClips(Seen* out, uint32_t max)
 
 void Reset(const void* list)
 {
-    if (Track* t = FindTrack(list))
+    const uint32_t live = g_live.load(std::memory_order_relaxed);
+    if (!(live & kLiveBits))
+        return;
+    if (Track* t = FindTrack(list, live))
         t->list = nullptr;
 }
 
 bool OnViewport(const void* list, const Viewport& game, bool hudViewport, Viewport& out)
 {
+    if (!(g_live.load(std::memory_order_relaxed) & kLiveBits))
+        return false;
+    const uint32_t live = Live();
     const Layout* l = g_layout.load(std::memory_order_acquire);
-    if (!l->active && !Discovering()) {
-        Reset(list);
+    if (!l->active && !(live & kDiscoverLive)) {
+        if (Track* t = FindTrack(list, live))
+            t->list = nullptr;
         return false;
     }
-    Track& t = TrackFor(list);
+    Track& t = TrackFor(list, live);
     t.hud = hudViewport;
     t.haveGame = true;
     t.game = game;
+    if (!hudViewport)
+        t.applied = Transform{};
     if (t.applied.Identity())
         return false;
     out = Apply(game, t.applied);
@@ -316,12 +373,15 @@ bool OnViewport(const void* list, const Viewport& game, bool hudViewport, Viewpo
 bool OnScissor(const void* list, int32_t left, int32_t top, int32_t right, int32_t bottom, ScissorOut& out)
 {
     out = {};
+    if (!(g_live.load(std::memory_order_relaxed) & kLiveBits))
+        return false;
+    const uint32_t live = Live();
     const Layout* l = g_layout.load(std::memory_order_acquire);
-    const bool discovering = Discovering();
+    const bool discovering = (live & kDiscoverLive) != 0;
     // With groups set but none moved, only which groups are drawn is noted, for the editor.
     if (!l->count && !discovering)
         return false;
-    Track* t = FindTrack(list);
+    Track* t = FindTrack(list, live);
     const int group = FindGroup(*l, left, top, right, bottom);
     if (group >= 0) {
         g_groupSeen[group].store(GetTickCount64(), std::memory_order_relaxed);
@@ -329,7 +389,7 @@ bool OnScissor(const void* list, int32_t left, int32_t top, int32_t right, int32
     }
     if (discovering && t && t->hud)
         Record(left, top, right, bottom, group);
-    if (!t || !t->haveGame)
+    if (!t || !t->hud || !t->haveGame)
         return false;
     const Transform want = group >= 0 && l->moved[group] ? MakeTransform(l->groups[group], 0, Wide{}) : Transform{};
     if (!(want == t->applied)) {
@@ -346,8 +406,11 @@ bool OnUltrawideScissor(int backend, const void* list, int32_t left, int32_t top
                         const UltrawideIn& uw, float baseY, float baseHeight, ScissorOut& out)
 {
     out = {};
+    if (!(g_live.load(std::memory_order_relaxed) & kLiveBits))
+        return false;
+    const uint32_t live = Live();
     const Layout* l = g_layout.load(std::memory_order_acquire);
-    const bool discovering = Discovering();
+    const bool discovering = (live & kDiscoverLive) != 0;
     if (!l->count && !discovering)
         return false;
     int side = 0;
@@ -364,7 +427,7 @@ bool OnUltrawideScissor(int backend, const void* list, int32_t left, int32_t top
     w.on = ultrawide::HudGeometry(ultrawide::Backend(backend), w.k, w.hudOffset);
     if (!w.on)
         return false;
-    Track& t = TrackFor(list);
+    Track& t = TrackFor(list, live);
     const float wideX = float(side * w.hudOffset);
     const Transform want = group >= 0 && l->moved[group] ? MakeTransform(l->groups[group], side, w) : Transform{};
     // ultrawide sets its own viewport when the side changes; ours replaces it while a moved group is drawn.
@@ -386,7 +449,10 @@ bool OnUltrawideScissor(int backend, const void* list, int32_t left, int32_t top
 void UltrawideViewportSet(const void* list)
 {
     // The game set its viewport: whatever this list had applied is gone.
-    if (Track* t = FindTrack(list)) {
+    const uint32_t live = g_live.load(std::memory_order_relaxed);
+    if (!(live & kLiveBits))
+        return;
+    if (Track* t = FindTrack(list, live)) {
         t->applied = Transform{};
         t->wideX = 0;
     }

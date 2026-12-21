@@ -317,8 +317,8 @@ struct NativeApi {
     // Values of ultrawide::State.
     uint8_t (*ultrawideState)();
 
-    // HUD layout (hudlayout.h). state: 0 off in overlay.ini, 1 ready, 2 off while ultrawide is on, 3 hooks not installed
-    // yet. set replaces the layout (count 0 clears), 0 when refused. seenGroups: bit i when group i was drawn in the last
+    // HUD layout (hudlayout.h). state: 0 off in overlay.ini, 1 ready, 3 hooks not installed yet (2 is not used).
+    // set replaces the layout (count 0 clears), 0 when refused. seenGroups: bit i when group i was drawn in the last
     // half second. seenClips copies HUD clips drawn in the last second, most drawn first, and keeps clip discovery on
     // for three seconds.
     uint8_t (*hudLayoutState)();
@@ -328,7 +328,8 @@ struct NativeApi {
 
     // Panel layout. uiPanelsBegin(owner) before a plugin's Draw and uiPanelsEnd() after it (after uiRecover): the
     // windows it began and what it drew on the foreground list are moved and scaled by the matching uiPanelMove. flags
-    // bit 1 hides the panel. uiPanelsSet replaces the moves; uiPanelsSeen copies the panels drawn last frame.
+    // bit 1 hides the panel. uiPanelsSet (any thread) replaces the moves from the next uiPanelsBegin. uiPanelsSeen copies
+    // the panels drawn last frame; they are measured only while moves are set or it was called in the last 120 frames.
     void (*uiPanelsBegin)(const char* owner);
     void (*uiPanelsEnd)();
     uint8_t (*uiPanelsSet)(const UiPanelMove* moves, uint32_t count, uint32_t size);

@@ -1,19 +1,14 @@
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 
-// ChaosGate Smooth Fields. The overlay writes these two at load: Fragment Ultrawide's scene remap (u * k + (1 - k) / 2
-// for frame-shaped textures), or 1 and 0 when it is off. The odd values only mark the words to rewrite.
+// Rewritten by the overlay at load; the odd values mark the words. Ultrawide's scene remap u * k + b (1 and 0 when off).
 const CG_REMAP_K: f32 = 0.123456789;
 const CG_REMAP_B: f32 = 0.987654321;
-// Also written at load, from overlay.ini [smoothfields]: the most bilinear taps per axis for one texel of a small frame
-// copy (taps=, 2 to 8), and how many copy texels wide the averaged area is (softness=, 0 to 3; 0 reads the frame
-// itself at full size, so the distance stays sharp).
+// overlay.ini [smoothfields] taps (2 to 8 per axis) and softness (copy texels averaged, 0 reads the full frame).
 const CG_MAX_TAPS: f32 = 0.234567891;
 const CG_SPREAD: f32 = 0.345678912;
 
-// The frame averaged over CG_SPREAD texels (`cell` at the centre) of a copy `n` texels across, as a copy made at the
-// native size would hold it: one bilinear tap per two frame texels, up to CG_MAX_TAPS per axis. A single tap, as the
-// game reads it, picks one spot of a cell that covers many frame pixels, so the copy shimmers as anything moves.
+// One bilinear tap per two frame texels over CG_SPREAD texels of a copy n texels across, at most CG_MAX_TAPS per axis.
 fn cg_area(cell: vec2<f32>, n: vec2<f32>) -> vec4<f32> {
     let span = vec2<f32>(textureDimensions(tex)) / n * CG_SPREAD;
     let taps = clamp(ceil(span / 2.0), vec2<f32>(1.0), vec2<f32>(CG_MAX_TAPS));

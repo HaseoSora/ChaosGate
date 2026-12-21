@@ -957,7 +957,7 @@ PFN_vkVoidFunction DeviceHook(const char* name)
         CG_HOOK(CreateShaderModule)
     }
     if (cg::ultrawide::Enabled() || cg::hudlayout::Enabled()) {
-        if (!cg::ultrawide::Enabled() && !strcmp(name, "vkCmdSetScissor"))
+        if (cg::hudlayout::Enabled() && !strcmp(name, "vkCmdSetScissor"))
             cg::hudlayout::HooksInstalled();
         CG_HOOK(BeginCommandBuffer)
         CG_HOOK(EndCommandBuffer)
