@@ -7,7 +7,7 @@ namespace ChaosGate;
 internal static unsafe partial class Installer
 {
     private enum Page { Installed, All, Updates, Settings, About }
-    private enum SettingsTab { General, Appearance, Profiles }
+    private enum SettingsTab { General, Plugins, Appearance, Profiles }
 
     private static readonly (Page Page, string Label)[] Nav =
     {
@@ -17,7 +17,7 @@ internal static unsafe partial class Installer
 
     private static readonly (SettingsTab Tab, string Label)[] Tabs =
     {
-        (SettingsTab.General, "GENERAL"), (SettingsTab.Appearance, "APPEARANCE"), (SettingsTab.Profiles, "PROFILES"),
+        (SettingsTab.General, "GENERAL"), (SettingsTab.Plugins, "PLUGINS"), (SettingsTab.Appearance, "APPEARANCE"), (SettingsTab.Profiles, "PROFILES"),
     };
 
     // Menu options are larger than body text (15, cards 14); headers are double struck.
@@ -39,6 +39,7 @@ internal static unsafe partial class Installer
     {
         (Page.Installed, SettingsTab.General), (Page.Settings, SettingsTab.Appearance), (Page.Settings, SettingsTab.General),
         (Page.Settings, SettingsTab.Profiles), (Page.About, SettingsTab.General), (Page.All, SettingsTab.General),
+        (Page.Settings, SettingsTab.Plugins),
     };
 #endif
     private static string _search = "";
@@ -50,7 +51,6 @@ internal static unsafe partial class Installer
     private static string? _confirmSave, _confirmDelete, _renaming;
     private static string _renameText = "";
     private static bool _updateAllClicked;
-    private static string? _captionTheme;
     private static int? _pendingScale;
     private static string _caption = "";
     private static float _captionWidth;
@@ -279,11 +279,8 @@ internal static unsafe partial class Installer
         head[3] = new Vector2(pos.X, pos.Y + strip);
         ChaosGate.Draw.Polygon(head, left);
         ChaosGate.Draw.Gradient(new Vector2(pos.X + cut, pos.Y), new Vector2(right, pos.Y + strip), left, faint, faint, left);
-        if (_captionTheme != T.Name)
-        {
-            _captionTheme = T.Name;
-            _caption = "CHAOSGATE  //  " + T.Name.ToUpperInvariant();
-        }
+        if (_caption.Length == 0)
+            _caption = "CHAOSGATE  //  " + Host.Version;
         _captionWidth = ChaosGate.Draw.TextSpaced(pos + new Vector2(cut + 6 * k, 3 * k), Theme.Mix(T.Accent2, T.Bg, 0.6f), _caption, 1.5f * k, Font.Mono, 12f);
 
         // Caption buttons drawn like the launcher's: thin glyphs, red fill on close hover.
@@ -489,7 +486,7 @@ internal static unsafe partial class Installer
         {
             _hintKey = vk;
             _keyName = Keys.Name(vk);
-            _hint = "open/close: " + _keyName;
+            _hint = "Menu key: " + _keyName;
         }
         return _keyName;
     }
@@ -502,7 +499,7 @@ internal static unsafe partial class Installer
 
     private static void DrawList()
     {
-        if (_page != Page.Installed)
+        if (_page == Page.Updates)
             RemoteBar();
 
         var c = Cache;
@@ -908,7 +905,7 @@ internal static unsafe partial class Installer
             _confirmSave = null;
         Ui.SameLine();
         Ui.BeginDisabled(newName.Length == 0);
-        if (Ui.PrimaryButton(_confirmSave != null ? "Confirm overwrite" : "Save current set"))
+        if (Ui.PrimaryButton(_confirmSave != null ? "Confirm overwrite##saveprofile" : "Save enabled plugins##saveprofile"))
         {
             if (exists && _confirmSave == null)
             {
@@ -932,7 +929,7 @@ internal static unsafe partial class Installer
         }
         Ui.Spacing();
         if (profiles.Count == 0)
-            Ui.TextDisabled("No profiles. Save the plugins that are on as one.");
+            Ui.TextDisabled("No profiles yet.");
         foreach (var (name, plugins) in profiles.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).ToList())
         {
             Ui.PushId("profile" + name);
@@ -954,7 +951,7 @@ internal static unsafe partial class Installer
                     Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing.Select(p => PluginManager.Entries.TryGetValue(p, out var x) ? x.Display.Name : p))}.", NotifyKind.Warning);
             }
             Ui.SameLine();
-            if (Ui.Button("Replace with current"))
+            if (Ui.Button("Overwrite with enabled plugins##replace"))
             {
                 profiles[name] = PluginManager.State.Enabled.ToList();
                 PluginManager.SaveState();
@@ -1017,6 +1014,51 @@ internal static unsafe partial class Installer
         }
     }
 
+    // Swatch rows as (saturation, value) over twelve hues, then one grey per row.
+    private static readonly (float S, float V)[] BgShades = { (0.55f, 0.10f), (0.55f, 0.18f), (0.45f, 0.30f) };
+    private static readonly float[] BgGreys = { 0f, 0.12f, 0.9f };
+    private static readonly (float S, float V)[] AccentShades = { (0.40f, 1f), (0.75f, 0.92f), (0.85f, 0.62f) };
+    private static readonly float[] AccentGreys = { 1f, 0.65f, 0.35f };
+
+    private static bool ColourPicker(string label, ref Vector4 colour, (float S, float V)[] shades, float[] greys)
+    {
+        var k = Ui.Scale;
+        var changed = false;
+        Ui.SetNextItemWidth(220 * k);
+        if (Ui.ColorEdit(label, ref colour, false, Ui.ColorEditHsv))
+            changed = true;
+        var cell = new Vector2(16, 12) * k;
+        var gap = 2f * k;
+        for (var row = 0; row < shades.Length; row++)
+        {
+            for (var col = 0; col <= 12; col++)
+            {
+                if (col > 0)
+                    Ui.SameLine(0, gap);
+                var c = col < 12 ? Hsv(col / 12f, shades[row].S, shades[row].V) : new Vector4(greys[row], greys[row], greys[row], 1f);
+                if (Ui.Selectable($"##{label}{row}_{col}", false, SelectableFlags.None, cell))
+                {
+                    colour = c;
+                    changed = true;
+                }
+                var min = Ui.ItemRectMin;
+                var max = Ui.ItemRectMax;
+                ChaosGate.Draw.RectFilled(min, max, c);
+                if (Ui.IsItemHovered() || Vector3.Distance(new Vector3(c.X, c.Y, c.Z), new Vector3(colour.X, colour.Y, colour.Z)) < 0.004f)
+                    ChaosGate.Draw.Rect(min, max, T.Text, 0, 1.5f);
+            }
+        }
+        return changed;
+    }
+
+    private static Vector4 Hsv(float h, float s, float v)
+    {
+        h *= 6f;
+        var k = Vector3.Clamp(new Vector3(MathF.Abs(h - 3f) - 1f, 2f - MathF.Abs(h - 2f), 2f - MathF.Abs(h - 4f)), Vector3.Zero, Vector3.One);
+        var c = v * Vector3.Lerp(Vector3.One, k, s);
+        return new Vector4(c, 1f);
+    }
+
     private static void DrawAppearance()
     {
         var changed = false;
@@ -1028,12 +1070,13 @@ internal static unsafe partial class Installer
         var customBg = FrameworkSettings.Colour(S.CustomBg) ?? T.Bg;
         var customAccent = FrameworkSettings.Colour(S.CustomAccent) ?? T.Accent;
         var cards = Presets.All.Append(Presets.Custom(customBg, customAccent)).ToArray();
+        var current = S.Theme.Equals(Presets.CustomName, StringComparison.OrdinalIgnoreCase) ? Presets.CustomName : Presets.Find(S.Theme).Name;
         for (var i = 0; i < cards.Length; i++)
         {
             var p = cards[i];
             if (i % perRow != 0)
                 Ui.SameLine(0, gap);
-            var selected = p.Name.Equals(S.Theme, StringComparison.OrdinalIgnoreCase);
+            var selected = p.Name == current;
             if (Ui.Selectable($"##theme{p.Name}", selected, SelectableFlags.None, new Vector2(w, 52 * k)) && !selected)
             {
                 S.Theme = p.Name;
@@ -1060,24 +1103,24 @@ internal static unsafe partial class Installer
         Ui.Dummy(new Vector2(0, 8 * k));
         if (S.Theme.Equals(Presets.CustomName, StringComparison.OrdinalIgnoreCase))
         {
-            Ui.SetNextItemWidth(220 * k);
-            if (Ui.ColorEdit("Background", ref customBg))
+            if (ColourPicker("Background", ref customBg, BgShades, BgGreys))
             {
                 S.CustomBg = FrameworkSettings.Floats(customBg);
                 changed = true;
             }
-            Ui.SetNextItemWidth(220 * k);
-            if (Ui.ColorEdit("Accent", ref customAccent))
+            Ui.Dummy(new Vector2(0, 4 * k));
+            if (ColourPicker("Accent", ref customAccent, AccentShades, AccentGreys))
             {
                 S.CustomAccent = FrameworkSettings.Floats(customAccent);
                 changed = true;
             }
+            Ui.Dummy(new Vector2(0, 4 * k));
         }
 
         MenuFade.Exempt = true;
         var opacity = (int)MathF.Round(S.Opacity * 100);
         Ui.SetNextItemWidth(260 * Ui.Scale);
-        if (Ui.SliderInt("Opacity", ref opacity, 40, 100, "%d%%")) { S.Opacity = opacity / 100f; changed = true; }
+        if (Ui.SliderInt("Background opacity##Opacity", ref opacity, 40, 100, "%d%%")) { S.Opacity = opacity / 100f; changed = true; }
         // Applied on release: resizing while dragging moves the slider under the mouse.
         var scale = _pendingScale ?? (int)MathF.Round(Style.Scale * 100);
         Ui.SetNextItemWidth(260 * Ui.Scale);
@@ -1100,12 +1143,12 @@ internal static unsafe partial class Installer
             S.UiScaleAuto = auto;
             changed = true;
         }
-        var deco = S.Decorations;
-        if (Ui.Checkbox("Ornaments", ref deco)) { S.Decorations = deco; changed = true; }
-        var fadeOn = S.FadeWhileAdjusting;
-        if (Ui.Checkbox("Fade while adjusting", ref fadeOn)) { S.FadeWhileAdjusting = fadeOn; changed = true; }
         var scaleWindow = S.ScaleWindow;
-        if (Ui.Checkbox("Scale with window", ref scaleWindow)) { S.ScaleWithWindow = scaleWindow; changed = true; }
+        if (Ui.Checkbox("Zoom when the menu is resized##Scale with window", ref scaleWindow)) { S.ScaleWithWindow = scaleWindow; changed = true; }
+        var deco = S.Decorations;
+        if (Ui.Checkbox("Corner decorations##Ornaments", ref deco)) { S.Decorations = deco; changed = true; }
+        var fadeOn = S.FadeWhileAdjusting;
+        if (Ui.Checkbox("Fade the menu while a slider is held##Fade while adjusting", ref fadeOn)) { S.FadeWhileAdjusting = fadeOn; changed = true; }
         var compact = S.CompactCards;
         if (Ui.Checkbox("Hide plugin descriptions", ref compact)) { S.CompactCards = compact; changed = true; }
         Ui.Spacing();
@@ -1132,6 +1175,9 @@ internal static unsafe partial class Installer
         {
             case SettingsTab.General:
                 DrawGeneral();
+                break;
+            case SettingsTab.Plugins:
+                DrawPluginSettings();
                 break;
             case SettingsTab.Appearance:
                 DrawAppearance();
@@ -1182,8 +1228,6 @@ internal static unsafe partial class Installer
 
     private static void DrawGeneral()
     {
-        var state = PluginManager.State;
-
         Ui.AlignTextToFramePadding();
         Ui.Text("Menu key");
         Ui.SameLine();
@@ -1205,16 +1249,50 @@ internal static unsafe partial class Installer
         }
         if (Ui.IsItemHovered())
             Ui.SetTooltip("Lets windows move onto another screen. Needs windowed or borderless mode.");
+        var notify = S.Notifications;
+        if (Ui.Checkbox("Show notifications##Notifications", ref notify))
+        {
+            S.Notifications = notify;
+            S.Save();
+        }
+        var diag = Native.Api->DiagnosticsOpen() != 0;
+        if (Ui.Checkbox("Show diagnostics window##Diagnostics window", ref diag))
+            Native.Api->SetDiagnosticsOpen(diag ? (byte)1 : (byte)0);
+        Ui.Spacing();
+        if (Ui.Button("Open data folder"))
+            OpenFolder(Host.HomeDir);
+    }
 
+    private static void DrawPluginSettings()
+    {
+        var state = PluginManager.State;
         DrawSources();
 
-        Ui.SeparatorText("Plugins");
+        Ui.SeparatorText("Updates");
+        Ui.BeginDisabled(!PluginManager.RemoteActive);
+        var autoRemote = state.AutoUpdateRemote;
+        if (Ui.Checkbox("Install official updates automatically##Auto-install official updates", ref autoRemote))
+        {
+            state.AutoUpdateRemote = autoRemote;
+            PluginManager.SaveState();
+        }
+        Ui.EndDisabled();
         var autoUpdate = state.AutoUpdate;
-        if (Ui.Checkbox("Auto-install local updates", ref autoUpdate))
+        if (Ui.Checkbox("Install local-folder updates automatically##Auto-install local updates", ref autoUpdate))
         {
             state.AutoUpdate = autoUpdate;
             PluginManager.SaveState();
         }
+
+        Ui.SeparatorText("For plugin makers");
+        var local = state.LocalSource;
+        if (Ui.Checkbox("Local plugin folder", ref local))
+        {
+            state.LocalSource = local;
+            PluginManager.SourcesChanged();
+        }
+        if (Ui.IsItemHovered())
+            Ui.SetTooltip(PluginManager.AvailableRoot);
         var hotReload = state.HotReload;
         if (Ui.Checkbox("Reload plugins when their files change", ref hotReload))
         {
@@ -1223,16 +1301,6 @@ internal static unsafe partial class Installer
             if (hotReload)
                 PluginManager.MarkFilesChanged();
         }
-        var notify = S.Notifications;
-        if (Ui.Checkbox("Notifications", ref notify))
-        {
-            S.Notifications = notify;
-            S.Save();
-        }
-        var diag = Native.Api->DiagnosticsOpen() != 0;
-        if (Ui.Checkbox("Diagnostics window", ref diag))
-            Native.Api->SetDiagnosticsOpen(diag ? (byte)1 : (byte)0);
-        Ui.Spacing();
         if (Ui.Button("Reload all"))
         {
             foreach (var e in PluginManager.Entries.Values.Where(x => x.Loaded).ToList())
@@ -1245,9 +1313,8 @@ internal static unsafe partial class Installer
         Ui.SameLine();
         if (Ui.Button("Open plugin folder"))
             OpenFolder(PluginManager.InstalledRoot);
-        Ui.SameLine();
-        if (Ui.Button("Open data folder"))
-            OpenFolder(Host.HomeDir);
+
+        DrawRepos();
     }
 
     private static void DrawAbout()
@@ -1255,20 +1322,20 @@ internal static unsafe partial class Installer
         Ui.PushFont(Font.Mono, 14f);
         Ui.Text($"ChaosGate            {Host.Version}");
         Ui.Text($".NET                 {Environment.Version}");
-        Ui.Text($"Client               {Native.ClientVersion()}");
+        Ui.Text($"Game version         {Native.ClientVersion()}");
         Ui.Text($"Data folder          {Host.HomeDir}");
         Ui.Text($"Official plugins     {(PluginManager.RemoteActive ? PluginManager.State.RemoteUrl : "off")}");
-        Ui.Text($"Local plugins        {(PluginManager.State.LocalSource ? PluginManager.AvailableRoot : "off")}");
+        Ui.Text($"Local plugin folder  {(PluginManager.State.LocalSource ? PluginManager.AvailableRoot : "off")}");
         Ui.PopFont();
         Ui.Dummy(new Vector2(0, 10 * Ui.Scale));
-        Ui.TextWrapped("Plugins never change game files. At the server's request they add no automation, " +
+        Ui.TextWrapped("Plugins never change game files. At the .hack//Epitaph team's request, plugins add no automation, " +
                        "reveal nothing the game hides and replace nothing players earn or buy.");
-        Ui.TextDisabled("Fan-made. Not affiliated with the game's rights holders.");
+        Ui.TextDisabled("Not affiliated with the .hack//Epitaph team or the owners of .hack.");
         Ui.Dummy(new Vector2(0, 10 * Ui.Scale));
         if (Ui.Button("Report a problem"))
             PluginManager.OpenIssues();
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("Opens the GitHub issues page");
+            Ui.SetTooltip("Opens the GitHub issues page.");
     }
 
     public static void OpenFolder(string path)

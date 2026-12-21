@@ -28,10 +28,10 @@ public sealed class MainForm : Form
     private readonly GateButton _minButton = new() { Look = GateButtonStyle.Caption, MinimizeGlyph = true, TabStop = false };
     private readonly GateButton _closeButton = new() { Look = GateButtonStyle.Caption, CloseGlyph = true, TabStop = false };
 
-    private readonly GateTab[] _tabs = { new("Status"), new("Settings"), new("About") };
+    private readonly GateTab[] _tabs = { new("Status"), new("Settings"), new("Updates") };
     private readonly Panel[] _pages = { new(), new(), new() };
 
-    private readonly StatusRow _clientRow = new("Client");
+    private readonly StatusRow _clientRow = new("Game version");
     private readonly StatusRow _serverRow = new("Server");
     private readonly StatusRow _rendererRow = new("Renderer");
     private readonly StatusRow _overlayRow = new("Overlay");
@@ -53,19 +53,19 @@ public sealed class MainForm : Form
     private readonly Label _keyValue = new();
     private readonly GateButton _keyButton = new() { Text = "Change" };
     private bool _capturingKey;
-    private readonly GateButton _loginSetButton = new() { Text = "Set..." };
+    private readonly GateButton _loginSetButton = new() { Text = "Change..." };
     private readonly GateButton _loginForgetButton = new() { Text = "Forget" };
 
     private readonly AppUpdater _updater = LauncherUpdate.Create();
     private readonly SafetyStore _safety = new(Path.Combine(LauncherSettings.HomeDir, "overlay-safety.json"), OfficialKeys.Ed25519);
     private readonly Label _updateLabel = new();
     private readonly GateButton _checkUpdateButton = new() { Text = "Check for updates" };
-    private readonly GateButton _applyUpdateButton = new() { Text = "Update" };
+    private readonly GateButton _applyUpdateButton = new() { Text = "Update ChaosGate" };
     private readonly GateButton _updateNotesButton = new() { Text = "What's new" };
     private readonly GateButton _goBackButton = new();
     private readonly GateButton _repairButton = new() { Text = "Repair" };
     private readonly GateCheck _updateCheckBox = new() { Text = "Check at startup" };
-    private readonly GateCheck _updateBetaBox = new() { Text = "Include test versions" };
+    private readonly GateCheck _updateBetaBox = new() { Text = "Offer testing versions" };
     private AppRelease? _offer;
     private bool _checking;
     private bool _restarting;
@@ -334,12 +334,12 @@ public sealed class MainForm : Form
 
         BuildStatusPage(_pages[0]);
         BuildSettingsPage(_pages[1]);
-        BuildAboutPage(_pages[2]);
+        BuildUpdatesPage(_pages[2]);
         SelectPage(0);
 
         _tips.SetToolTip(_playButton, "Updates the game first.");
         _tips.SetToolTip(_officialButton, "The overlay still loads when the game starts from it.");
-        _tips.SetToolTip(_autoLoginCheck, "Needs the overlay. Fills in the login box once per session, before you reach a town or field.");
+        _tips.SetToolTip(_autoLoginCheck, "Fills in the login box through the overlay once per session, before you reach a town or field.");
 
         Controls.AddRange(new Control[] { _minButton, _closeButton, _emblem, _playButton, _updateButton, _officialButton, _cancelButton });
         Controls.AddRange(_tabs);
@@ -353,7 +353,7 @@ public sealed class MainForm : Form
         for (var i = 0; i < rows.Length; i++)
         {
             rows[i].Bounds = R(0, i * 34, (int)width, 30);
-            rows[i].NameWidth = S(86);
+            rows[i].NameWidth = S(100);
             rows[i].Font = Fonts.Body;
             rows[i].MouseEnter += (s, _) => _tips.SetToolTip((Control)s!, ((StatusRow)s!).Tip);
             page.Controls.Add(rows[i]);
@@ -374,6 +374,9 @@ public sealed class MainForm : Form
     {
         var width = (int)(page.Width / _k);
         page.Controls.Add(new SectionLabel("Game folder") { Bounds = R(0, 0, width, 18) });
+        page.Controls.Add(new SectionLabel("Overlay") { Bounds = R(0, 92, width, 18) });
+        page.Controls.Add(new SectionLabel("Login") { Bounds = R(0, 184, width, 18) });
+        page.Controls.Add(new SectionLabel("Open folder") { Bounds = R(0, 276, width, 18) });
         _rootBox.Bounds = R(0, 24, width - 188, 26);
         _rootBox.ReadOnly = true;
         _rootBox.BackColor = Panel;
@@ -385,23 +388,23 @@ public sealed class MainForm : Form
         _browseButton.Bounds = R(width - 88, 23, 88, 28);
         _browseButton.Click += async (_, _) => await BrowseAsync();
 
-        _overlayCheck.Bounds = R(0, 66, width, 26);
-        _autoLoginCheck.Bounds = R(0, 92, width, 26);
-        _closeCheck.Bounds = R(0, 118, width, 26);
+        _closeCheck.Bounds = R(0, 56, width, 26);
 
-        _loginValue.Bounds = R(0, 162, width - 188, 24);
-        _loginValue.AutoEllipsis = true;
-        _loginValue.TextAlign = ContentAlignment.MiddleLeft;
-        _loginSetButton.Bounds = R(width - 180, 160, 84, 28);
-        _loginSetButton.Click += (_, _) => EditLogin();
-        _loginForgetButton.Bounds = R(width - 88, 160, 88, 28);
-        _loginForgetButton.Click += (_, _) => ForgetLogin();
-
-        _keyValue.Bounds = R(0, 204, width - 96, 24);
+        _overlayCheck.Bounds = R(0, 116, width, 26);
+        _keyValue.Bounds = R(0, 148, width - 96, 24);
         _keyValue.TextAlign = ContentAlignment.MiddleLeft;
-        _keyButton.Bounds = R(width - 88, 202, 88, 28);
+        _keyButton.Bounds = R(width - 88, 146, 88, 28);
         _keyButton.Click += (_, _) => BeginKeyCapture();
         UpdateKeyLine();
+
+        _loginValue.Bounds = R(0, 210, width - 188, 24);
+        _loginValue.AutoEllipsis = true;
+        _loginValue.TextAlign = ContentAlignment.MiddleLeft;
+        _loginSetButton.Bounds = R(width - 180, 208, 84, 28);
+        _loginSetButton.Click += (_, _) => EditLogin();
+        _loginForgetButton.Bounds = R(width - 88, 208, 88, 28);
+        _loginForgetButton.Click += (_, _) => ForgetLogin();
+        _autoLoginCheck.Bounds = R(0, 240, width, 26);
 
         var fw = (width - 24) / 4;
         var folders = new (string Text, Func<string> Path, bool Create)[]
@@ -414,7 +417,7 @@ public sealed class MainForm : Form
         for (var i = 0; i < folders.Length; i++)
         {
             var f = folders[i];
-            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 248, fw, 28) };
+            var b = new GateButton { Text = f.Text, Bounds = R(i * (fw + 8), 300, fw, 28) };
             b.Click += (_, _) => OpenFolder(f.Path(), f.Create);
             page.Controls.Add(b);
         }
@@ -425,7 +428,7 @@ public sealed class MainForm : Form
 
     private void UpdateKeyLine()
     {
-        _keyValue.Text = _capturingKey ? "Press the new overlay key (Esc cancels)" : "Overlay key: " + KeyName(ReadToggleKey());
+        _keyValue.Text = _capturingKey ? "Press the new menu key (Esc cancels)" : "Menu key: " + KeyName(ReadToggleKey());
         _keyValue.ForeColor = _capturingKey ? Fore : Dim;
         _keyButton.Text = _capturingKey ? "Cancel" : "Change";
     }
@@ -457,33 +460,35 @@ public sealed class MainForm : Form
         if (vk == 0x1B)
             EndKeyCapture();
         else if (!UsableToggleKey(vk))
-            SetStatus(KeyName(vk) + " can't open the overlay. Pick another key.");
+            SetStatus(KeyName(vk) + " can't open the menu. Pick another key.");
         else
         {
             Directory.CreateDirectory(LauncherSettings.HomeDir);
             WritePrivateProfileStringW("overlay", "toggle_key", $"0x{vk:X2}", OverlayIni);
             EndKeyCapture();
             UpdateOverlayLine();
-            SetStatus($"Overlay key set to {KeyName(vk)}." + (_running ? " It applies from the next game start." : ""));
+            SetStatus($"Menu key set to {KeyName(vk)}." + (_running ? " It applies from the next game start." : ""));
         }
         return true;
     }
 
-    private const string Notice = "Unofficial community launcher and plugin host for .hack//Epitaph, not affiliated with the .hack//Epitaph team "
-                                + "or the owners of .hack. Use it at your own risk and follow the server's rules.";
+    private const string Notice = "Unofficial community launcher and plugin host for .hack//Epitaph. "
+                                + "Use it at your own risk and follow the server's rules.";
 
     private const string Facts = "- Game files are never changed. Only games it starts load the overlay.\n"
                                + "- Game updates run official launcher code, on checked versions only.\n"
                                + "- The login is encrypted on this PC and only typed into the login box.\n"
-                               + "- Plugins never automate play, reveal hidden data or replace mechanics.";
+                               + "- At the .hack//Epitaph team's request, plugins add no automation, reveal nothing the game hides "
+                               + "and replace nothing players earn or buy.\n\n"
+                               + "Not affiliated with the .hack//Epitaph team or the owners of .hack.";
 
     private int _updateActionsY, _updateTogglesY;
+    private Label? _noticeLabel, _factsLabel;
 
-    private void BuildAboutPage(Panel page)
+    private void BuildUpdatesPage(Panel page)
     {
         var width = (int)(page.Width / _k);
-        var y = AddText(page, Notice, Fore, 0, width) + 10;
-        y = AddText(page, Facts, Dim, y, width) + 20;
+        var y = 0;
         _updateLabel.Bounds = R(0, y, width - 160, 28);
         _updateLabel.AutoEllipsis = true;
         _updateLabel.TextAlign = ContentAlignment.MiddleLeft;
@@ -492,29 +497,37 @@ public sealed class MainForm : Form
         _checkUpdateButton.Click += async (_, _) => await CheckUpdateAsync(startup: false);
         _updateActionsY = y + 36;
         _updateTogglesY = _updateActionsY + 38;
-        _applyUpdateButton.Bounds = R(0, _updateActionsY, 120, 28);
+        _applyUpdateButton.Bounds = R(0, _updateActionsY, 150, 28);
         _applyUpdateButton.Click += async (_, _) => await ApplyUpdateAsync();
-        _updateNotesButton.Bounds = R(128, _updateActionsY, 120, 28);
+        _updateNotesButton.Bounds = R(158, _updateActionsY, 120, 28);
         _updateNotesButton.Click += (_, _) => ShowUpdateNotes();
         _goBackButton.Bounds = R(0, _updateActionsY, 200, 28);
         _goBackButton.Click += async (_, _) => await GoBackAsync();
         _repairButton.Bounds = R(0, _updateActionsY, 120, 28);
         _repairButton.Click += async (_, _) => await RepairAsync();
         _tips.SetToolTip(_repairButton, "May restart ChaosGate.");
+        var noticeY = AddText(page, Notice, Fore, 0, width);
+        _noticeLabel = (Label)page.Controls[^1];
+        AddText(page, Facts, Dim, noticeY + 10, width);
+        _factsLabel = (Label)page.Controls[^1];
         PlaceUpdateToggles(false);
         _updateCheckBox.Enabled = _updateBetaBox.Enabled = _updater.Enabled;
-        _tips.SetToolTip(_updateBetaBox, "Pre-releases may have bugs. Turning this off keeps your version until a newer release.");
+        _tips.SetToolTip(_updateBetaBox, "Testing versions may have bugs, and turning this off keeps yours until a newer release.");
         page.Controls.AddRange(new Control[] { _updateLabel, _checkUpdateButton, _applyUpdateButton, _updateNotesButton, _goBackButton, _repairButton,
             _updateCheckBox, _updateBetaBox });
     }
 
-    // The toggles move up when no update action is shown.
     private void PlaceUpdateToggles(bool actions)
     {
         var width = (int)(_pages[2].Width / _k);
         var y = actions ? _updateTogglesY : _updateActionsY;
         _updateCheckBox.Bounds = R(0, y, width / 2, 26);
         _updateBetaBox.Bounds = R(width / 2, y, width - width / 2, 26);
+        if (_noticeLabel == null || _factsLabel == null)
+            return;
+        var gap = _factsLabel.Top - _noticeLabel.Top;
+        _noticeLabel.Top = S(y + 26 + 24);
+        _factsLabel.Top = _noticeLabel.Top + gap;
     }
 
     // Returns the bottom edge in base units.
@@ -1093,6 +1106,7 @@ public sealed class MainForm : Form
             _loginValue.ForeColor = Dim;
         }
         _loginForgetButton.Enabled = LoginStore.Exists;
+        _loginSetButton.Text = LoginStore.Exists ? "Change..." : "Set...";
     }
 
     // Lists processes only while no client is held; a held client is checked through its own handle.
@@ -1358,7 +1372,7 @@ public sealed class MainForm : Form
             case CheckKind.Available:
                 UpdateUpdateRow();
                 if (startup && !_busy)
-                    SetStatus($"ChaosGate {r.Release!.Version} is available. Open About to update.");
+                    SetStatus($"ChaosGate {r.Release!.Version} is available. Open Updates to install it.");
                 break;
             case CheckKind.Manual:
                 UpdateUpdateRow(r.Message);
@@ -1375,7 +1389,7 @@ public sealed class MainForm : Form
     {
         if (_offer == null)
             return;
-        using var dlg = new NotesForm($"ChaosGate {_offer.Version}{(AppReleases.IsBeta(_offer) ? " (test version)" : "")}\n\n{(_offer.Notes.Length > 0 ? _offer.Notes : "No notes.")}") { Text = "What's new" };
+        using var dlg = new NotesForm($"ChaosGate {_offer.Version}{(AppReleases.IsBeta(_offer) ? " (testing version)" : "")}\n\n{(_offer.Notes.Length > 0 ? _offer.Notes : "No notes.")}") { Text = "What's new" };
         dlg.ShowDialog(this);
     }
 

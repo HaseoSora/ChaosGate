@@ -76,10 +76,10 @@ internal static partial class Installer
         var test = e.TestingRemote is { Verified: true } t ? t : null;
         if (test == null && !opted)
             return;
-        if (Ui.Checkbox("Testing versions", ref opted))
+        if (Ui.Checkbox("Use testing versions of this plugin##Testing versions", ref opted))
             PluginManager.SetOptIn(e, opted);
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("Offered only when newer than the normal version.");
+            Ui.SetTooltip("A testing version is offered only while it is newer than the normal one.");
         if (test != null && !opted && e.StableRemote is { Verified: true } s && SignedLists.CompareVersions(test.Entry.Version, s.Entry.Version) > 0)
         {
             Ui.SameLine(0, 10 * Z);
@@ -97,7 +97,7 @@ internal static partial class Installer
         if (Ui.SmallButton("Report a problem"))
             PluginManager.OpenIssues();
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("Opens the GitHub issues page");
+            Ui.SetTooltip("Opens the GitHub issues page.");
     }
 
     private static void DrawSources()
@@ -121,27 +121,12 @@ internal static partial class Installer
             Ui.TextDisabled(off);
         }
         Ui.BeginDisabled(!PluginManager.RemoteActive);
-        var autoRemote = state.AutoUpdateRemote;
-        if (Ui.Checkbox("Auto-install official updates", ref autoRemote))
-        {
-            state.AutoUpdateRemote = autoRemote;
-            PluginManager.SaveState();
-        }
         var testing = state.Testing;
-        if (Ui.Checkbox("Testing versions", ref testing))
+        if (Ui.Checkbox("Offer testing versions##Testing versions", ref testing))
             PluginManager.SetTesting(testing);
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("May have bugs. Choose the plugins in their Details. A testing copy stays until a newer normal version is out.");
+            Ui.SetTooltip("Testing versions may have bugs and are chosen per plugin in its Details.");
         Ui.EndDisabled();
-        var local = state.LocalSource;
-        if (Ui.Checkbox("Local plugin folder", ref local))
-        {
-            state.LocalSource = local;
-            PluginManager.SourcesChanged();
-        }
-        if (Ui.IsItemHovered())
-            Ui.SetTooltip(PluginManager.AvailableRoot);
-        DrawRepos();
     }
 
     private const string RepoHint = "https://raw.githubusercontent.com/name/plugins/main/repo.json";

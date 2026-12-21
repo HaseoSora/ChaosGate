@@ -79,16 +79,16 @@ internal static class Presets
         Good = Theme.Hex(0x7CC8A0), Warn = Theme.Hex(0xF0A050), Bad = Theme.Hex(0xFF6A9A),
     };
 
-    public static readonly Theme Classic = new()
+    public static readonly Theme Slate = new()
     {
-        Name = "Classic",
+        Name = "Slate",
         Bg = Theme.Hex(0x0F0F12), Panel = Theme.Hex(0x16161A), Frame = Theme.Hex(0x24242B), FrameHover = Theme.Hex(0x30303A),
         Border = Theme.Hex(0x3C3C48), Text = Theme.Hex(0xE6E6EA), TextDim = Theme.Hex(0x8C8C99),
         Accent = Theme.Hex(0x5A8CE6), Accent2 = Theme.Hex(0xE0A050),
         Good = Theme.Hex(0x78D196), Warn = Theme.Hex(0xEBBF63), Bad = Theme.Hex(0xEB6E6E),
     };
 
-    public static readonly Theme[] All = { Original, WordGate, AltimitOs, GateHacking, Crimson, Classic };
+    public static readonly Theme[] All = { Original, WordGate, AltimitOs, GateHacking, Crimson, Slate };
 
     public const string CustomName = "Custom";
 
@@ -105,7 +105,7 @@ internal static class Presets
             Bg = bg with { W = 1f }, Panel = Step(0.04f, 0.06f), Frame = Step(0.08f, 0.10f), FrameHover = Step(0.13f, 0.14f),
             Border = Theme.Mix(accent, bg, 0.5f) with { W = 1f }, Text = ink, TextDim = Theme.Mix(ink, bg, 0.55f) with { W = 1f },
             Accent = accent, Accent2 = Theme.Mix(ink, accent, 0.45f) with { W = 1f },
-            Good = Classic.Good, Warn = Classic.Warn, Bad = Classic.Bad,
+            Good = Slate.Good, Warn = Slate.Warn, Bad = Slate.Bad,
         };
     }
 
@@ -122,6 +122,8 @@ internal static class Presets
             name = "ChaosGate";
         else if (name.Equals("ALTIMIT", StringComparison.OrdinalIgnoreCase))
             name = "ALTIMIT OS";
+        else if (name.Equals("Classic", StringComparison.OrdinalIgnoreCase))
+            name = "Slate";
         return All.FirstOrDefault(t => t.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ?? Original;
     }
 }

@@ -364,7 +364,7 @@ internal sealed class AppUpdater
     /// <summary>With the update state, also says when this version went wrong before.</summary>
     public static string OfferText(AppRelease r, UpdateState? state = null)
     {
-        var text = $"ChaosGate {r.Version} is available" + (AppReleases.IsBeta(r) ? " (test version)." : ".");
+        var text = $"ChaosGate {r.Version} is available" + (AppReleases.IsBeta(r) ? " (testing version)." : ".");
         if (state == null || state.SkipAuto.Length == 0 || AppReleases.Compare(state.SkipAuto, r.Version) != 0)
             return text;
         return text + state.SkipWhy switch
