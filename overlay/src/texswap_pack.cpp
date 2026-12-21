@@ -694,7 +694,7 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
             return Refuse("file is over 32 GiB");
         pack->rows.reserve(count);
         pack->byHash.reserve(count);
-        uint32_t skipped = 0, overScale = 0, blockRows = 0;
+        uint32_t skipped = 0, overScale = 0, blockRows = 0, topScale = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const StreamTexture& row = rows[i];
             char why[112];
@@ -714,11 +714,16 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
                 snprintf(why, sizeof why, "texture %u: listed twice", i);
                 return Refuse(why);
             }
-            const uint32_t scale = std::min(maxScale, kMaxSide / std::max(row.width, row.height));
-            if (scale < kMinScale) {
+            const uint32_t cap = std::min(maxScale, kMaxSide / std::max(row.width, row.height));
+            if (cap < kMinScale) {
                 skipped++;
                 continue;
             }
+            // Each row at its own art's scale: the pack's top scale for all would cost up to 7x the memory for no detail.
+            const uint32_t art = uint32_t(std::max((uint64_t(row.artWidth) + row.width - 1) / row.width,
+                                                   (uint64_t(row.artHeight) + row.height - 1) / row.height));
+            const uint32_t scale = std::clamp(art, kMinScale, cap);
+            topScale = std::max(topScale, scale);
             blockRows += row.format != bc::kRgba8;
             Row r;
             r.atlas = row;
@@ -766,7 +771,7 @@ uint32_t OpenStreamPack(const char* path, const StreamTexture* rows, uint32_t co
         if (overScale)
             snprintf(overNote, sizeof overNote, "; %u texture%s with art over 8x skipped", overScale, Plural(overScale));
         Log("texswap: texture pack %u opened: %zu texture%s in %zu size%s, up to %ux, %llu MB of art%s%s%s", handle, usable, Plural(usable),
-            sizes, Plural(sizes), maxScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), blockNote, skipped ? "; textures over 1024 skipped" : "", overNote);
+            sizes, Plural(sizes), topScale, (unsigned long long)(uint64_t(bytes.QuadPart) >> 20), blockNote, skipped ? "; textures over 1024 skipped" : "", overNote);
         return handle;
     } catch (...) {
         return Refuse("out of memory");
