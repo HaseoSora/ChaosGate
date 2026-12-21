@@ -197,6 +197,7 @@ public sealed partial class Plugin
 
     public void DrawSettings()
     {
+        _settingsSeen = _ctx.Game.Time;
         var editing = _editing;
         if (Ui.Checkbox("Edit layout on screen", ref editing))
             SetEditing(editing);

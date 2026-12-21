@@ -44,7 +44,7 @@ struct Seen {
 
 bool Enabled();
 
-// 0 off in overlay.ini, 1 ready, 3 the renderer's hooks are not installed yet.
+// 0 off (not requested for this start), 1 ready, 3 the renderer's hooks are not installed yet.
 uint8_t State();
 
 // Any thread. Replaces the whole layout; count 0 clears it. False when refused (bad input or not State 1).

@@ -317,7 +317,7 @@ struct NativeApi {
     // Values of ultrawide::State.
     uint8_t (*ultrawideState)();
 
-    // HUD layout (hudlayout.h). state: 0 off in overlay.ini, 1 ready, 3 hooks not installed yet (2 is not used).
+    // HUD layout (hudlayout.h). state: 0 off (not requested for this start), 1 ready, 3 hooks not installed yet (2 is not used).
     // set replaces the layout (count 0 clears), 0 when refused. seenGroups: bit i when group i was drawn in the last
     // half second. seenClips copies HUD clips drawn in the last second, most drawn first, and keeps clip discovery on
     // for three seconds.
