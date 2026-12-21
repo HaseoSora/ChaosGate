@@ -2,8 +2,9 @@
 #include <cstdint>
 #include <windows.h>
 
-// Moves and scales groups of the client's HUD. The HUD is drawn into a 4096x3584 target with one scissor rect per part;
-// while a moved group's scissor is set, the viewport and scissor move with it.
+// Moves and scales groups of the client's HUD. The HUD is drawn into its own target with one scissor rect per part;
+// groups and rules are in 4096x3584 HUD units whatever the target's size. While a moved group's scissor is set, the
+// viewport and scissor move with it.
 // Off unless overlay.ini [hudlayout] enabled=1, read once at start. With ultrawide armed, groups move from where
 // ultrawide puts them.
 namespace cg::hudlayout {
@@ -64,8 +65,12 @@ struct Viewport {
     float x, y, width, height, minDepth, maxDepth;
 };
 
-// The game sets viewport 0. Returns true when out should be set instead of the game's viewport.
-bool OnViewport(const void* list, const Viewport& game, bool hudViewport, Viewport& out);
+// Target units per HUD unit when v is the HUD viewport, else 0. The HUD target is 512x448 times the client's HUD
+// render scale (1 to 8); Vulkan sets it flipped (y = height, negative height).
+float HudUnit(const Viewport& v, bool flipped);
+
+// The game sets viewport 0; hudUnit is HudUnit of it. Returns true when out should be set instead of the game's viewport.
+bool OnViewport(const void* list, const Viewport& game, float hudUnit, Viewport& out);
 
 struct ScissorOut {
     bool setViewport;
@@ -73,7 +78,7 @@ struct ScissorOut {
     bool remap;
     int32_t left, top, right, bottom;
 };
-// The game sets scissor 0. Returns false when the call goes through unchanged.
+// The game sets scissor 0 (target units). Returns false when the call goes through unchanged.
 bool OnScissor(const void* list, int32_t left, int32_t top, int32_t right, int32_t bottom, ScissorOut& out);
 
 // Ultrawide armed: the game set scissor 0 on a HUD list and ultrawide answered with uw (its viewport base is

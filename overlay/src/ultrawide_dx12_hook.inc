@@ -45,8 +45,8 @@ void STDMETHODCALLTYPE HkUltrawideViewports(ID3D12GraphicsCommandList* list, UIN
     if (count == 1 && viewports) {
         const D3D12_VIEWPORT& v = viewports[0];
         hudlayout::Viewport moved;
-        if (hudlayout::OnViewport(list, {v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth},
-                                  IsDxHudViewport(v), moved)) {
+        const hudlayout::Viewport game{v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth};
+        if (hudlayout::OnViewport(list, game, hudlayout::HudUnit(game, false), moved)) {
             const D3D12_VIEWPORT out{moved.x, moved.y, moved.width, moved.height, moved.minDepth, moved.maxDepth};
             return original(list, 1, &out);
         }
