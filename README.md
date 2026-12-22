@@ -44,6 +44,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 - Custom background and accent colours, from a colour grid.
 - The Classic menu theme is now called Slate.
 - Plugin settings have their own tab, and the launcher settings are grouped.
+- Long launcher messages and plugin errors show in full when you hover over them.
 
 ### 0.8.36
 
