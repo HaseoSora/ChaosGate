@@ -659,6 +659,17 @@ uint8_t State()
     return Armed(Vk) || Armed(Dx) ? 1 : 0;
 }
 
+bool VkSceneRemap(float& k)
+{
+    if (!Enabled())
+        return false;
+    const Geometry* g = Build(Vk);
+    if (!g)
+        return false;
+    k = g->k;
+    return true;
+}
+
 void AddVkPatches(std::vector<shaderpatch::VkPatch>& list)
 {
     if (!Enabled())
@@ -735,6 +746,24 @@ bool Scissor(Backend b, const void* list, int32_t left, int32_t top, int32_t rig
         out.right = int32_t(std::floor(right * double(g.k) + base));
     }
     return out.setViewport || out.remap;
+}
+
+bool HudSide(const void* list, int& sign)
+{
+    const Track* t = FindTrack(list);
+    if (!t)
+        return false;
+    sign = t->sign;
+    return true;
+}
+
+bool HudGeometry(Backend b, float& k, double& hudOffset)
+{
+    if (!Armed(b))
+        return false;
+    k = g_side[b].geo.k;
+    hudOffset = g_side[b].geo.hudOffset;
+    return true;
 }
 
 void PublishChat(Backend b)
