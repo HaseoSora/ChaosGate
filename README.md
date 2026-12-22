@@ -32,9 +32,18 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 - HD texture packs, including BC1 and BC3 art. Textures the game loaded before a swap was registered are swapped without a restart.
 - CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. The option "Filter plugin windows too" filters plugin windows as well; ChaosGate's own windows stay sharp.
 - ItemIcons shows armour slot and weight (light, medium, heavy) on armour icons.
-- Plugin API levels 17 to 22: CRT post filter and presets, code caves, texture pack formats, restart alerts, ultrawide requests.
+- Plugin API levels 17 to 24: CRT post filter and presets, code caves, texture pack formats, restart alerts, ultrawide requests, HUD layout, Smooth Fields.
 
 ## Changelog
+
+### 0.8.37
+
+- Plugins can move, scale and hide parts of the game's HUD (API level 23) and turn on Smooth Fields (API level 24). Both by XeroOmega.
+- Texture packs show each row at its own art's scale.
+- Fixed a game crash when a dead key (´ ` ~ ^) is typed while a ChaosGate window has the keyboard.
+- Custom background and accent colours, from a colour grid.
+- The Classic menu theme is now called Slate.
+- Plugin settings have their own tab, and the launcher settings are grouped.
 
 ### 0.8.36
 
