@@ -33,6 +33,8 @@ struct Layout {
 
 // Readers take a snapshot pointer and use it for one call; a writer fills the next slot. A reader would have to stay
 // inside one call across seven layout changes to see a slot rewritten.
+// Off until the HUD layout hooks are tested in game; overlay.ini [hudlayout] enabled is ignored.
+constexpr bool kAvailable = false;
 constexpr uint32_t kSlots = 8;
 Layout g_layouts[kSlots];
 std::atomic<const Layout*> g_layout{&g_layouts[0]};
@@ -288,6 +290,8 @@ void Area(const Wide& w, float width, float height, float& x, float& y, float& a
 bool Enabled()
 {
     static const bool enabled = [] {
+        if (!kAvailable)
+            return false;
         const std::wstring ini = HomeDir() + L"\\overlay.ini";
         const bool on = GetPrivateProfileIntW(L"hudlayout", L"enabled", 0, ini.c_str()) == 1;
         if (on)
