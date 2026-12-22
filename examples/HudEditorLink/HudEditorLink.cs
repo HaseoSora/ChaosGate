@@ -29,7 +29,7 @@ public sealed class HudEditorLink : IDisposable
 
     public HudEditorLink(string pluginInternalName) => _plugin = pluginInternalName;
 
-    /// <summary>A window of yours, keyed "&lt;plugin&gt;/&lt;window name&gt;" in the editor (the name before any ## in Ui.Begin).</summary>
+    /// <summary>A window of yours, keyed "&lt;plugin&gt;/&lt;window name&gt;" in the editor (the exact name given to Ui.Begin, ## part included).</summary>
     public LinkedWindow Window(string windowName)
     {
         var w = new LinkedWindow(_plugin + "/" + windowName);
