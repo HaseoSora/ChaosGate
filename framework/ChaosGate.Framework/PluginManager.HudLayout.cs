@@ -11,6 +11,8 @@ public sealed partial class PluginContext
 internal static partial class PluginManager
 {
     // What the overlay read from overlay.ini at this game start, and what the next start will read.
+    // Matches kAvailable in overlay/src/hudlayout.cpp.
+    private const bool HudLayoutAvailable = false;
     private static bool _hlNow, _hlNext, _hlKnown;
     private static string? _hlError;
     private static readonly HashSet<string> HlAsked = new(StringComparer.OrdinalIgnoreCase);
@@ -21,7 +23,7 @@ internal static partial class PluginManager
     // Render thread, first frame: the overlay has already read overlay.ini for this start.
     private static void ReadHudLayoutNow()
     {
-        try { _hlNow = OverlayIni.HudLayout(OverlayIniPath); }
+        try { _hlNow = HudLayoutAvailable && OverlayIni.HudLayout(OverlayIniPath); }
         catch (Exception ex) { Host.Log("HUD layout setting not read: " + ex.Message); }
     }
 
@@ -58,7 +60,7 @@ internal static partial class PluginManager
     // Brings overlay.ini [hudlayout] enabled in line with the requests; returns whether it will be on at the next start.
     public static bool SyncHudLayout()
     {
-        var wanted = State.HudLayout.Any(CountsForUltrawide);
+        var wanted = HudLayoutAvailable && State.HudLayout.Any(CountsForUltrawide);
         try
         {
             var changed = OverlayIni.SyncHudLayout(OverlayIniPath, wanted);
