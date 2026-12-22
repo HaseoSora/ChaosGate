@@ -31,10 +31,10 @@ struct Layout {
     bool moved[kMaxGroups];
 };
 
+// Off in this release; overlay.ini [hudlayout] enabled is ignored.
+constexpr bool kAvailable = false;
 // Readers take a snapshot pointer and use it for one call; a writer fills the next slot. A reader would have to stay
 // inside one call across seven layout changes to see a slot rewritten.
-// Off until the HUD layout hooks are tested in game; overlay.ini [hudlayout] enabled is ignored.
-constexpr bool kAvailable = false;
 constexpr uint32_t kSlots = 8;
 Layout g_layouts[kSlots];
 std::atomic<const Layout*> g_layout{&g_layouts[0]};

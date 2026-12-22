@@ -82,7 +82,7 @@ void Result(bool ok)
 
 } // namespace
 
-// Off until Smooth Fields is tested in game; overlay.ini [smoothfields] enabled is ignored.
+// Off in this release; overlay.ini [smoothfields] enabled is ignored.
 constexpr bool kAvailable = false;
 
 bool Enabled()
