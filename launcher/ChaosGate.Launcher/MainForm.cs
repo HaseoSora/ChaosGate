@@ -76,6 +76,8 @@ public sealed class MainForm : Form
     private readonly ToolTip _tips = new();
     private readonly System.Windows.Forms.Timer _watch = new() { Interval = 2000 };
     private string _status = "";
+    private Rectangle _statusRect;
+    private bool _statusCut, _statusTip;
     private int _progress = -1;
     private bool _busy;
     private bool _running;
@@ -277,6 +279,64 @@ public sealed class MainForm : Form
         }
     }
 
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        var over = _statusCut && _statusRect.Contains(e.Location);
+        if (over && !_statusTip)
+        {
+            var text = Wrap(_status)!;
+            var height = TextRenderer.MeasureText(text, SystemFonts.StatusFont ?? Font).Height;
+            _tips.Show(text, this, _statusRect.Left, _statusRect.Top - height - S(12));
+            _statusTip = true;
+        }
+        else if (!over)
+            HideStatusTip();
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        HideStatusTip();
+    }
+
+    private void HideStatusTip()
+    {
+        if (!_statusTip)
+            return;
+        _tips.Hide(this);
+        _statusTip = false;
+    }
+
+    // Windows tooltips do not wrap, so a long error runs off the screen.
+    private static string? Wrap(string? text, int width = 90)
+    {
+        if (text == null)
+            return null;
+        var sb = new System.Text.StringBuilder();
+        foreach (var line in text.Split('\n'))
+        {
+            var n = 0;
+            foreach (var word in line.Split(' '))
+            {
+                if (n > 0 && n + 1 + word.Length > width)
+                {
+                    sb.Append('\n');
+                    n = 0;
+                }
+                else if (n > 0)
+                {
+                    sb.Append(' ');
+                    n++;
+                }
+                sb.Append(word);
+                n += word.Length;
+            }
+            sb.Append('\n');
+        }
+        return sb.ToString().TrimEnd('\n');
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (e.Control && e.KeyCode == Keys.Tab)
@@ -355,7 +415,7 @@ public sealed class MainForm : Form
             rows[i].Bounds = R(0, i * 34, (int)width, 30);
             rows[i].NameWidth = S(100);
             rows[i].Font = Fonts.Body;
-            rows[i].MouseEnter += (s, _) => _tips.SetToolTip((Control)s!, ((StatusRow)s!).Tip);
+            rows[i].MouseEnter += (s, _) => _tips.SetToolTip((Control)s!, Wrap(((StatusRow)s!).Tip));
             page.Controls.Add(rows[i]);
         }
         var bw = ((int)width - 24) / 4;
@@ -606,7 +666,9 @@ public sealed class MainForm : Form
         var vs = TextRenderer.MeasureText(version, Fonts.Mono);
         TextRenderer.DrawText(g, version, Fonts.Mono, new Point(w - vs.Width - S(12), h - foot + (foot - vs.Height) / 2), t.Dim);
         var statusRight = _cancelButton.Visible ? _cancelButton.Left - S(12) : w - vs.Width - S(24);
-        TextRenderer.DrawText(g, "> " + _status, Fonts.Mono, new Rectangle(S(12), h - foot, statusRight - S(12), foot),
+        _statusRect = new Rectangle(S(12), h - foot, statusRight - S(12), foot);
+        _statusCut = TextRenderer.MeasureText(g, "> " + _status, Fonts.Mono, Size.Empty, TextFormatFlags.NoPrefix).Width > _statusRect.Width;
+        TextRenderer.DrawText(g, "> " + _status, Fonts.Mono, _statusRect,
             _busy ? t.Accent2 : LauncherTheme.Mix(t.Fore, t.Dim, 0.6f),
             TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
     }
@@ -614,6 +676,7 @@ public sealed class MainForm : Form
     private void SetStatus(string text)
     {
         _status = text;
+        HideStatusTip();
         Invalidate(new Rectangle(0, ClientSize.Height - S(FooterH), ClientSize.Width, S(FooterH)));
     }
 
