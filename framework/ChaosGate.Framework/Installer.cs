@@ -665,6 +665,32 @@ internal static unsafe partial class Installer
     private const float CardCut = 8f;
     private const Shape.Cut CardCuts = Shape.Cut.TopLeft | Shape.Cut.BottomRight;
 
+    /// <summary>The changelog entries above the installed version; the whole text when no line starts with a version.</summary>
+    internal static string NewChanges(string changelog, string installed)
+    {
+        var kept = new List<string>();
+        var (found, keep) = (false, false);
+        foreach (var raw in changelog.Split('\n'))
+        {
+            var line = raw.Trim();
+            var colon = line.IndexOf(':');
+            if (colon > 0 && PluginSignature.ValidVersion(line[..colon]))
+                (found, keep) = (true, SignedLists.CompareVersions(line[..colon], installed) > 0);
+            if (keep && line.Length > 0)
+                kept.Add(line);
+        }
+        return found && kept.Count > 0 ? string.Join("\n", kept) : changelog;
+    }
+
+    private static void ChangesTooltip(string text)
+    {
+        Ui.SetNextWindowSize(new Vector2(Math.Min(Ui.CalcTextSize(text).X + 24 * Z, 560 * Z), 0));
+        if (!Ui.BeginTooltip())
+            return;
+        Ui.TextWrapped(text);
+        Ui.EndTooltip();
+    }
+
     private static void Card(PluginEntry e)
     {
         var m = e.Display;
@@ -784,7 +810,7 @@ internal static unsafe partial class Installer
                 if (Ui.PrimaryButton("Update"))
                     PluginManager.InstallOffer(e, false);
                 if (Ui.IsItemHovered() && e.Offer is { Changelog.Length: > 0 } offer)
-                    Ui.SetTooltip($"Version {offer.Version}: {offer.Changelog}");
+                    ChangesTooltip(NewChanges(offer.Changelog, e.Display.Version));
             }
             var replacing = PluginManager.IsReplacing(e);
             if (e.NameConflict && !e.Busy)
