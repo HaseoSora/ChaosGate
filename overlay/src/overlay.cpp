@@ -393,6 +393,9 @@ void PostHeldFocusLoss()
     PostMessageW(g_hwnd, WM_KILLFOCUS, 0, kReplayTag);
 }
 
+// winit 0.30 panics on a dead-key message whose key press it never got. Window thread only.
+bool g_keyDownForwarded = false;
+
 LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     WNDPROC orig = g_origProc;
@@ -405,6 +408,11 @@ LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (t_inFrame || g_disabled)
         return CallWindowProcW(orig, h, m, w, l);
 
+    const bool keyDown = m == WM_KEYDOWN || m == WM_SYSKEYDOWN;
+    const bool deadChar = m == WM_DEADCHAR || m == WM_SYSDEADCHAR;
+    const bool keyDownForwarded = g_keyDownForwarded;
+    if (keyDown || deadChar)
+        g_keyDownForwarded = false;
     if (m == WM_KEYDOWN && w != g_toggleKey)
         g_userTyped = true;
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && w == g_toggleKey) {
@@ -446,6 +454,10 @@ LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (block)
         return m == WM_INPUT ? DefWindowProcW(h, m, w, l) : 0;
+    if (deadChar && !keyDownForwarded)
+        return 0;
+    if (keyDown)
+        g_keyDownForwarded = true;
     // HUD layout first takes a moved group back to where the HUD put it, then ultrawide takes chat to the game's place.
     LPARAM moveTo = 0, wideTo = 0;
     bool routed = hudlayout::RouteMouse(h, m, w, l, moveTo);
