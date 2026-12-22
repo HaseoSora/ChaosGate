@@ -11,6 +11,8 @@ public sealed partial class PluginContext
 internal static partial class PluginManager
 {
     // What the overlay read from overlay.ini at this game start, and what the next start will read.
+    // Matches kAvailable in overlay/src/smoothfields.cpp.
+    private const bool SmoothFieldsAvailable = false;
     private static bool _sfNow, _sfNext, _sfKnown;
     private static string? _sfError;
     private static readonly HashSet<string> SfAsked = new(StringComparer.OrdinalIgnoreCase);
@@ -21,7 +23,7 @@ internal static partial class PluginManager
     // Render thread, first frame: the overlay has already read overlay.ini for this start.
     private static void ReadSmoothFieldsNow()
     {
-        try { _sfNow = OverlayIni.SmoothFields(OverlayIniPath); }
+        try { _sfNow = SmoothFieldsAvailable && OverlayIni.SmoothFields(OverlayIniPath); }
         catch (Exception ex) { Host.Log("smooth fields setting not read: " + ex.Message); }
     }
 
@@ -58,7 +60,7 @@ internal static partial class PluginManager
     // Brings overlay.ini [smoothfields] enabled in line with the requests; returns whether it will be on at the next start.
     public static bool SyncSmoothFields()
     {
-        var wanted = State.SmoothFields.Any(CountsForUltrawide);
+        var wanted = SmoothFieldsAvailable && State.SmoothFields.Any(CountsForUltrawide);
         try
         {
             var changed = OverlayIni.SyncSmoothFields(OverlayIniPath, wanted);

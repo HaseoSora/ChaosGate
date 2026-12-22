@@ -82,9 +82,14 @@ void Result(bool ok)
 
 } // namespace
 
+// Off until Smooth Fields is tested in game; overlay.ini [smoothfields] enabled is ignored.
+constexpr bool kAvailable = false;
+
 bool Enabled()
 {
     static const bool enabled = [] {
+        if (!kAvailable)
+            return false;
         const std::wstring ini = HomeDir() + L"\\overlay.ini";
         const bool on = GetPrivateProfileIntW(L"smoothfields", L"enabled", 0, ini.c_str()) == 1;
         if (on)
