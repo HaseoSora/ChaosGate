@@ -36,6 +36,10 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ## Changelog
 
+### 0.8.37.1
+
+- Hovering a plugin's Update button shows only what changed since your version.
+
 ### 0.8.37
 
 - Plugins can move, scale and hide other plugins' windows (API level 23, by XeroOmega). Moving the game's own HUD and Smooth Fields (API level 24) come in a later update.
