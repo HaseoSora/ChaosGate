@@ -38,7 +38,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ### 0.8.37
 
-- Plugins can move, scale and hide other plugins' windows (API level 23) and turn on Smooth Fields (API level 24). Both by XeroOmega. Moving the game's own HUD comes in a later update.
+- Plugins can move, scale and hide other plugins' windows (API level 23, by XeroOmega). Moving the game's own HUD and Smooth Fields (API level 24) come in a later update.
 - Texture packs show each row at its own art's scale.
 - Fixed a game crash when a dead key (´ ` ~ ^) is typed while a ChaosGate window has the keyboard.
 - Custom background and accent colours, from a colour grid.
