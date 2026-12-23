@@ -553,8 +553,7 @@ internal static partial class PluginManager
             if (e.Loaded || e.Installed == null || !IsEnabled(e) || IsInstalling(e.InternalName)
                 || !Entries.TryGetValue(e.InternalName, out var cur) || cur != e)
             {
-                if (!e.Loaded)
-                    DiscardPrepared(e);
+                DiscardPrepared(e);
                 s.Skipped++;
                 continue;
             }
