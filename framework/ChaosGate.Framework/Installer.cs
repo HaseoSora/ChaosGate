@@ -584,7 +584,7 @@ internal static unsafe partial class Installer
         foreach (var e in PluginManager.Entries.Values)
         {
             var state = (e.Installed != null ? 1 : 0) | (e.Error != null ? 2 : 0) | (PluginManager.HoldOf(e) != null ? 4 : 0)
-                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.StartPending(e) ? 32 : 0)
+                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.LoadPending(e) ? 32 : 0)
                         | (e.RestartText != null ? 64 : 0);
             var display = e.Display;
             if (n == _cardsState.Length)
@@ -646,7 +646,7 @@ internal static unsafe partial class Installer
     }
 
     private static int StatusRank(PluginEntry e) =>
-        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable || e.RestartText != null ? 1 : e.Loaded || PluginManager.StartPending(e) ? 2 : e.Installed != null ? 3 : 4;
+        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable || e.RestartText != null ? 1 : e.Loaded || PluginManager.LoadPending(e) ? 2 : e.Installed != null ? 3 : 4;
 
     private static (string Text, Vector4 Color) Status(PluginEntry e) =>
         e.Error != null ? ("ERROR", T.Bad)
@@ -657,7 +657,7 @@ internal static unsafe partial class Installer
         : e.RestartText != null ? ("RESTART", T.Warn)
         : e.UpdateAvailable ? ("UPDATE", T.Warn)
         : e.Loaded ? ("ACTIVE", T.Good)
-        : PluginManager.StartPending(e) ? ("LOADING", T.Accent2)
+        : PluginManager.LoadPending(e) ? ("LOADING", T.Accent2)
         : e.Installed != null ? ("OFF", T.TextDim)
         : e.Offer == null && e.Remote is { Verified: false } ? ("REFUSED", T.Bad)
         : ("AVAILABLE", T.Accent);
@@ -788,7 +788,7 @@ internal static unsafe partial class Installer
                 if (PluginManager.Accepts(e.Installed.ApiLevel))
                 {
                     if (Ui.Button("Retry"))
-                        PluginManager.Load(e);
+                        PluginManager.LoadSoon(e);
                     Ui.SameLine();
                 }
                 if (Ui.Button("Turn off"))
@@ -1329,12 +1329,8 @@ internal static unsafe partial class Installer
         }
         if (Ui.Button("Reload all"))
         {
-            foreach (var e in PluginManager.Entries.Values.Where(x => x.Loaded).ToList())
-            {
-                PluginManager.Unload(e);
-                PluginManager.Load(e);
-            }
-            Notifications.Add("Plugins reloaded", $"{PluginManager.Active.Length} active");
+            var count = PluginManager.ReloadAll();
+            Notifications.Add("Reloading plugins", $"{count} active");
         }
         Ui.SameLine();
         if (Ui.Button("Open plugin folder"))

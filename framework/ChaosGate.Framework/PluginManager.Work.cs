@@ -28,6 +28,7 @@ internal static partial class PluginManager
         public string SourceHash = "", TreeStamp = "", Tree = "";
         public string? Error;
         public bool TreeMismatch;
+        public PreparedLoad? Prepared;
     }
 
     private static readonly Dictionary<string, CopyJob> Copies = new(StringComparer.OrdinalIgnoreCase);
@@ -160,6 +161,10 @@ internal static partial class PluginManager
         {
             AutoUpdate(e);
         }
+        else if (Preparing.Exists(p => p.Entry == e))
+        {
+            // FinishPrepared compares the files again.
+        }
         else if (e.Loaded && State.HotReload && e.Installed != null && Hash(e.Installed) is { Length: > 0 } h && h != e.LoadedHash)
         {
             if (ReloadHeld(e))
@@ -215,10 +220,34 @@ internal static partial class PluginManager
     // Tree stamps the render thread read during one ApplyScan, so a folder is listed once per scan.
     private static Dictionary<string, string>? _scanStamps;
 
-    private static readonly List<(PluginEntry Entry, Task<PreparedLoad> Task)> Preparing = new();
+    private static readonly List<(PluginEntry Entry, Task<PreparedLoad> Task, bool HotReload)> Preparing = new();
 
-    // Hot reload and retry read the new assembly on a worker; a loaded old copy keeps running until it is ready.
-    private static void StartPrepare(PluginEntry e, string hash)
+    /// <summary>Render thread. Loads a switched-on plugin once a worker has read and compiled it.</summary>
+    public static void LoadSoon(PluginEntry e)
+    {
+        if (e.Loaded || e.Installed is not { } m || StartPending(e))
+            return;
+        if (e.Prepared != null)
+            Load(e);
+        else if (!Preparing.Exists(p => p.Entry == e))
+        {
+            e.Error = null;
+            StartPrepare(e, Hash(m), hotReload: false);
+        }
+    }
+
+    /// <summary>Render thread. Each loaded plugin keeps running until its new copy is ready.</summary>
+    public static int ReloadAll()
+    {
+        var loaded = Active;
+        foreach (var e in loaded)
+            if (e.Installed != null && !Preparing.Exists(p => p.Entry == e))
+                StartPrepare(e, Hash(e.Installed), hotReload: false);
+        return loaded.Length;
+    }
+
+    // A loaded old copy keeps running until the new one is ready.
+    private static void StartPrepare(PluginEntry e, string hash, bool hotReload = true)
     {
         var m = e.Installed!;
         if (!Accepts(m.ApiLevel) || HoldOf(e) != null)
@@ -228,29 +257,37 @@ internal static partial class PluginManager
             Load(e);
             return;
         }
-        Preparing.Add((e, Task.Run(() => Prepare(m, hash))));
+        Preparing.Add((e, PluginWarmup.Run(() => Prepare(m, hash)), hotReload));
     }
 
-    // A result whose manifest was replaced by a later scan is dropped; that scan started its own round.
+    // At most one load per frame.
     private static void FinishPrepared()
     {
         for (var i = 0; i < Preparing.Count; i++)
         {
-            var (e, task) = Preparing[i];
+            var (e, task, hotReload) = Preparing[i];
             if (!task.IsCompleted)
                 continue;
             Preparing.RemoveAt(i--);
             var p = task.Result;
-            if (!ReferenceEquals(e.Installed, p.Manifest) || !State.HotReload || !Entries.TryGetValue(e.InternalName, out var cur) || cur != e
+            if (e.Installed == null || hotReload && !State.HotReload || !Entries.TryGetValue(e.InternalName, out var cur) || cur != e
                 || Copies.ContainsKey(e.InternalName) || (!e.Loaded && !IsEnabled(e)))
             {
                 p.Discard();
                 continue;
             }
+            if (!Adopt(p, e.Installed))
+            {
+                // The files changed meanwhile.
+                p.Discard();
+                StartPrepare(e, Hash(e.Installed), hotReload);
+                return;
+            }
             Unload(e);
             DiscardPrepared(e);
             e.Prepared = p;
             Load(e);
+            return;
         }
     }
 
@@ -328,6 +365,12 @@ internal static partial class PluginManager
                 j.Error = "the plugin files changed while they were copied";
             else if (j.SettingsAside && SettingsCleanup.AsideNow(j.Name, out _, () => j.Cancelled) is { } why)
                 j.Error = why;
+            // Before the files are swapped, so an update leaves no gap. Compiling runs none of the plugin's code.
+            if (!j.TreeMismatch && j.Error == null && !j.Cancelled && PluginManifest.Read(j.Staging) is { } m && Accepts(m.ApiLevel))
+            {
+                m.Directory = j.Target;
+                j.Prepared = Prepare(m, j.Tree, j.Staging);
+            }
         }
         catch (Exception ex)
         {
@@ -408,8 +451,8 @@ internal static partial class PluginManager
                 Host.Log($"{j.Name} {j.Version}: not installed from {j.Third.RepoUrl}: {refused}");
                 e.InstallError = "Not installed: " + refused + ".";
                 Notifications.Add("Plugin not installed", $"{e.Display.Name} {j.Version}: {refused}", NotifyKind.Error);
-                if (e.Installed != null && !e.Loaded && IsEnabled(e))
-                    Load(e);
+                if (e.Installed != null && IsEnabled(e))
+                    LoadSoon(e);
                 j.Done?.Invoke(e, false);
                 return;
             }
@@ -428,8 +471,8 @@ internal static partial class PluginManager
                     Host.Log($"{j.Name}: {e.InstallError}");
                 }
                 // The copy never touched the installed folder; a switched-on plugin keeps or gets its current version.
-                if (e.Installed != null && !e.Loaded && IsEnabled(e))
-                    Load(e);
+                if (e.Installed != null && IsEnabled(e))
+                    LoadSoon(e);
                 j.Done?.Invoke(e, false);
                 return;
             }
@@ -496,12 +539,21 @@ internal static partial class PluginManager
             var cur = Entries.TryGetValue(j.Name, out var now) ? now : e;
             if (j.TrackSource)
                 cur.TriedAvailableHash = j.SourceHash;
+            if (ok)
+            {
+                DiscardPrepared(cur);
+                (cur.Prepared, j.Prepared) = (j.Prepared, null);
+            }
             if (cur.Installed != null && (wasLoaded || IsEnabled(cur)))
                 Load(cur);
+            // Done may switch the plugin on.
             j.Done?.Invoke(cur, ok);
+            if (!cur.LoadAfterRetire)
+                DiscardPrepared(cur);
         }
         finally
         {
+            j.Prepared?.Discard();
             Discard(j.Name, ok ? null : j.Staging, oldDir, j.Cleanup);
         }
     }
