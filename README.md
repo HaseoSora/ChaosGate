@@ -37,6 +37,16 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ## Changelog
 
+### 0.8.38
+
+- Menu windows can leave the game window on DX12 too.
+- The Updates page lists recently updated plugins.
+- What's new stays on the launcher's Updates tab, with the notes of earlier versions.
+- Shorter freezes when plugins load or update.
+- Fixed the overlay missing on some DX12 starts, or turning off when the game re-creates its window.
+- A damaged settings file is replaced by its last good copy.
+- Starts on more Wine and Proton builds.
+
 ### 0.8.37.1
 
 - Hovering a plugin's Update button shows only what changed since your version.
