@@ -17,6 +17,8 @@ public sealed class GateEmblem : Control
         get => _mode;
         set
         {
+            if (_mode == value)
+                return;
             _mode = value;
             SyncTimer();
             Invalidate();
@@ -103,9 +105,32 @@ public sealed class GateEmblem : Control
             };
             g.FillEllipse(brush, c.X - s * 0.5f, c.Y - s * 0.5f, s, s);
         }
-        if (Mark(s < 96f) is not { } bmp)
+        var at = Rectangle.Round(r);
+        if (Tinted(at.Size, lit ? t.Accent : t.Dim, s < 96f) is not { } mark)
             return;
-        var col = lit ? t.Accent : t.Dim;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.DrawImage(mark, at, 0, 0, mark.Width, mark.Height, GraphicsUnit.Pixel);
+    }
+
+    private static readonly Dictionary<(Size, int), Bitmap> Marks = new();
+
+    // Scaling and tinting the mark costs far more than drawing it, and neither changes between frames.
+    private static Bitmap? Tinted(Size size, Color col, bool small)
+    {
+        if (size.Width <= 0 || size.Height <= 0 || Mark(small) is not { } bmp)
+            return null;
+        if (Marks.TryGetValue((size, col.ToArgb()), out var ready))
+            return ready;
+        if (Marks.Count >= 8)
+        {
+            foreach (var old in Marks.Values)
+                old.Dispose();
+            Marks.Clear();
+        }
+        var made = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+        using var g = Graphics.FromImage(made);
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
         // The mask is white; scale RGB to the theme colour and keep its alpha.
         using var attrs = new ImageAttributes();
         attrs.SetColorMatrix(new ColorMatrix(new[]
@@ -116,6 +141,7 @@ public sealed class GateEmblem : Control
             new[] { 0f, 0f, 0f, 1f, 0f },
             new[] { 0f, 0f, 0f, 0f, 1f },
         }));
-        g.DrawImage(bmp, Rectangle.Round(r), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, attrs);
+        g.DrawImage(bmp, new Rectangle(Point.Empty, size), 0, 0, bmp.Width, bmp.Height, GraphicsUnit.Pixel, attrs);
+        return Marks[(size, col.ToArgb())] = made;
     }
 }

@@ -1189,7 +1189,6 @@ public sealed class MainForm : Form
         if (exited)
             OnGameExited();
         UpdateAnimation();
-        _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : _install.HasOfficialLauncher ? GateMode.Idle : GateMode.Offline;
         SetButtons();
     }
 
