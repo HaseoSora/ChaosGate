@@ -1,3 +1,4 @@
 LIBRARY chaosgate_overlay.dll
 EXPORTS
     vkNegotiateLoaderLayerInterfaceVersion
+    CgToonSet

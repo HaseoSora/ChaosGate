@@ -68,7 +68,8 @@ size_t Count(std::string_view text, std::string_view part)
     return n;
 }
 
-// Drops // comments and leading blanks, which makes the room the outlines need. WGSL has no string literals.
+} // namespace
+
 std::string Compact(std::string_view text)
 {
     std::string out;
@@ -87,8 +88,6 @@ std::string Compact(std::string_view text)
     }
     return out;
 }
-
-} // namespace
 
 bool Rewrite(char* text, size_t size, std::string& why)
 {
@@ -136,6 +135,8 @@ namespace {
 // Where client 0.1.825a keeps the text; anywhere else costs a scan of the read-only data.
 constexpr uint32_t kHintRva = 0x376C020;
 
+} // namespace
+
 bool ReadOnlyData(char*& data, size_t& size, char*& image)
 {
     image = reinterpret_cast<char*>(GetModuleHandleW(nullptr));
@@ -151,8 +152,6 @@ bool ReadOnlyData(char*& data, size_t& size, char*& image)
     }
     return false;
 }
-
-} // namespace
 
 void EditShader()
 {

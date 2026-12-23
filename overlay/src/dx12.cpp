@@ -2,6 +2,7 @@
 #include "shaderpatch.h"
 #include "hudlayout.h"
 #include "ink.h"
+#include "toon.h"
 #include "ultrawide.h"
 
 #include <d3dcompiler.h>
@@ -1767,8 +1768,10 @@ DWORD WINAPI InitThread(void*)
 {
     // The dummy device can take long under Proton or D3DMetal; the loader keeps waiting once this is set.
     SignalLoader(L"Started");
-    if (!LayerRequested())
+    if (!LayerRequested()) {
         ink::EditShader();
+        toon::Install();
+    }
     LogEnvironment();
     Log(g_byRequest ? "dx12: started by the ChaosGate DX12 loader" : "dx12: started by CHAOSGATE_RENDERER=dx12");
     if (LayerRequested()) {

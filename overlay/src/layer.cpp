@@ -23,6 +23,7 @@
 #include "shaderpatch.h"
 #include "hudlayout.h"
 #include "ink.h"
+#include "toon.h"
 #include "ultrawide.h"
 
 namespace {
@@ -163,6 +164,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateInstance(const VkInstanceCreateInfo* ci,
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
 
     cg::ink::EditShader();
+    cg::toon::Install();
     auto create = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
     if (!create)
         return VK_ERROR_INITIALIZATION_FAILED;

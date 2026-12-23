@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 // Outlines from scene depth, added to the client's present shader. The client compiles that shader from WGSL text in its
 // own image, so one edit before the renderer starts serves Vulkan and DX12. The strength and shape arrive in
@@ -15,5 +16,11 @@ bool Rewrite(char* text, size_t size, std::string& why);
 
 // Finds the present shader in a block of memory. Null when it is missing or its end is not found.
 char* Find(char* data, size_t size, size_t& length);
+
+// Drops // comments and leading blanks, which makes the room an edit needs. WGSL has no string literals.
+std::string Compact(std::string_view text);
+
+// The client's .rdata, where its shader texts are.
+bool ReadOnlyData(char*& data, size_t& size, char*& image);
 
 } // namespace cg::ink
