@@ -16,6 +16,7 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        WineIcu.Apply();
         // Portable data lives in <exe folder>\data, which in the game's folder is the game's own Data folder.
         if (InstallLocator.IsGameFolder(AppContext.BaseDirectory))
         {
