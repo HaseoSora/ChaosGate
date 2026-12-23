@@ -1028,7 +1028,7 @@ public sealed class MainForm : Form
     private async void ProbeServerIfDue()
     {
         var endpoint = _install.Endpoint;
-        if (_serverProbing || endpoint.Length == 0 || WindowState == FormWindowState.Minimized)
+        if (_serverProbing || _running || endpoint.Length == 0 || WindowState == FormWindowState.Minimized)
             return;
         var same = _serverProbed.Equals(endpoint, StringComparison.OrdinalIgnoreCase);
         if (same && DateTime.UtcNow - _serverProbeAt < TimeSpan.FromSeconds(ServerProbeSeconds))
@@ -1039,9 +1039,9 @@ public sealed class MainForm : Form
             var up = await ServerProbe.ReachableAsync(endpoint);
             if (IsDisposed)
                 return;
-            if (up == null)
+            if (up == null && !same)
                 Program.Log("server probe: endpoint not in host:port form");
-            else if (up != _serverUp || !same)
+            else if (up != null && (up != _serverUp || !same))
                 Program.Log("server probe: " + (up == true ? "reachable" : "offline"));
             _serverUp = up;
             _serverProbed = endpoint;
@@ -1753,7 +1753,14 @@ public sealed class MainForm : Form
             SetStatus("Folder not found: " + path);
             return;
         }
-        Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = false })?.Dispose();
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = false })?.Dispose();
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            SetStatus("Could not open the folder: " + ex.Message);
+        }
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
