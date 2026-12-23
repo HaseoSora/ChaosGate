@@ -38,7 +38,7 @@ template <typename T> void* Key(T handle) { return *reinterpret_cast<void**>(han
     X(CreateImageView) X(DestroyImageView) X(CreateFramebuffer) X(DestroyFramebuffer) \
     X(CreateRenderPass) X(DestroyRenderPass) X(CreateCommandPool) X(DestroyCommandPool) \
     X(AllocateCommandBuffers) X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdSetViewport) X(CmdSetScissor) X(CreateShaderModule) \
+    X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdDraw) X(CmdSetViewport) X(CmdSetScissor) X(CreateShaderModule) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) X(QueueWaitIdle)
 
 #define CG_DECLARE(name) PFN_vk##name name = nullptr;
@@ -812,11 +812,40 @@ bool IsHudViewport(const VkViewport& v)
            v.y == (v.width / 512) * 448 && v.height == -v.y && v.minDepth == 0 && v.maxDepth == 1;
 }
 
+// The shared full HUD batch contains both fixed panel quads and a world cursor.
+// Use disjoint source rectangles, translating only the top-left panel region.
+#include "interaction_split.h"
+struct ActivePanel { VkCommandBuffer cmd; PanelSplit split; };
+thread_local ActivePanel panel{};
+static void ClearPanel(VkCommandBuffer cmd) {
+    if(panel.cmd==cmd) panel.cmd=nullptr;
+}
+VKAPI_ATTR void VKAPI_CALL CG_CmdDraw(VkCommandBuffer cmd,uint32_t count,uint32_t instances,uint32_t first,uint32_t start){
+    auto* d=RecordDevice(Key(cmd));
+    if(!d) return;
+    auto draw=[&]{ d->CmdDraw(cmd,count,instances,first,start); };
+    if(panel.cmd!=cmd || count!=6 || instances!=1) {draw();return;}
+    auto& p=panel.split;
+    auto clip=[&](uint32_t x,uint32_t y,uint32_t w,uint32_t h){
+        VkRect2D rect{{int32_t(x),int32_t(y)},{w,h}};
+        d->CmdSetScissor(cmd,0,1,&rect);
+    };
+    VkViewport v{0,float(p.h),float(p.w),-float(p.h),0,1};
+    d->CmdSetViewport(cmd,0,1,&v);
+    clip(p.cut,0,p.w-p.cut,p.top); draw();
+    clip(0,p.top,p.w,p.h-p.top); draw();
+    v.x=p.shift;
+    d->CmdSetViewport(cmd,0,1,&v);
+    clip(0,0,p.edge,p.top); draw();
+    clip(0,0,p.w,p.h);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL CG_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info)
 {
     DeviceData* d = RecordDevice(Key(cmd));
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
+    ClearPanel(cmd);
     cg::ultrawide::HudReset(cmd);
     cg::hudlayout::Reset(cmd);
     const auto next = d->nextBegin.load(std::memory_order_relaxed);
@@ -828,6 +857,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_EndCommandBuffer(VkCommandBuffer cmd)
     DeviceData* d = RecordDevice(Key(cmd));
     if (!d)
         return VK_ERROR_INITIALIZATION_FAILED;
+    ClearPanel(cmd);
     cg::ultrawide::HudReset(cmd);
     cg::hudlayout::Reset(cmd);
     const auto next = d->nextEnd.load(std::memory_order_relaxed);
@@ -837,6 +867,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_EndCommandBuffer(VkCommandBuffer cmd)
 VKAPI_ATTR void VKAPI_CALL CG_CmdSetViewport(VkCommandBuffer cmd, uint32_t first, uint32_t count,
                                             const VkViewport* viewports)
 {
+    ClearPanel(cmd);
     DeviceData* d = RecordDevice(Key(cmd));
     if (!d)
         return;
@@ -865,6 +896,7 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetViewport(VkCommandBuffer cmd, uint32_t first
 
 VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkRect2D* rects)
 {
+    ClearPanel(cmd);
     DeviceData* d = RecordDevice(Key(cmd));
     if (!d)
         return;
@@ -914,6 +946,10 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first,
         const VkRect2D rect{{moved.left, moved.top}, {uint32_t(moved.right - moved.left), uint32_t(moved.bottom - moved.top)}};
         d->CmdSetScissor(cmd, 0, 1, &rect);
         return;
+    }
+    if(hud.setViewport && !hud.remap && hud.viewportX<0 && !moved.setViewport &&
+       left==0 && top==0 && right==512*hud.scale && bottom==448*hud.scale) {
+        panel={cmd,MakePanelSplit(hud.scale,hud.viewportX)};
     }
     if (hud.remap) {
         VkRect2D rect = *rects;
@@ -966,6 +1002,7 @@ PFN_vkVoidFunction DeviceHook(const char* name)
             cg::hudlayout::HooksInstalled();
         CG_HOOK(BeginCommandBuffer)
         CG_HOOK(EndCommandBuffer)
+        if(cg::ultrawide::Enabled()) { CG_HOOK(CmdDraw) }
         CG_HOOK(CmdSetViewport)
         CG_HOOK(CmdSetScissor)
     }
