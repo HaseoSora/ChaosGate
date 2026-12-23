@@ -198,6 +198,31 @@ ImFont* AddFont(ImGuiIO& io, const char* file, float size)
     return io.Fonts->AddFontFromFileTTF(path.c_str(), size);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+const unsigned char kSelawik[] = {
+#embed "selawik/selawk.ttf"
+};
+#pragma clang diagnostic pop
+
+// Selawik has Segoe UI's letter widths; the scale and offset give it Segoe UI's line height (2210 + 514 units) too.
+ImFont* AddSegoeStandIn(ImGuiIO& io, float size)
+{
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = false;
+    cfg.ExtraSizeScale = (2027.0f + 431.0f) / (2210.0f + 514.0f);
+    cfg.GlyphOffset.y = size * (2210.0f - 2027.0f) / (2210.0f + 514.0f);
+    return io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kSelawik), (int)sizeof(kSelawik), size, &cfg);
+}
+
+// Columns padded with spaces need a font with equal widths.
+ImFont* AddMonoStandIn(ImGuiIO& io, float size)
+{
+    ImFontConfig cfg;
+    cfg.SizePixels = size;
+    return io.Fonts->AddFontDefaultVector(&cfg);
+}
+
 bool IsSrgb(VkFormat f)
 {
     return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
@@ -495,9 +520,11 @@ void CreateContextOnce()
     style.Colors[ImGuiCol_WindowBg].w = 0.88f;
     g_fonts[0] = AddFont(io, "segoeui.ttf", 17.0f);
     if (!g_fonts[0])
-        g_fonts[0] = io.Fonts->AddFontDefault();
+        g_fonts[0] = AddSegoeStandIn(io, 17.0f);
     g_fonts[1] = AddFont(io, "bahnschrift.ttf", 17.0f);
     g_fonts[2] = AddFont(io, "consola.ttf", 15.0f);
+    if (!g_fonts[2])
+        g_fonts[2] = AddMonoStandIn(io, 15.0f);
     g_context = true;
     host::Start();
     Log("ImGui %s context created; toggle key 0x%02X; outside windows %s; client %s %s", IMGUI_VERSION, g_toggleKey, g_viewports ? "on" : "off", g_clientPath.c_str(),

@@ -14,7 +14,7 @@ mkdir -p "$OUT/obj"
 DEFS=(-DIMGUI_USER_CONFIG='"cg_imconfig.h"' -DIMGUI_IMPL_VULKAN_NO_PROTOTYPES -DVK_NO_PROTOTYPES -DVK_USE_PLATFORM_WIN32_KHR
       -DIMGUI_IMPL_WIN32_DISABLE_GAMEPAD -DNOMINMAX -DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -DNDEBUG
       -DWIDL_EXPLICIT_AGGREGATE_RETURNS)
-INCS=(-I"$HERE/src" -I"$TP/imgui" -I"$TP/imgui/backends" -I"$TP/Vulkan-Headers/include" -I"$TP/librashader/include")
+INCS=(-I"$HERE/src" --embed-dir="$TP" -I"$TP/imgui" -I"$TP/imgui/backends" -I"$TP/Vulkan-Headers/include" -I"$TP/librashader/include")
 FLAGS=(-ffile-prefix-map="$HERE/.."=/chaosgate -std=c++20 -O2 -g0 -Wall -Wno-unused-function -ffunction-sections -fdata-sections)
 
 SRCS=("$HERE/src/layer.cpp" "$HERE/src/overlay.cpp" "$HERE/src/log.cpp" "$HERE/src/login.cpp" "$HERE/src/api.cpp" "$HERE/src/clipboard.cpp" "$HERE/src/host.cpp" "$HERE/src/memory.cpp" "$HERE/src/roottrap.cpp" "$HERE/src/codewrite.cpp" "$HERE/src/graphics.cpp" "$HERE/src/crt.cpp" "$HERE/src/post.cpp" "$HERE/src/post_preset.cpp" "$HERE/src/post_vk.cpp" "$HERE/src/post_dx12.cpp" "$HERE/src/textures.cpp" "$HERE/src/texswap.cpp" "$HERE/src/texswap_core.cpp" "$HERE/src/texswap_pack.cpp" "$HERE/src/texswap_dx12.cpp" "$HERE/src/textpage.cpp" "$HERE/src/safemem.cpp" "$HERE/src/rawmem.cpp"
