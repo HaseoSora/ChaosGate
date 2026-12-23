@@ -67,6 +67,7 @@ public sealed class MainForm : Form
     private readonly GateCheck _updateCheckBox = new() { Text = "Check at startup" };
     private readonly GateCheck _updateBetaBox = new() { Text = "Offer testing versions" };
     private AppRelease? _offer;
+    private AppRelease? _runningRelease;
     private bool _checking;
     private bool _restarting;
     private bool _moving;
@@ -1382,11 +1383,14 @@ public sealed class MainForm : Form
             SetButtons();
             return;
         }
-        _applyUpdateButton.Visible = _updateNotesButton.Visible = _offer != null;
+        _applyUpdateButton.Visible = _offer != null;
+        _runningRelease ??= _updater.InstalledRelease();
         var back = _offer == null && _updater.Enabled && _updater.HasPrevious ? _updater.LoadState().Previous : "";
         _goBackButton.Visible = back.Length > 0;
         _goBackButton.Text = "Go back to " + back;
-        PlaceUpdateToggles(_offer != null || back.Length > 0);
+        _updateNotesButton.Visible = (_offer ?? _runningRelease) != null;
+        _updateNotesButton.Left = S(_offer != null ? 158 : back.Length > 0 ? 208 : 0);
+        PlaceUpdateToggles(_updateNotesButton.Visible || back.Length > 0);
         if (text != null)
             _updateLabel.Text = text;
         else if (_offer != null)
@@ -1425,6 +1429,8 @@ public sealed class MainForm : Form
             await CheckUpdateAsync(startup);
             return true;
         }
+        if (r.Kind == CheckKind.UpToDate && r.Release is { } release && _updater.IsRunning(release))
+            _runningRelease = release;
         r = AppUpdater.ForSetting(r, _settings.UpdateBeta);
         _offer = r.Kind == CheckKind.Available ? r.Release : null;
         switch (r.Kind)
@@ -1450,9 +1456,10 @@ public sealed class MainForm : Form
 
     private void ShowUpdateNotes()
     {
-        if (_offer == null)
+        if ((_offer ?? _runningRelease) is not { } release)
             return;
-        using var dlg = new NotesForm($"ChaosGate {_offer.Version}{(AppReleases.IsBeta(_offer) ? " (testing version)" : "")}\n\n{(_offer.Notes.Length > 0 ? _offer.Notes : "No notes.")}") { Text = "What's new" };
+        var notes = AppReleases.NotesText(release, _offer != null ? LauncherUpdate.Version : null);
+        using var dlg = new NotesForm(notes.Length > 0 ? notes : "No notes.") { Text = "What's new" };
         dlg.ShowDialog(this);
     }
 
