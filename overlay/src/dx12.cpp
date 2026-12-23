@@ -626,6 +626,18 @@ bool ReadSwapchain(IDXGISwapChain* sc, DXGI_SWAP_CHAIN_DESC1* d, HWND* hwnd)
     return ok;
 }
 
+// No Mac has shown yet that D3DMetal can make a second swapchain inside the game's Present without hanging it.
+bool OutsideAllowed()
+{
+    static const bool allowed = [] {
+        if (HostSysname() != "Darwin" || GetPrivateProfileIntW(L"overlay", L"multi_viewport_mac", 0, (HomeDir() + L"\\overlay.ini").c_str()) == 1)
+            return true;
+        Log("dx12: windows outside the game stay off on Mac; multi_viewport_mac=1 under [overlay] in overlay.ini turns them on");
+        return false;
+    }();
+    return allowed;
+}
+
 // Overlay render locks held.
 bool EnsureBackend(DXGI_FORMAT fmt)
 {
@@ -774,7 +786,7 @@ struct Renderer final : overlay::Dx12Renderer {
         }
         return EnsureBackend(g_desc.Format);
     }
-    bool Outside() override { return outside::Usable(g_gpu.backendFormat); }
+    bool Outside() override { return OutsideAllowed() && outside::Usable(g_gpu.backendFormat); }
     void BeforeBuild() override
     {
 #ifdef CG_TEST
