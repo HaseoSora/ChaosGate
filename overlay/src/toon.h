@@ -2,10 +2,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Cel shading for models. The client lights each vertex on the CPU and sends only the colour; the caves here send the light
 // and view angles instead, and an edit of the client's scene shader draws the bands per pixel. Off until a plugin calls
-// CgToonSet.
+// CgToonStyle.
 namespace cg::toon {
 
 // Edits the scene shader and hooks the model converter. Call before the client makes its shaders; later calls do nothing.
@@ -22,18 +23,37 @@ struct Lights {
 };
 static_assert(sizeof(Lights) == 0x54);
 
+// Set by the plugin (CgToonStyle); all 0 to 1 unless said otherwise.
+struct Style {
+    uint32_t cel, line;  // the line needs cel on
+    float shadow;    // how much darker the shadow side is
+    float deep;      // how much darker again the side turned fully away is
+    float soft;      // width of the edge between them
+    float rich;      // shadows take more of the texture's own colour
+    float edge;      // -1 to 1: where the shadow starts
+    float highlight;
+    float rim;
+    float width;     // line width in screen pixels
+    float tint;      // 0 black lines, 1 lines in the texture's colour
+    float thin;      // width left on far models
+};
+
 // What the shader needs per draw.
 struct Draw {
-    float key[3];
-    float shadow, rim;
-    uint32_t lit;
+    float shade, shine;
+    uint32_t lit, line;
 };
-Draw Describe(const Lights& lights, float shadow, float rim);
+Draw Describe(const Lights& lights, const float* matrix, const Style& style);
 
 // colour is 4 floats a vertex, of which the first three are replaced; normal is 3 floats a vertex.
 void Angles(const Lights& lights, const float* matrix, const float* normal, float* colour, size_t count);
 
 // Marks finished vertices (0x44 bytes each) as cel shaded.
 void Mark(const Draw& draw, uint8_t* vertex, size_t count);
+
+// Builds the outline of a marked mesh: its triangles near and behind the silhouette, pushed out by the line width and
+// back in depth. The new indices follow the mesh's own vertices.
+void Shell(const Draw& draw, const Style& style, const uint8_t* vertex, size_t count, const uint32_t* index, size_t indices,
+           float screenWidth, float screenHeight, std::vector<uint8_t>& outVertex, std::vector<uint32_t>& outIndex);
 
 } // namespace cg::toon
