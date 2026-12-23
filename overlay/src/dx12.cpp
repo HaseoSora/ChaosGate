@@ -1308,7 +1308,8 @@ struct Scan {
     void Look(uint64_t word, int off, int inner)
     {
         uint64_t vptr = 0;
-        if ((void*)word == g_dummyQueue.load(std::memory_order_relaxed) || !ReadWord(cache, word, &vptr) ||
+        // The dummy queue is freed by now; a live queue can have its address.
+        if ((inner >= 0 && (void*)word == g_dummyQueue.load(std::memory_order_relaxed)) || !ReadWord(cache, word, &vptr) ||
             !KnownQueueVt(vptr))
             return;
         for (int i = 0; i < distinct && i < 4; i++)
