@@ -62,11 +62,52 @@ internal static partial class AppReleases
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_.\- ]{0,99}$")]
     private static partial Regex SegmentPattern();
 
+    [GeneratedRegex(@"^(\d+(?:\.\d+){1,3}): ")]
+    private static partial Regex NoteHead();
+
     [GeneratedRegex(@"^[0-9a-f]{64}$")]
     private static partial Regex HashPattern();
 
     [GeneratedRegex(@"^(con|prn|aux|nul|com\d|lpt\d)(\..*)?$", RegexOptions.IgnoreCase)]
     private static partial Regex DevicePattern();
+
+    /// <summary>The notes by version, newest first as written. Lines without a "0.8.37: " head belong to the entry above,
+    /// or to the release itself.</summary>
+    public static List<(string Version, string Text)> NoteEntries(AppRelease r)
+    {
+        var list = new List<(string Version, string Text)>();
+        foreach (var line in r.Notes.Replace("\r\n", "\n").Split('\n'))
+        {
+            var m = NoteHead().Match(line);
+            if (m.Success)
+                list.Add((m.Groups[1].Value, line[m.Length..]));
+            else if (list.Count > 0)
+                list[^1] = (list[^1].Version, list[^1].Text + "\n" + line);
+            else if (line.Trim().Length > 0)
+                list.Add((r.Version, line));
+        }
+        return list.Select(e => (e.Version, e.Text.Trim())).Where(e => e.Item2.Length > 0).ToList();
+    }
+
+    /// <summary>The notes for display, only those above a version when one is given.</summary>
+    public static string NotesText(AppRelease r, string? above) =>
+        string.Join("\n\n", NoteEntries(r).Where(e => above == null || Compare(e.Version, above) > 0)
+            .Select(e => $"{e.Version}{(IsBeta(r) && e.Version == r.Version ? " (testing version)" : "")}\n{e.Text}"));
+
+    /// <summary>This release's notes followed by the entries of an earlier one, whole entries up to MaxNotes.</summary>
+    public static string WithHistory(AppRelease r, AppRelease earlier)
+    {
+        var own = NoteEntries(r);
+        var text = string.Join("\n", own.Select(e => $"{e.Version}: {e.Text}"));
+        foreach (var e in NoteEntries(earlier).Where(e => Compare(e.Version, r.Version) < 0 && own.All(o => Compare(o.Version, e.Version) != 0)))
+        {
+            var next = $"\n{e.Version}: {e.Text}";
+            if (text.Length + next.Length > MaxNotes)
+                break;
+            text += next;
+        }
+        return text.TrimStart('\n');
+    }
 
     // Relative, forward slashes, plain names, never inside data/ (settings, login, logs, plugin configs).
     public static bool ValidPath(string path)
