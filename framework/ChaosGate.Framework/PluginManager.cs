@@ -6,6 +6,14 @@ using System.Text.Json;
 
 namespace ChaosGate;
 
+internal sealed class PluginUpdate
+{
+    public string InternalName { get; set; } = "";
+    public string From { get; set; } = "";
+    public string To { get; set; } = "";
+    public DateTime At { get; set; }
+}
+
 internal sealed class PluginState
 {
     public List<string> Enabled { get; set; } = new();
@@ -31,6 +39,8 @@ internal sealed class PluginState
     public List<string> HudLayout { get; set; } = new();
     // Third-party plugin list addresses, in the order they were added.
     public List<string> Repos { get; set; } = new();
+    // Installed updates, newest first.
+    public List<PluginUpdate> Updated { get; set; } = new();
 }
 
 // Plugin assemblies load from memory into a collectible context, so their files stay unlocked and can be replaced
@@ -656,6 +666,18 @@ internal static partial class PluginManager
             Notifications.Add("Plugin update failed", $"{e.Display.Name} {to}: {e.InstallError ?? e.Error}", NotifyKind.Error);
     }
 
+    internal const int MaxUpdated = 20;
+
+    internal static bool AddUpdated(List<PluginUpdate> list, string name, string? from, string to, DateTime at)
+    {
+        if (from == null || !PluginSignature.ValidVersion(from) || !PluginSignature.ValidVersion(to) || SignedLists.CompareVersions(to, from) <= 0)
+            return false;
+        list.Insert(0, new PluginUpdate { InternalName = name, From = from, To = to, At = at });
+        if (list.Count > MaxUpdated)
+            list.RemoveRange(MaxUpdated, list.Count - MaxUpdated);
+        return true;
+    }
+
     /// <summary>Grows with every rescan, so views can drop what they cached for folders that went away.</summary>
     public static int ScanCount { get; private set; }
 
@@ -1206,6 +1228,8 @@ internal static partial class PluginManager
             s.TestingPlugins = (s.TestingPlugins ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.Repos = (s.Repos ?? new List<string>()).Select(u => ThirdParty.NormalizeUrl(u ?? "", out _)).OfType<string>()
                 .Where(u => !PluginSignature.PluginUrl(u) && !PluginSignature.AppUrl(u)).Distinct(StringComparer.Ordinal).Take(ThirdParty.MaxRepos).ToList();
+            s.Updated = (s.Updated ?? new List<PluginUpdate>()).Where(u => u != null && !string.IsNullOrEmpty(u.InternalName)
+                && PluginSignature.ValidVersion(u.From ?? "") && PluginSignature.ValidVersion(u.To ?? "")).Take(MaxUpdated).ToList();
             s.RemoteUrl = PluginSignature.SavedPluginListUrl(s.RemoteUrl, DefaultRemoteUrl);
             var profiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var (name, list) in s.Profiles ?? new Dictionary<string, List<string>>())

@@ -39,7 +39,7 @@ internal static unsafe partial class Installer
     {
         (Page.Installed, SettingsTab.General), (Page.Settings, SettingsTab.Appearance), (Page.Settings, SettingsTab.General),
         (Page.Settings, SettingsTab.Profiles), (Page.About, SettingsTab.General), (Page.All, SettingsTab.General),
-        (Page.Settings, SettingsTab.Plugins),
+        (Page.Settings, SettingsTab.Plugins), (Page.Updates, SettingsTab.General),
     };
 #endif
     private static string _search = "";
@@ -567,6 +567,8 @@ internal static unsafe partial class Installer
             Card(e);
             Ui.PopId();
         }
+        if (_page == Page.Updates)
+            DrawUpdated(tags);
         Ui.EndChild();
     }
 
@@ -607,18 +609,15 @@ internal static unsafe partial class Installer
             Page.Updates => q.Where(e => e.UpdateAvailable),
             _ => q,
         };
-        if (_search.Length > 0)
-            q = q.Where(e => e.Display.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)
-                             || e.Display.Description.Contains(_search, StringComparison.OrdinalIgnoreCase)
-                             || e.Display.Tags.Any(t => t.Contains(_search, StringComparison.OrdinalIgnoreCase)));
-        if (_tag > 0)
-        {
-            var tag = tags[_tag];
-            q = q.Where(e => e.Display.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase));
-        }
-        _cards = Sorted(q, S.Sort).ToList();
+        _cards = Sorted(q.Where(e => Matches(e, tags)), S.Sort).ToList();
         return _cards;
     }
+
+    private static bool Matches(PluginEntry e, string[] tags) =>
+        (_search.Length == 0 || e.Display.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || e.Display.Description.Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || e.Display.Tags.Any(t => t.Contains(_search, StringComparison.OrdinalIgnoreCase)))
+        && (_tag == 0 || e.Display.Tags.Contains(tags[_tag], StringComparer.OrdinalIgnoreCase));
 
     internal static IEnumerable<PluginEntry> Sorted(IEnumerable<PluginEntry> q, string sort) => sort switch
     {
@@ -666,7 +665,10 @@ internal static unsafe partial class Installer
     private const Shape.Cut CardCuts = Shape.Cut.TopLeft | Shape.Cut.BottomRight;
 
     /// <summary>The changelog entries above the installed version; the whole text when no line starts with a version.</summary>
-    internal static string NewChanges(string changelog, string installed)
+    internal static string NewChanges(string changelog, string installed) => ChangesBetween(changelog, installed, null) ?? changelog;
+
+    // Null when no entry in the range starts with its version.
+    internal static string? ChangesBetween(string changelog, string from, string? to)
     {
         var kept = new List<string>();
         var (found, keep) = (false, false);
@@ -675,11 +677,12 @@ internal static unsafe partial class Installer
             var line = raw.Trim();
             var colon = line.IndexOf(':');
             if (colon > 0 && PluginSignature.ValidVersion(line[..colon]))
-                (found, keep) = (true, SignedLists.CompareVersions(line[..colon], installed) > 0);
+                (found, keep) = (true, SignedLists.CompareVersions(line[..colon], from) > 0
+                                       && (to == null || SignedLists.CompareVersions(line[..colon], to) <= 0));
             if (keep && line.Length > 0)
                 kept.Add(line);
         }
-        return found && kept.Count > 0 ? string.Join("\n", kept) : changelog;
+        return found && kept.Count > 0 ? string.Join("\n", kept) : null;
     }
 
     private static void ChangesTooltip(string text)

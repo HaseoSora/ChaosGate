@@ -477,6 +477,7 @@ internal static partial class PluginManager
                 return;
             }
             var wasLoaded = e.Loaded;
+            var from = e.NameConflict ? null : e.Installed?.Version;
             Unload(e);
             // The new version asks again in Initialize if it still swaps textures or wants ultrawide, Smooth Fields or HUD layout. Key requests stay,
             // so the overlay keeps preparing the texture across the update's restart.
@@ -534,6 +535,8 @@ internal static partial class PluginManager
                     ForgetThirdOrigin(j.Name);
                 // A rename keeps names, sizes and times, so the staging folder's stamps hold for the target.
                 TreeCache[j.Target] = (j.TreeStamp, j.Tree);
+                if (AddUpdated(State.Updated, j.Name, from, j.Version, DateTime.UtcNow))
+                    SaveState();
             }
             Rescan();
             var cur = Entries.TryGetValue(j.Name, out var now) ? now : e;
