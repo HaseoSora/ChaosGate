@@ -4,7 +4,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <string_view>
+#include <utility>
 
 #include "ink.h"
 
@@ -211,6 +213,24 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     return d;
 }
 
+bool IsHead(size_t vertices, uint32_t bone)
+{
+    static constexpr uint32_t kHeads[] = {
+#include "heads.inc"
+    };
+    return vertices < 0x10000 && bone < 0x100 && std::binary_search(std::begin(kHeads), std::end(kHeads), uint32_t(vertices) << 8 | bone);
+}
+
+Style HeadStyle(Style style)
+{
+    const float face = std::clamp(style.face, 0.0f, 1.0f);
+    style.side *= 1.0f - 0.3f * face;
+    style.edge -= 0.15f * face;
+    style.shadow *= 1.0f - 0.4f * face;
+    style.deep *= 1.0f - face;
+    return style;
+}
+
 void Angles(const Lights& l, const float* m, const float* n, float* colour, size_t count, float side)
 {
     const int at = KeyLight(l);
@@ -361,7 +381,8 @@ struct Vec {
 struct Context {
     const Lights** lights;
     const Vec* normals;
-    const void* rest[3];
+    const void* rest[2];
+    const uint8_t* mesh;
     size_t begin, end;
 };
 struct Output {
@@ -382,13 +403,27 @@ bool Wanted(const Lights* lights, uint32_t params)
     return lights && !(params & kSkip) && g_on.load(std::memory_order_relaxed);
 }
 
+// The converter lights a mesh and returns it on the same thread, so this tells Converted which mesh it has.
+thread_local bool t_head = false;
+
+// A mesh on one bone has 1 at +0xB8 and the bone at +0xBC.
+bool Head(const Context& c)
+{
+    uint32_t bone[2];
+    std::memcpy(bone, c.mesh + 0xB8, 8);
+    return bone[0] == 1 && IsHead(c.normals->size, bone[1]);
+}
+
 void Shade(const Context& c, float* colour, size_t count)
 {
     const auto* slot = reinterpret_cast<const uint64_t*>(c.lights);
+    t_head = false;
     if (!Wanted(*c.lights, uint32_t(slot[4])) || c.begin + count > c.normals->size)
         return;
+    t_head = Head(c);
+    const Style& style = g_styles[g_style.load(std::memory_order_acquire)];
     Angles(**c.lights, reinterpret_cast<const float*>(slot[-3]), reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
-           colour, count, g_styles[g_style.load(std::memory_order_acquire)].side);
+           colour, count, t_head ? HeadStyle(style).side : style.side);
 }
 
 void Light(const Context* c, Output* out)
@@ -410,15 +445,16 @@ void* LightMany(Vec* out, const Context* c)
 }
 
 // One line a minute: what was shaded and what it cost.
-void Report(const Vec& v, size_t added, uint64_t ticks)
+void Report(const Vec& v, size_t added, bool head, uint64_t ticks)
 {
-    static std::atomic<uint64_t> next{0}, models{0}, lined{0}, spent{0}, most{0};
+    static std::atomic<uint64_t> next{0}, models{0}, lined{0}, heads{0}, spent{0}, most{0};
     static std::atomic<uint32_t> nearest{UINT32_MAX}, farthest{0};
     float w;
     std::memcpy(&w, v.data + 12, 4);
     const uint32_t at = uint32_t(std::clamp(w, 0.0f, 1e6f));
     models.fetch_add(1, std::memory_order_relaxed);
     lined.fetch_add(added != 0, std::memory_order_relaxed);
+    heads.fetch_add(head, std::memory_order_relaxed);
     spent.fetch_add(ticks, std::memory_order_relaxed);
     if (ticks > most.load(std::memory_order_relaxed))
         most.store(ticks, std::memory_order_relaxed);
@@ -433,8 +469,8 @@ void Report(const Vec& v, size_t added, uint64_t ticks)
     LARGE_INTEGER hz;
     QueryPerformanceFrequency(&hz);
     const uint64_t n = models.exchange(0);
-    Log("toon: %llu parts shaded in the last minute, %llu with a line, distance %u to %u, avg %.1f us, max %.1f us", n,
-        lined.exchange(0), nearest.exchange(UINT32_MAX), farthest.exchange(0),
+    Log("toon: %llu parts shaded in the last minute, %llu with a line, %llu heads, distance %u to %u, avg %.1f us, max %.1f us", n,
+        lined.exchange(0), heads.exchange(0), nearest.exchange(UINT32_MAX), farthest.exchange(0),
         double(spent.exchange(0)) * 1e6 / double(hz.QuadPart) / double(std::max<uint64_t>(n, 1)),
         double(most.exchange(0)) * 1e6 / double(hz.QuadPart));
 }
@@ -466,7 +502,10 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
         return;
     LARGE_INTEGER start, end;
     QueryPerformanceCounter(&start);
-    const Style style = g_styles[g_style.load(std::memory_order_acquire)];
+    Style style = g_styles[g_style.load(std::memory_order_acquire)];
+    const bool head = std::exchange(t_head, false);
+    if (head)
+        style = HeadStyle(style);
     const Draw draw = Describe(*lights, matrix, style);
     Mark(draw, r->vertices.data, r->vertices.size);
     size_t added = 0;
@@ -482,7 +521,7 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
             added = vertex.size() / 0x44;
     }
     QueryPerformanceCounter(&end);
-    Report(r->vertices, added, uint64_t(end.QuadPart - start.QuadPart));
+    Report(r->vertices, added, head, uint64_t(end.QuadPart - start.QuadPart));
 }
 
 bool Jump(const char* key, uint64_t target, uint64_t& at)

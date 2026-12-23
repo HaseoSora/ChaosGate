@@ -37,6 +37,7 @@ struct Style {
     float tint;      // 0 black lines, 1 lines in the texture's colour
     float thin;      // width left on far models
     float side;      // least angle between the light and the view, 1 = 90 degrees
+    float face;      // lighter, smaller shadows on heads
 };
 
 // What the shader needs per draw.
@@ -46,6 +47,10 @@ struct Draw {
     float focal;  // clip units a unit of height takes at distance 1
 };
 Draw Describe(const Lights& lights, const float* matrix, const Style& style);
+
+// Whether a mesh on one bone is a character's head.
+bool IsHead(size_t vertices, uint32_t bone);
+Style HeadStyle(Style style);
 
 // colour is 4 floats a vertex, of which the first three are replaced; normal is 3 floats a vertex.
 void Angles(const Lights& lights, const float* matrix, const float* normal, float* colour, size_t count, float side = 0.0f);
