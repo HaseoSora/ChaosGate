@@ -13,6 +13,7 @@
 
 #include "dx12.h"
 #include "imgui.h"
+#include "fencewait.h"
 #include "log.h"
 #include "perf.h"
 #include "textures.h"
@@ -659,15 +660,8 @@ void ProcessImGui(const Target& t, uint32_t framesInFlight)
 void ReleaseGpu()
 {
     // A removed device reports every fence value as complete.
-    if (g_fence && g_fenceValue && g_fence->GetCompletedValue() < g_fenceValue) {
-        HANDLE e = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (e && SUCCEEDED(g_fence->SetEventOnCompletion(g_fenceValue, e)))
-            WaitForSingleObject(e, 2000);
-        if (e)
-            CloseHandle(e);
-        if (g_fence->GetCompletedValue() < g_fenceValue)
-            Log("textures: uploads not finished within 2 s before release");
-    }
+    if (g_fence && g_fenceValue && !WaitFence(g_fence, g_fenceValue, 2000))
+        Log("textures: uploads not finished within 2 s before release");
     for (Slot& s : g_slots) {
         for (GpuTex& g : s.retired)
             FreeGpu(g, true);

@@ -2,6 +2,7 @@
 // present thread with no limit, and crash when a swapchain cannot be made.
 #include "imgui_impl_dx12.cpp"
 
+#include "fencewait.h"
 #include "log.h"
 #include "outside_dx12.h"
 
@@ -169,14 +170,7 @@ bool WaitDrawn(ImGui_ImplDX12_Data* bd, ImGui_ImplDX12_ViewportData* vd)
     UINT64 last = 0;
     for (UINT i = 0; i < vd->NumFramesInFlight; i++)
         last = vd->FrameCtx[i].FenceValue > last ? vd->FrameCtx[i].FenceValue : last;
-    if (bd->Fence->GetCompletedValue() >= last)
-        return true;
-    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!done)
-        return false;
-    const bool ok = SUCCEEDED(bd->Fence->SetEventOnCompletion(last, done)) && WaitForSingleObject(done, kResizeWaitMs) == WAIT_OBJECT_0;
-    CloseHandle(done);
-    return ok;
+    return WaitFence(bd->Fence, last, kResizeWaitMs);
 }
 
 void Resize(ImGuiViewport* vp, ImVec2 size)
