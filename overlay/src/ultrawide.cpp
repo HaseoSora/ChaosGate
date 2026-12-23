@@ -552,7 +552,7 @@ void DxPresentResult(bool ok) { Accepted(Dx, false, ok); }
 struct Track {
     const void* list;
     int sign;
-    bool sawIcons, afterShortcuts;
+    bool sawGameplay, afterShortcuts;
     int scale;
 };
 // A command buffer or list records on one thread at a time.
@@ -828,7 +828,7 @@ void HudViewport(const void* list, bool hud, int scale)
     }
     t->sign = 0;
     t->scale = scale;
-    t->sawIcons = t->afterShortcuts = false;
+    t->sawGameplay = t->afterShortcuts = false;
 }
 
 bool Scissor(Backend b, const void* list, int32_t left, int32_t top, int32_t right, int32_t bottom, HudScissor& out)
@@ -884,8 +884,11 @@ bool Scissor(Backend b, const void* list, int32_t left, int32_t top, int32_t rig
     // Keep the centered 4:3 viewport and the character preview untouched.
     // Only the first full HUD clip following the shortcuts in a gameplay pass.
     const bool follow = b==Vk && t->afterShortcuts && left==0 && top==0 && right==4096 && bottom==3584;
-    if(mapIcons) t->sawIcons=true;
-    t->afterShortcuts = t->sawIcons && prompts && !mapIcons;
+    if(mapIcons || map || chat.matched) t->sawGameplay=true;
+    // Fields may omit the separate map icon pass. Accept the exact shortcut
+    // clip even without earlier gameplay evidence.
+    const bool exactShortcuts = groupFits(2560,1792,4096,3584);
+    t->afterShortcuts = (t->sawGameplay || exactShortcuts) && prompts && !mapIcons;
     const bool interaction = follow || (corner && left==0 && top==0 && !mapIcons &&
                              right>=960 && right<=3104 && bottom>=1120);
     const int sign = chat.matched || status || interaction ? -1 : (map || mapIcons || prompts ? 1 : 0);
