@@ -1161,7 +1161,7 @@ internal static partial class PluginManager
         {
             if (!File.Exists(StatePath))
                 return;
-            var s = JsonSerializer.Deserialize<PluginState>(File.ReadAllText(StatePath), Json.Options) ?? throw new JsonException("the file is empty");
+            var s = SafeFile.Read<PluginState>(StatePath);
             s.Enabled = (s.Enabled ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.TextureSwap = (s.TextureSwap ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
             s.Ultrawide = (s.Ultrawide ?? new List<string>()).Where(n => !string.IsNullOrEmpty(n)).ToList();
@@ -1223,8 +1223,7 @@ internal static partial class PluginManager
         try
         {
             Directory.CreateDirectory(Host.HomeDir);
-            File.WriteAllText(StatePath + ".tmp", JsonSerializer.Serialize(State, Json.Options));
-            File.Move(StatePath + ".tmp", StatePath, overwrite: true);
+            SafeFile.Write(StatePath, JsonSerializer.Serialize(State, Json.Options));
         }
         catch (Exception ex)
         {

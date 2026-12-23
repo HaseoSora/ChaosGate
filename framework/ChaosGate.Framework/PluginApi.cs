@@ -163,7 +163,7 @@ public sealed partial class PluginContext
         {
             var path = Path.Combine(ConfigDirectory, "config.json");
             if (File.Exists(path))
-                return JsonSerializer.Deserialize<T>(File.ReadAllText(path), Json.Options) ?? new T();
+                return SafeFile.Read<T>(path);
         }
         catch (Exception ex)
         {
@@ -176,8 +176,7 @@ public sealed partial class PluginContext
     {
         Directory.CreateDirectory(ConfigDirectory);
         var path = Path.Combine(ConfigDirectory, "config.json");
-        File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(config, Json.Options));
-        File.Move(path + ".tmp", path, overwrite: true);
+        SafeFile.Write(path, JsonSerializer.Serialize(config, Json.Options));
     }
 }
 
