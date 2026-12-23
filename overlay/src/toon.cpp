@@ -144,20 +144,26 @@ Camera Look(const float* m)
     return c;
 }
 
-// Turns a light that shines along the view to the side, so models keep a shaded side.
-void TurnLight(const Camera& c, float side, float* light)
+// Brings the key light down toward the horizon, so models keep a shaded side. z is up in the space of the normals. It must
+// not depend on the camera, or the shading slides over the models as the view turns.
+void KeyDirection(const Lights& l, int key, float side, float* light)
 {
+    std::memcpy(light, l.dir[key], 12);
     Normalize(light);
-    const float along = Dot(light, c.view), least = std::clamp(side, 0.0f, 1.0f) * 1.5708f;
-    if (along <= std::cos(least))
-        return;
-    // A little of up and left, so a light right behind the camera has a side too.
-    float across[3];
-    for (int i = 0; i < 3; i++)
-        across[i] = light[i] - along * c.view[i] + 0.2f * (c.up[i] - c.right[i]);
-    Normalize(across);
-    for (int i = 0; i < 3; i++)
-        light[i] = std::cos(least) * c.view[i] + std::sin(least) * across[i];
+    // A light from straight above takes its side from the other lights.
+    const float flat = std::sqrt(light[0] * light[0] + light[1] * light[1]);
+    if (flat < 0.1f) {
+        for (int i = 0; i < 3; i++) {
+            if (i == key)
+                continue;
+            for (int c = 0; c < 2; c++)
+                light[c] += (0.1f - flat) * Bright(l.colour[i]) * l.dir[i][c];
+        }
+    }
+    light[2] *= 1.0f - 0.9f * std::clamp(side, 0.0f, 1.0f);
+    if (Dot(light, light) < 1e-6f)
+        light[2] = 1.0f;
+    Normalize(light);
 }
 
 uint32_t Bits(float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 127.0f + 0.5f); }
@@ -185,8 +191,8 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     d.focal = std::sqrt(Dot(y, y) / std::max(Dot(w, w), 1e-9f));
     // The highlight needs the length of light + view; both are unit vectors.
     const Camera camera = Look(matrix);
-    float light[3] = {l.dir[key][0], l.dir[key][1], l.dir[key][2]};
-    TurnLight(camera, style.side, light);
+    float light[3];
+    KeyDirection(l, key, style.side, light);
     const float half = std::sqrt(std::max(0.0f, 2.0f + 2.0f * Dot(light, camera.view)));
     d.lit = uint32_t(std::clamp(half * 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f) << 24;
     d.line = 0xFF000000u;
@@ -235,9 +241,8 @@ void Angles(const Lights& l, const float* m, const float* n, float* colour, size
 {
     const int at = KeyLight(l);
     const Camera c = Look(m);
-    float key[3] = {l.dir[at][0], l.dir[at][1], l.dir[at][2]};
-    if (side > 0.0f)
-        TurnLight(c, side, key);
+    float key[3];
+    KeyDirection(l, at, side, key);
     for (size_t i = 0; i < count; i++, n += 3, colour += 4) {
         colour[0] = Dot(n, key);
         colour[1] = Dot(n, c.view);

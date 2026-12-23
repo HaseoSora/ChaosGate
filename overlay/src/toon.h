@@ -36,7 +36,7 @@ struct Style {
     float width;     // line width in pixels, scaled up above 1080 lines
     float tint;      // 0 black lines, 1 lines in the texture's colour
     float thin;      // width left on far models
-    float side;      // least angle between the light and the view, 1 = 90 degrees
+    float side;      // how far the light comes down to the side, 1 = almost level
     float face;      // lighter, smaller shadows on heads
 };
 
