@@ -27,6 +27,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 - Plugin manager in game (Insert). It minimizes to its title bar, fades while you hold a slider so the HUD behind it shows, and scales with the game window.
 - Official plugins come from a signed list. You can add third-party plugin lists under Settings, Plugins. Their plugins show a THIRD-PARTY badge and update only from their own list.
 - A third-party plugin whose name the official list takes is held and shows CONFLICT. You can uninstall it or replace it with the official plugin.
+- The Updates page lists recently updated plugins with the date and what changed.
 - Uninstalling a plugin can delete its settings too.
 - Text boxes copy and paste through the Windows clipboard.
 - HD texture packs, including BC1 and BC3 art. Textures the game loaded before a swap was registered are swapped without a restart.
