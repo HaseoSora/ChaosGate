@@ -1067,6 +1067,8 @@ void NoteQueue(ID3D12CommandQueue* q)
             Log("dx12: direct queue seen (#%d, priority %d)", seen, d.Priority);
         return;
     }
+    if (known >= 8)
+        return;
     const int slot = g_otherCount.fetch_add(1);
     if (slot < 8) {
         g_otherQueues[slot].store(q);
