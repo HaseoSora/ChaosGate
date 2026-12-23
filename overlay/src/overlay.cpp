@@ -590,7 +590,12 @@ bool BindWindow(HWND hwnd)
     if (g_hwnd) {
         if (IsWindow(g_hwnd) && g_origProc)
             SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_origProc);
+        // The shutdown clears every window's renderer data, and the renderer still uses the game window's.
+        ImGuiViewport* mainWindow = ImGui::GetMainViewport();
+        void* rendererData = mainWindow->RendererUserData;
+        mainWindow->RendererUserData = nullptr;
         ImGui_ImplWin32_Shutdown();
+        mainWindow->RendererUserData = rendererData;
         g_hwnd = nullptr;
         g_origProc = nullptr;
     }
