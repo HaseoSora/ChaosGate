@@ -12,7 +12,7 @@ using System.Xml;
 namespace ChaosGate.Dx12Loader;
 
 // The DX12 renderer has no layer mechanism, so the overlay DLL is loaded into the running client with LoadLibraryW.
-// Usage: ChaosGate.Dx12Loader --data <dir> --name <process name>... [--pid <id>] [--since <unix ms>] [--settings <settings.xml>] --dll <path>
+// Usage: ChaosGate.Dx12Loader --data <dir> --name <process name>... [--pid <id>] [--since <unix ms>] [--launcher <process name>] [--settings <settings.xml>] --dll <path>
 // Output lines: STATUS <text for the launcher> | LOG <text for the launcher log>
 // Exit codes: 0 loaded and active, 1 failed, 2 loaded but the overlay did not start.
 internal static class Program
@@ -22,7 +22,9 @@ internal static class Program
     private static readonly TimeSpan FindTimeout = TimeSpan.FromMinutes(4);
     // The window shows before the renderer is up; a short pause keeps the hook setup off its device creation.
     private static readonly TimeSpan SettleDelay = TimeSpan.FromMilliseconds(500);
-    private const int FindPollMs = 100, EarlyPollMs = 10;
+    private const int FindPollMs = 100, EarlyPollMs = 10, WindowWaitMs = 1000;
+    // The official launcher may restart itself, for example after it updated.
+    private static readonly TimeSpan LauncherGone = TimeSpan.FromSeconds(15);
     private const uint LoadTimeoutMs = 15000;
     private const int ReadyTimeoutMs = 10000;
     // Once the overlay's init thread runs: its dummy device can take long under Proton or D3DMetal.
@@ -31,7 +33,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         Console.OutputEncoding = new UTF8Encoding(false);
-        string data = null, dll = null, settings = null;
+        string data = null, dll = null, settings = null, launcher = null;
         int? pid = null;
         var since = DateTime.MinValue;
         var names = new List<string>();
@@ -42,6 +44,7 @@ internal static class Program
                 case "--data": data = args[i + 1]; break;
                 case "--dll": dll = args[i + 1]; break;
                 case "--settings": settings = args[i + 1]; break;
+                case "--launcher": launcher = args[i + 1]; break;
                 case "--name": names.Add(args[i + 1]); break;
                 case "--pid": pid = int.TryParse(args[i + 1], out var p) ? p : (int?)null; break;
                 case "--since":
@@ -54,11 +57,11 @@ internal static class Program
             return Fail("The DX12 overlay loader was started wrongly.", "usage: --data <dir> --name <name>... [--pid <id>] [--since <unix ms>] --dll <path>");
         try
         {
-            return Run(data, names, pid, since, Path.GetFullPath(dll), settings);
+            return Run(data, names, pid, since, launcher, Path.GetFullPath(dll), settings);
         }
-        catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException || ex is IOException || ex is UnauthorizedAccessException)
+        catch (Exception ex)
         {
-            return Fail("The DX12 overlay could not be loaded. See the launcher log.", ex.Message);
+            return Fail("The DX12 overlay could not be loaded. See the launcher log.", ex.GetType().Name + ": " + ex.Message);
         }
     }
 
@@ -69,7 +72,7 @@ internal static class Program
         return code;
     }
 
-    private static int Run(string data, List<string> names, int? pid, DateTime since, string dll, string settings)
+    private static int Run(string data, List<string> names, int? pid, DateTime since, string launcher, string dll, string settings)
     {
         if (!File.Exists(dll))
             return Fail("Overlay file missing.", "overlay dll not found");
@@ -82,6 +85,7 @@ internal static class Program
         if (early)
             Console.WriteLine("LOG dx12 overlay: early injection (" + earlyWhy + ")");
         var by = DateTime.UtcNow + FindTimeout;
+        var launcherSeen = DateTime.UtcNow;
         Process game = null;
         while (game == null)
         {
@@ -89,9 +93,17 @@ internal static class Program
                 return Fail("Game not found; the DX12 overlay was not loaded.", $"no client window under the Data folder within {FindTimeout.TotalMinutes:0} min");
             if (pid is int id && Exited(id))
                 return Fail("The game closed before the overlay loaded.", "client exited before its window appeared");
-            game = Pick(root, names, pid, since, out var starting);
-            if (game == null)
-                Thread.Sleep(early && starting ? EarlyPollMs : FindPollMs);
+            game = Pick(root, names, pid, since, launcher, out var starting, out var launcherRuns);
+            if (game == null && starting.Count > 0)
+                game = WaitForWindow(starting, early ? EarlyPollMs : FindPollMs);
+            else if (game == null)
+            {
+                if (launcherRuns)
+                    launcherSeen = DateTime.UtcNow;
+                else if (launcher != null && DateTime.UtcNow - launcherSeen > LauncherGone)
+                    return Fail("The official launcher closed before the game started.", "the official launcher closed without starting a client; not waiting any longer", Inactive);
+                Thread.Sleep(FindPollMs);
+            }
         }
         using (game)
         {
@@ -157,11 +169,11 @@ internal static class Program
         }
     }
 
-    // The newest client under the Data folder that has a main window; the others are disposed. starting: a client that
-    // matches is running but has no window yet.
-    private static Process Pick(string root, List<string> names, int? pid, DateTime since, out bool starting)
+    // The newest client under the Data folder that has a main window. starting: clients that match but have no window yet.
+    private static Process Pick(string root, List<string> names, int? pid, DateTime since, string launcher, out List<Process> starting, out bool launcherRuns)
     {
-        starting = false;
+        starting = new List<Process>();
+        launcherRuns = false;
         var found = new List<Process>();
         if (pid is int id)
         {
@@ -170,14 +182,21 @@ internal static class Program
         }
         else
         {
-            foreach (var name in names)
-                found.AddRange(Process.GetProcessesByName(name));
+            foreach (var p in Process.GetProcesses())
+            {
+                var name = p.ProcessName;
+                launcherRuns |= launcher != null && name.Equals(launcher, StringComparison.OrdinalIgnoreCase);
+                if (names.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    found.Add(p);
+                else
+                    p.Dispose();
+            }
         }
         Process best = null;
         var bestStart = DateTime.MinValue;
         foreach (var p in found)
         {
-            var start = StartUtc(p);
+            var start = StartUtc(p.Id);
             var match = UnderDir(p.Id, root) && (since == DateTime.MinValue || start >= since.AddSeconds(-5));
             if (match && HasWindow(p) && (best == null || start > bestStart))
             {
@@ -185,29 +204,52 @@ internal static class Program
                 best = p;
                 bestStart = start;
             }
+            else if (match)
+                starting.Add(p);
             else
-            {
-                starting |= match;
                 p.Dispose();
-            }
+        }
+        if (best != null)
+        {
+            starting.ForEach(p => p.Dispose());
+            starting.Clear();
         }
         return best;
     }
 
-    private static DateTime StartUtc(Process p)
+    // Watches only these processes, so the short poll does not list every process each time.
+    private static Process WaitForWindow(List<Process> starting, int pollMs)
     {
-        try { return p.StartTime.ToUniversalTime(); }
-        catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException) { return DateTime.MinValue; }
+        Process ready = null;
+        for (var waited = Stopwatch.StartNew(); ready == null && waited.ElapsedMilliseconds < WindowWaitMs && !starting.All(p => Exited(p.Id));)
+        {
+            Thread.Sleep(pollMs);
+            starting.ForEach(p => p.Refresh());
+            ready = starting.FirstOrDefault(HasWindow);
+        }
+        foreach (var p in starting)
+            if (p != ready)
+                p.Dispose();
+        return ready;
+    }
+
+    // Limited access is enough for both, so a client that runs as administrator is still found.
+    private static DateTime StartUtc(int pid)
+    {
+        var h = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
+        if (h == IntPtr.Zero)
+            return DateTime.MinValue;
+        try { return GetProcessTimes(h, out var created, out _, out _, out _) ? DateTime.FromFileTimeUtc(created) : DateTime.MinValue; }
+        finally { CloseHandle(h); }
     }
 
     private static bool Exited(int pid)
     {
-        try
-        {
-            using (var p = Process.GetProcessById(pid))
-                return p.HasExited;
-        }
-        catch (Exception ex) when (ex is ArgumentException || ex is Win32Exception || ex is InvalidOperationException) { return true; }
+        var h = OpenProcess(ProcessQueryLimitedInformation, false, (uint)pid);
+        if (h == IntPtr.Zero)
+            return Marshal.GetLastWin32Error() != ErrorAccessDenied;
+        try { return GetExitCodeProcess(h, out var code) && code != StillActive; }
+        finally { CloseHandle(h); }
     }
 
     private static bool HasWindow(Process p)
@@ -324,7 +366,12 @@ internal static class Program
     {
         var h = OpenProcess(ProcessCreateThread | ProcessQueryInformation | ProcessVmOperation | ProcessVmWrite | ProcessVmRead, false, (uint)pid);
         if (h == IntPtr.Zero)
-            return Fail("The DX12 overlay could not open the game. See the launcher log.", $"OpenProcess failed ({Marshal.GetLastWin32Error()})");
+        {
+            var error = Marshal.GetLastWin32Error();
+            return Fail(error == ErrorAccessDenied
+                            ? "Windows refused access to the game. If it runs as administrator, turn that off to use the overlay."
+                            : "The DX12 overlay could not open the game. See the launcher log.", $"OpenProcess failed ({error})");
+        }
         try
         {
             if (!IsWow64Process2(h, out var processMachine, out var nativeMachine))
@@ -382,12 +429,20 @@ internal static class Program
                        ProcessQueryInformation = 0x0400, ProcessQueryLimitedInformation = 0x1000;
     private const uint MemCommit = 0x1000, MemReserve = 0x2000, MemRelease = 0x8000, PageReadWrite = 0x04;
     private const ushort ImageFileMachineAmd64 = 0x8664;
+    private const int ErrorAccessDenied = 5;
+    private const uint StillActive = 259;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr h);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr h, out uint code);
 
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, StringBuilder name, ref uint size);

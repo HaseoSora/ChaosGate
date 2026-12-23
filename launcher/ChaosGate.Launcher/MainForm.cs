@@ -87,6 +87,8 @@ public sealed class MainForm : Form
     private Process? _startingVia;
     private DateTime _startingUntil;
     private bool _starting;
+    // Set while a DX12 loader waits for the client.
+    private CancellationTokenSource? _inject;
 
     private const int ServerProbeSeconds = 60;
     private bool? _serverUp;
@@ -1215,8 +1217,8 @@ public sealed class MainForm : Form
         _notesButton.Enabled = !_busy && ready && BridgeClient.Available;
         _refreshButton.Enabled = !_busy;
         _checkUpdateButton.Enabled = _updater.Enabled && !_busy && !_running && !_checking;
-        _applyUpdateButton.Enabled = _goBackButton.Enabled = idle && !_checking && !_confirmFailed;
-        _repairButton.Enabled = idle;
+        _applyUpdateButton.Enabled = _goBackButton.Enabled = idle && _inject == null && !_checking && !_confirmFailed;
+        _repairButton.Enabled = idle && _inject == null;
         _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : ready ? GateMode.Idle : GateMode.Offline;
     }
 
@@ -1247,6 +1249,8 @@ public sealed class MainForm : Form
             UpdateGameLine();
             return;
         }
+        // An older start may still wait for its client; it must not load the overlay into this one.
+        _inject?.Cancel();
         var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && install.BackendSupportsOverlay
                      && (!install.IsDx12 || Dx12Loader.Available);
         var block = wanted ? OverlayBlock() : null;
@@ -1268,8 +1272,11 @@ public sealed class MainForm : Form
                            : !install.BackendSupportsOverlay ? "off (renderer)"
                            : install.IsDx12 && !Dx12Loader.Available ? "off (dx12 loader missing)"
                            : "off (client blocked)";
+        CancellationTokenSource? waiting = null;
         try
         {
+            if (dx12)
+                _inject = waiting = new CancellationTokenSource();
             var startedUtc = DateTime.UtcNow;
             Task<InjectResult>? inject = null;
             try
@@ -1278,7 +1285,7 @@ public sealed class MainForm : Form
                 {
                     using var game = GameLauncher.StartDirect(install, overlay, autoLogin, official, facts.LoaderOld, envSet);
                     if (dx12)
-                        inject = GameLauncher.InjectDx12Async(install, game.Id, startedUtc);
+                        inject = GameLauncher.InjectDx12Async(install, game.Id, startedUtc, waiting!.Token);
                 }
                 else
                 {
@@ -1287,7 +1294,7 @@ public sealed class MainForm : Form
                     _startingUntil = DateTime.UtcNow + TimeSpan.FromSeconds(45);
                     _starting = true;
                     if (dx12)
-                        inject = GameLauncher.InjectDx12Async(install, null, startedUtc);
+                        inject = GameLauncher.InjectDx12Async(install, null, startedUtc, waiting!.Token);
                 }
             }
             finally
@@ -1303,7 +1310,7 @@ public sealed class MainForm : Form
             {
                 var result = await inject;
                 Program.Log(result.Log);
-                if (IsDisposed)
+                if (IsDisposed || waiting!.IsCancellationRequested)
                     return;
                 SetStatus(result.Status);
                 if (!result.Ok)
@@ -1325,6 +1332,15 @@ public sealed class MainForm : Form
             var text = ex is System.ComponentModel.Win32Exception { NativeErrorCode: 740 } ? StartDiagnostics.AdminText : ex.Message;
             SetStatus(text);
             MessageBox.Show(this, text, "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (waiting != null)
+            {
+                if (_inject == waiting)
+                    _inject = null;
+                waiting.Dispose();
+            }
         }
         UpdateGameLine();
     }
