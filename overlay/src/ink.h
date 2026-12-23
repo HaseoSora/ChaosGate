@@ -1,0 +1,19 @@
+#pragma once
+#include <cstddef>
+#include <string>
+
+// Outlines from scene depth, added to the client's present shader. The client compiles that shader from WGSL text in its
+// own image, so one edit before the renderer starts serves Vulkan and DX12. The strength and shape arrive in
+// effects.crt.w, which the client always sends as 0: no outlines until a plugin feeds it.
+namespace cg::ink {
+
+// Edits the text in the loaded client. Call before the client makes its shaders; later calls do nothing.
+void EditShader();
+
+// Rewrites the present shader in place without changing its length. False leaves the text as it was.
+bool Rewrite(char* text, size_t size, std::string& why);
+
+// Finds the present shader in a block of memory. Null when it is missing or its end is not found.
+char* Find(char* data, size_t size, size_t& length);
+
+} // namespace cg::ink

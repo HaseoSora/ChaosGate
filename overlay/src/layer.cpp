@@ -22,6 +22,7 @@
 #include "texswap.h"
 #include "shaderpatch.h"
 #include "hudlayout.h"
+#include "ink.h"
 #include "ultrawide.h"
 
 namespace {
@@ -161,6 +162,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateInstance(const VkInstanceCreateInfo* ci,
     PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
 
+    cg::ink::EditShader();
     auto create = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
     if (!create)
         return VK_ERROR_INITIALIZATION_FAILED;
