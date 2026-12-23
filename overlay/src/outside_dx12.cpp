@@ -9,8 +9,15 @@ namespace cg::dx12::outside {
 namespace {
 
 bool g_failed = false;
+thread_local bool t_own = false;
 
 constexpr double kRefresh = 0.1;
+constexpr DWORD kResizeWaitMs = 2000;
+
+struct Own {
+    Own() { t_own = true; }
+    ~Own() { t_own = false; }
+};
 
 // Freed by the backend as its base: the added members have no destructors.
 struct WindowData : ImGui_ImplDX12_ViewportData {
@@ -93,7 +100,11 @@ bool MakeSwapchain(ImGui_ImplDX12_Data* bd, ImGui_ImplDX12_ViewportData* vd, HWN
     sd.Scaling = DXGI_SCALING_NONE;
     sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (bd->tearingSupport ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
     IDXGISwapChain1* sc = nullptr;
-    HRESULT hr = bd->pdxgiFactory->CreateSwapChainForHwnd(vd->CommandQueue, hwnd, &sd, nullptr, nullptr, &sc);
+    HRESULT hr;
+    {
+        Own own;
+        hr = bd->pdxgiFactory->CreateSwapChainForHwnd(vd->CommandQueue, hwnd, &sd, nullptr, nullptr, &sc);
+    }
 #ifdef CG_TEST
     if (sc && GetEnvironmentVariableW(L"CHAOSGATE_TEST_OUTSIDE_FAIL", nullptr, 0)) {
         SafeRelease(sc);
@@ -152,18 +163,39 @@ void CreateWindowData(ImGuiViewport* vp)
         DropSwapchain(vd);
 }
 
+// Waits for this window's own frames only, not for the whole queue.
+bool WaitDrawn(ImGui_ImplDX12_Data* bd, ImGui_ImplDX12_ViewportData* vd)
+{
+    UINT64 last = 0;
+    for (UINT i = 0; i < vd->NumFramesInFlight; i++)
+        last = vd->FrameCtx[i].FenceValue > last ? vd->FrameCtx[i].FenceValue : last;
+    if (bd->Fence->GetCompletedValue() >= last)
+        return true;
+    HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!done)
+        return false;
+    const bool ok = SUCCEEDED(bd->Fence->SetEventOnCompletion(last, done)) && WaitForSingleObject(done, kResizeWaitMs) == WAIT_OBJECT_0;
+    CloseHandle(done);
+    return ok;
+}
+
 void Resize(ImGuiViewport* vp, ImVec2 size)
 {
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     auto* vd = static_cast<WindowData*>(static_cast<ImGui_ImplDX12_ViewportData*>(vp->RendererUserData));
-    if (!vd || !vd->SwapChain)
+    if (!vd || !vd->SwapChain || g_failed)
         return;
-    ImGui_ImplDX12_WaitForPendingOperations(vd);
+    if (!WaitDrawn(bd, vd))
+        return Fail("waiting to resize", E_FAIL);
     DropTargets(vd);
     vd->drawnAt = -1.0;
     DXGI_SWAP_CHAIN_DESC1 d = {};
     vd->SwapChain->GetDesc1(&d);
-    const HRESULT hr = vd->SwapChain->ResizeBuffers(0, size.x < 1.0f ? 1 : (UINT)size.x, size.y < 1.0f ? 1 : (UINT)size.y, d.Format, d.Flags);
+    HRESULT hr;
+    {
+        Own own;
+        hr = vd->SwapChain->ResizeBuffers(0, size.x < 1.0f ? 1 : (UINT)size.x, size.y < 1.0f ? 1 : (UINT)size.y, d.Format, d.Flags);
+    }
     if (FAILED(hr))
         Fail("ResizeBuffers", hr);
     if (FAILED(hr) || !MakeTargets(bd, vd))
@@ -175,8 +207,13 @@ void Render(ImGuiViewport* vp, void*)
 {
     ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
     auto* vd = static_cast<WindowData*>(static_cast<ImGui_ImplDX12_ViewportData*>(vp->RendererUserData));
-    if (!vd || !vd->SwapChain || !vp->DrawData)
+    if (!vd || !vd->SwapChain || !vp->DrawData || g_failed)
         return;
+    // Uploads and destroys belong to the game window's pass, which waits for its frames first.
+    if (ImVector<ImTextureData*>* textures = vp->DrawData->Textures)
+        for (const ImTextureData* tex : *textures)
+            if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates)
+                return;
     // An image can change with the same draw data, so a still window is refreshed now and then.
     const uint64_t picture = Picture(vp->DrawData);
     const double now = ImGui::GetTime();
@@ -188,8 +225,11 @@ void Render(ImGuiViewport* vp, void*)
     if (vd->SwapChainWaitableObject && WaitForSingleObject(vd->SwapChainWaitableObject, 0) != WAIT_OBJECT_0)
         return;
     ID3D12GraphicsCommandList* list = vd->CommandList;
-    if (FAILED(fc.CommandAllocator->Reset()) || FAILED(list->Reset(fc.CommandAllocator, nullptr)))
-        return;
+    HRESULT hr = fc.CommandAllocator->Reset();
+    if (SUCCEEDED(hr))
+        hr = list->Reset(fc.CommandAllocator, nullptr);
+    if (FAILED(hr))
+        return Fail("command list Reset", hr);
     const ImGui_ImplDX12_FrameContext& bb = vd->FrameCtx[vd->SwapChain->GetCurrentBackBufferIndex()];
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -203,17 +243,26 @@ void Render(ImGuiViewport* vp, void*)
     if (!(vp->Flags & ImGuiViewportFlags_NoRendererClear))
         list->ClearRenderTargetView(bb.RenderTargetCpuDescriptors, black, 0, nullptr);
     list->SetDescriptorHeaps(1, &bd->pd3dSrvDescHeap);
+    ImVector<ImTextureData*>* textures = vp->DrawData->Textures;
+    vp->DrawData->Textures = nullptr;
     ImGui_ImplDX12_RenderDrawData(vp->DrawData, list);
+    vp->DrawData->Textures = textures;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     list->ResourceBarrier(1, &barrier);
-    if (FAILED(list->Close()))
-        return;
+    hr = list->Close();
+    if (FAILED(hr))
+        return Fail("command list Close", hr);
     ID3D12CommandList* lists[] = {list};
     vd->CommandQueue->ExecuteCommandLists(1, lists);
     vd->CommandQueue->Signal(bd->Fence, ++bd->FenceLastSignaledValue);
     fc.FenceValue = bd->FenceLastSignaledValue;
-    vd->SwapChain->Present(0, bd->tearingSupport ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    {
+        Own own;
+        hr = vd->SwapChain->Present(0, bd->tearingSupport ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    }
+    if (FAILED(hr))
+        return Fail("Present", hr);
     vd->picture = picture;
     vd->drawnAt = now;
 }
@@ -238,6 +287,8 @@ bool Usable(DXGI_FORMAT fmt)
     return fmt == DXGI_FORMAT_R8G8B8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_R10G10B10A2_UNORM
            || fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
+
+bool OwnCall() { return t_own; }
 
 void Reset() { g_failed = false; }
 

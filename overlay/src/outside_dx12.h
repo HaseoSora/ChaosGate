@@ -10,6 +10,9 @@ void Install();
 // False when the format has no flip-model swapchain, or making or resizing an outside swapchain failed on this device.
 bool Usable(DXGI_FORMAT fmt);
 
+// True while this thread makes, resizes or presents one of the overlay's own swapchains.
+bool OwnCall();
+
 // A new device gets a fresh try.
 void Reset();
 

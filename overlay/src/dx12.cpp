@@ -974,9 +974,6 @@ HRESULT STDMETHODCALLTYPE HkPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
     return hr;
 }
 
-// The overlay's own swapchains, for its windows outside the game, are made, resized and presented inside its frame.
-bool OwnSwapchain(IDXGISwapChain* sc) { return t_holds && sc != g_sc; }
-
 // A resize from inside an overlay frame (a window message the game handles synchronously) must not take g_lock again.
 void BeforeResize(IDXGISwapChain* sc)
 {
@@ -1002,7 +999,7 @@ void AfterResize(IDXGISwapChain* sc, const char* name, HRESULT hr, UINT count, U
 HRESULT STDMETHODCALLTYPE HkResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
 {
     const ResizeFn orig = (ResizeFn)g_resize.orig;
-    if (OwnSwapchain(sc))
+    if (outside::OwnCall())
         return orig(sc, count, w, h, fmt, flags);
     if (!g_disabled.load())
         Guard("ResizeBuffers", [sc] { BeforeResize(sc); });
@@ -1020,7 +1017,7 @@ HRESULT STDMETHODCALLTYPE HkResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT
                                            const UINT* masks, IUnknown* const* queues)
 {
     const Resize1Fn orig = (Resize1Fn)g_resize1.orig;
-    if (OwnSwapchain(sc))
+    if (outside::OwnCall())
         return orig(sc, count, w, h, fmt, flags, masks, queues);
     if (!g_disabled.load())
         Guard("ResizeBuffers1", [sc] { BeforeResize(sc); });
@@ -1528,7 +1525,7 @@ void ResizeQueues(UINT count, IUnknown* const* queues)
 HRESULT STDMETHODCALLTYPE HkCreateSc(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out)
 {
     const HRESULT hr = ((CreateScFn)g_createSc.orig)(f, dev, d, out);
-    if (t_holds)
+    if (outside::OwnCall())
         return hr;
     if (SUCCEEDED(hr))
         Guard("CreateSwapChain", [dev] { OnFactoryQueue(dev); });
@@ -1546,7 +1543,7 @@ HRESULT STDMETHODCALLTYPE HkCreateScHwnd(IDXGIFactory2* f, IUnknown* dev, HWND h
                                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* o, IDXGISwapChain1** out)
 {
     const HRESULT hr = ((CreateScHwndFn)g_createScHwnd.orig)(f, dev, hw, d, fs, o, out);
-    if (t_holds)
+    if (outside::OwnCall())
         return hr;
     if (SUCCEEDED(hr))
         Guard("CreateSwapChainForHwnd", [dev] { OnFactoryQueue(dev); });
