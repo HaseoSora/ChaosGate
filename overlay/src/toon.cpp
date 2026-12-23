@@ -225,7 +225,7 @@ Style HeadStyle(Style style)
 {
     const float face = std::clamp(style.face, 0.0f, 1.0f);
     style.side *= 1.0f - 0.3f * face;
-    style.edge -= 0.15f * face;
+    style.edge -= 0.38f * face;
     style.shadow *= 1.0f - 0.4f * face;
     style.deep *= 1.0f - face;
     return style;
