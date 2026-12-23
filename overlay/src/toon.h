@@ -36,6 +36,7 @@ struct Style {
     float width;     // line width in pixels, scaled up above 1080 lines
     float tint;      // 0 black lines, 1 lines in the texture's colour
     float thin;      // width left on far models
+    float side;      // least angle between the light and the view, 1 = 90 degrees
 };
 
 // What the shader needs per draw.
@@ -47,7 +48,7 @@ struct Draw {
 Draw Describe(const Lights& lights, const float* matrix, const Style& style);
 
 // colour is 4 floats a vertex, of which the first three are replaced; normal is 3 floats a vertex.
-void Angles(const Lights& lights, const float* matrix, const float* normal, float* colour, size_t count);
+void Angles(const Lights& lights, const float* matrix, const float* normal, float* colour, size_t count, float side = 0.0f);
 
 // Marks finished vertices (0x44 bytes each) as cel shaded.
 void Mark(const Draw& draw, uint8_t* vertex, size_t count);

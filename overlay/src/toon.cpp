@@ -13,6 +13,7 @@
 
 #include "codewrite.h"
 #include "log.h"
+#include "shadow.h"
 #include "ultrawide.h"
 #endif
 
@@ -141,6 +142,22 @@ Camera Look(const float* m)
     return c;
 }
 
+// Turns a light that shines along the view to the side, so models keep a shaded side.
+void TurnLight(const Camera& c, float side, float* light)
+{
+    Normalize(light);
+    const float along = Dot(light, c.view), least = std::clamp(side, 0.0f, 1.0f) * 1.5708f;
+    if (along <= std::cos(least))
+        return;
+    // A little of up and left, so a light right behind the camera has a side too.
+    float across[3];
+    for (int i = 0; i < 3; i++)
+        across[i] = light[i] - along * c.view[i] + 0.2f * (c.up[i] - c.right[i]);
+    Normalize(across);
+    for (int i = 0; i < 3; i++)
+        light[i] = std::cos(least) * c.view[i] + std::sin(least) * across[i];
+}
+
 uint32_t Bits(float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 127.0f + 0.5f); }
 
 // A unit vector's screen part as one whole number a float holds exactly.
@@ -167,7 +184,7 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     // The highlight needs the length of light + view; both are unit vectors.
     const Camera camera = Look(matrix);
     float light[3] = {l.dir[key][0], l.dir[key][1], l.dir[key][2]};
-    Normalize(light);
+    TurnLight(camera, style.side, light);
     const float half = std::sqrt(std::max(0.0f, 2.0f + 2.0f * Dot(light, camera.view)));
     d.lit = uint32_t(std::clamp(half * 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f) << 24;
     d.line = 0xFF000000u;
@@ -194,10 +211,13 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     return d;
 }
 
-void Angles(const Lights& l, const float* m, const float* n, float* colour, size_t count)
+void Angles(const Lights& l, const float* m, const float* n, float* colour, size_t count, float side)
 {
-    const float* key = l.dir[KeyLight(l)];
+    const int at = KeyLight(l);
     const Camera c = Look(m);
+    float key[3] = {l.dir[at][0], l.dir[at][1], l.dir[at][2]};
+    if (side > 0.0f)
+        TurnLight(c, side, key);
     for (size_t i = 0; i < count; i++, n += 3, colour += 4) {
         colour[0] = Dot(n, key);
         colour[1] = Dot(n, c.view);
@@ -368,7 +388,7 @@ void Shade(const Context& c, float* colour, size_t count)
     if (!Wanted(*c.lights, uint32_t(slot[4])) || c.begin + count > c.normals->size)
         return;
     Angles(**c.lights, reinterpret_cast<const float*>(slot[-3]), reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
-           colour, count);
+           colour, count, g_styles[g_style.load(std::memory_order_acquire)].side);
 }
 
 void Light(const Context* c, Output* out)
@@ -587,6 +607,7 @@ void Install()
     VirtualProtect(text, length, old, &old);
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
     g_ready = true;
+    shadow::Install(uint64_t(image));
 }
 
 #endif

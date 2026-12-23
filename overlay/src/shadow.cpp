@@ -1,0 +1,184 @@
+#include "shadow.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+
+#ifndef CG_INK_STANDALONE
+#include <windows.h>
+
+#include "codewrite.h"
+#include "log.h"
+#endif
+
+namespace cg::shadow {
+
+const std::string_view kDarken = R"(
+@group(0) @binding(1) var opacity: texture_2d<f32>;
+@group(0) @binding(2) var smoothing: sampler;
+fn mask(uv: vec2<f32>) -> f32 { return textureSampleLevel(opacity, smoothing, uv, 0.).r; }
+@fragment fn darken(quad: Quad) -> @location(0) vec4<f32> {
+    let s = u32(max(inputs.weights.z, 0.));
+    let soft = f32((s >> 7u) & 127u) / 127.;
+    let d = (0.75 + soft * 2.) / vec2<f32>(textureDimensions(opacity));
+    let m = (mask(quad.uv + d) + mask(quad.uv - d) + mask(quad.uv + vec2<f32>(d.x, -d.y)) + mask(quad.uv + vec2<f32>(-d.x, d.y))) * 0.25;
+    let edge = fwidth(m) * 0.7;
+    if (s == 0u) { return vec4<f32>(0.,0.,0., clamp(mask(quad.uv) * inputs.weights.y, 0.,1.)); }
+    let w = clamp(soft * 0.4 + edge, 0.01, 0.4);
+    let a = smoothstep(0.42 - w, 0.42 + w, m) * f32(s & 127u) / 127.;
+    return vec4<f32>(vec3<f32>(0.10, 0.14, 0.36) * f32((s >> 14u) & 127u) / 127., a);
+}
+)";
+
+float Pack(const Style& style)
+{
+    if (!style.on)
+        return 0.0f;
+    const auto bits = [](float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 127.0f + 0.5f); };
+    return float(bits(style.dark) | bits(style.soft) << 7 | bits(style.tint) << 14 | 1u << 21);
+}
+
+#ifndef CG_INK_STANDALONE
+namespace {
+
+constexpr uint32_t kText = 0x3771538, kLength = 0x11F;  // str of the darken shader: pointer, length
+constexpr uint32_t kCall = 0xB01E40, kPass = 0xB29FA0;
+// mov qword [rbp+118h], 0: the last two shader weights. Its immediate becomes the first of them.
+constexpr uint32_t kWeights = 0xB2A7DA;
+constexpr uint8_t kWeightsCode[] = {0x48, 0xC7, 0x85, 0x18, 0x01, 0x00, 0x00, 0, 0, 0, 0};
+
+struct Group {
+    uint8_t polygons[0x30];
+    uint8_t opacity;
+    uint8_t rest[7];
+};
+static_assert(sizeof(Group) == 0x38);
+struct Shadows {
+    uint64_t tapCapacity;
+    float (*taps)[2];
+    uint64_t tapCount, groupCapacity;
+    Group* groups;
+    uint64_t groupCount;
+    float capture[4];
+    uint16_t width, height;
+    uint8_t alpha;
+};
+static_assert(offsetof(Shadows, capture) == 0x30 && offsetof(Shadows, alpha) == 0x44);
+
+using Pass = void* (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, Shadows*);
+Pass g_pass;
+uint64_t g_number;
+std::atomic<bool> g_ready{false}, g_on{false};
+
+// One line a minute: what the client asked for.
+void Report(const Shadows& s)
+{
+    static uint64_t next = 0;
+    const uint64_t now = GetTickCount64();
+    if (now < next)
+        return;
+    next = now + 60000;
+    Log("shadow: %llu groups, first opacity %u, %llu taps, first %08x %08x, alpha %u, size %ux%u, capture %.0f %.0f %.0f %.0f",
+        (unsigned long long)s.groupCount, s.groups[0].opacity, (unsigned long long)s.tapCount,
+        reinterpret_cast<const uint32_t*>(s.taps)[0], reinterpret_cast<const uint32_t*>(s.taps)[1], s.alpha, s.width, s.height,
+        s.capture[0], s.capture[1], s.capture[2], s.capture[3]);
+}
+
+void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i, uint64_t j,
+           Shadows* s)
+{
+    constexpr uint64_t kMost = 32;
+    if (!s || !s->tapCount || !s->groupCount || s->groupCount > kMost)
+        return g_pass(a, b, c, d, e, f, g, h, i, j, s);
+    Report(*s);
+    if (!g_on.load(std::memory_order_relaxed))
+        return g_pass(a, b, c, d, e, f, g, h, i, j, s);
+    // One centred tap, and the strongest group at full, so the cut sits at the same place for every shadow.
+    uint8_t opacity[kMost], most = 1;
+    for (uint64_t n = 0; n < s->groupCount; n++)
+        most = std::max(most, opacity[n] = s->groups[n].opacity);
+    for (uint64_t n = 0; n < s->groupCount; n++)
+        s->groups[n].opacity = uint8_t(opacity[n] * 255u / most);
+    const uint64_t taps = s->tapCount;
+    float tap[2];
+    std::memcpy(tap, s->taps[0], sizeof tap);
+    std::memset(s->taps[0], 0, sizeof tap);
+    s->tapCount = 1;
+    void* r = g_pass(a, b, c, d, e, f, g, h, i, j, s);
+    s->tapCount = taps;
+    std::memcpy(s->taps[0], tap, sizeof tap);
+    for (uint64_t n = 0; n < s->groupCount; n++)
+        s->groups[n].opacity = opacity[n];
+    return r;
+}
+
+} // namespace
+
+void Install(uint64_t image)
+{
+    struct Text {
+        const char* data;
+        uint64_t size;
+    };
+    auto* text = reinterpret_cast<Text*>(image + kText);
+    int32_t rel;
+    std::memcpy(&rel, reinterpret_cast<const void*>(image + kCall + 1), 4);
+    if (text->size != kLength || !std::string_view(text->data, kLength).starts_with("\n@group(0) @binding(1) var opacity") ||
+        *reinterpret_cast<const uint8_t*>(image + kCall) != 0xE8 || rel != int32_t(kPass) - int32_t(kCall + 5) ||
+        std::memcmp(reinterpret_cast<const void*>(image + kWeights), kWeightsCode, sizeof kWeightsCode) != 0) {
+        Log("shadow: off, the shadow code is not the one of 0.1.825a");
+        return;
+    }
+    uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};
+    const uint64_t target = uint64_t(&Draw);
+    std::memcpy(code + 6, &target, 8);
+    const uint64_t at = codewrite::CaveAt("shadow.pass", sizeof code, 0);
+    if (!at || codewrite::CaveWrite("shadow.pass", at, sizeof code, code, sizeof code) != codewrite::kDone) {
+        Log("shadow: off, no code cave");
+        return;
+    }
+    g_pass = reinterpret_cast<Pass>(image + kPass);
+    g_number = image + kWeights + 7;
+    DWORD old = 0;
+    if (!VirtualProtect(text, sizeof *text, PAGE_READWRITE, &old)) {
+        Log("shadow: off, the shader could not be replaced (%lu)", GetLastError());
+        return;
+    }
+    const Text before = *text;
+    *text = {kDarken.data(), kDarken.size()};
+    const int32_t to = int32_t(int64_t(at - (image + kCall + 5)));
+    const bool done = codewrite::Swap(image + kCall + 1, 4, reinterpret_cast<const uint8_t*>(&rel), reinterpret_cast<const uint8_t*>(&to), 0) == codewrite::kDone;
+    if (!done)
+        *text = before;
+    VirtualProtect(text, sizeof *text, old, &old);
+    g_ready = done;
+    Log(done ? "shadow: drawn shadows ready" : "shadow: off, the shadow code could not be written");
+}
+
+#endif
+} // namespace cg::shadow
+
+#ifndef CG_INK_STANDALONE
+// Returns 0 when drawn shadows are not in this session or the plugin was built for another Style. One caller at a time.
+extern "C" int CgToonShadow(const cg::shadow::Style* style, uint32_t size)
+{
+    using namespace cg;
+    using namespace cg::shadow;
+    if (!g_ready || !style || size != sizeof(Style))
+        return 0;
+    static float live = 0.0f;
+    const float next = Pack(*style), none = 0.0f;
+    if (next == live)
+        return 1;
+    const auto bytes = [](const float& v) { return reinterpret_cast<const uint8_t*>(&v); };
+    if (live != 0.0f) {
+        if (codewrite::Swap(g_number, 4, bytes(live), bytes(none), 1) != codewrite::kDone)
+            return 0;
+        live = 0.0f;
+    }
+    if (next != 0.0f && codewrite::Swap(g_number, 4, bytes(none), bytes(next), 0) == codewrite::kDone)
+        live = next;
+    g_on = live != 0.0f;
+    return live == next;
+}
+#endif
