@@ -808,7 +808,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CG_GetInstanceProcAddr(VkInstance insta
 
 bool IsHudViewport(const VkViewport& v)
 {
-    return v.x == 0 && v.y == 3584 && v.width == 4096 && v.height == -3584 && v.minDepth == 0 && v.maxDepth == 1;
+    return v.x == 0 && v.width >= 512 && v.width <= 8192 && int(v.width / 512) * 512 == v.width &&
+           v.y == (v.width / 512) * 448 && v.height == -v.y && v.minDepth == 0 && v.maxDepth == 1;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CG_BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info)
@@ -840,7 +841,10 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetViewport(VkCommandBuffer cmd, uint32_t first
     if (!d)
         return;
     if (cg::ultrawide::Enabled() && first == 0 && count && viewports)
-        cg::ultrawide::HudViewport(cmd, count == 1 && IsHudViewport(viewports[0]));
+        {
+            const bool hud = count == 1 && IsHudViewport(viewports[0]);
+            cg::ultrawide::HudViewport(cmd, hud, hud ? int(viewports[0].width / 512) : 8);
+        }
     if (cg::ultrawide::Enabled() && cg::ultrawide::Armed(cg::ultrawide::Vk)) {
         if (first == 0)
             cg::hudlayout::UltrawideViewportSet(cmd);
@@ -891,19 +895,19 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first,
     const int32_t left = rects->offset.x, top = rects->offset.y;
     const int32_t right = left + int32_t(rects->extent.width), bottom = top + int32_t(rects->extent.height);
     cg::ultrawide::HudScissor hud{};
-    if (!cg::ultrawide::Scissor(cg::ultrawide::Vk, cmd, left, top, right, bottom, hud))
+    if (!cg::ultrawide::Scissor(cg::ultrawide::Vk, cmd, left, top, right, bottom, hud) && !hud.scale)
         hud = {};
     // HUD layout moves groups from where ultrawide put them.
     cg::hudlayout::ScissorOut moved;
     const cg::hudlayout::UltrawideIn uw{hud.setViewport, hud.remap, hud.left, hud.right};
-    if (!cg::hudlayout::OnUltrawideScissor(cg::ultrawide::Vk, cmd, left, top, right, bottom, uw, 3584, -3584, moved))
+    if (hud.scale != 8 || !cg::hudlayout::OnUltrawideScissor(cg::ultrawide::Vk, cmd, left, top, right, bottom, uw, 3584, -3584, moved))
         moved = {};
     if (moved.setViewport) {
         const VkViewport viewport{moved.viewport.x, moved.viewport.y, moved.viewport.width, moved.viewport.height,
                                   moved.viewport.minDepth, moved.viewport.maxDepth};
         d->CmdSetViewport(cmd, 0, 1, &viewport);
     } else if (hud.setViewport) {
-        const VkViewport viewport{hud.viewportX, 3584, 4096, -3584, 0, 1};
+        const VkViewport viewport{hud.viewportX, 448.f * hud.scale, 512.f * hud.scale, -448.f * hud.scale, 0, 1};
         d->CmdSetViewport(cmd, 0, 1, &viewport);
     }
     if (moved.remap) {

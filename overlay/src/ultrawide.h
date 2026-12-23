@@ -39,10 +39,11 @@ void AddDxPatches(std::vector<shaderpatch::DxPatch>& list);
 
 // HUD tracking on the recording thread; list is a VkCommandBuffer or ID3D12GraphicsCommandList.
 void HudReset(const void* list);
-void HudViewport(const void* list, bool hud);
+void HudViewport(const void* list, bool hud, int scale = 8);
 struct HudScissor {
     bool setViewport;
     float viewportX;
+    int scale;
     bool remap;
     int32_t left;
     int32_t right;
