@@ -162,6 +162,8 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
 {
     const int key = KeyLight(l);
     Draw d{};
+    const float y[3] = {matrix[1], matrix[5], matrix[9]}, w[3] = {matrix[3], matrix[7], matrix[11]};
+    d.focal = std::sqrt(Dot(y, y) / std::max(Dot(w, w), 1e-9f));
     // The highlight needs the length of light + view; both are unit vectors.
     const Camera camera = Look(matrix);
     float light[3] = {l.dir[key][0], l.dir[key][1], l.dir[key][2]};
@@ -219,8 +221,8 @@ void Mark(const Draw& d, uint8_t* vertex, size_t count)
 void Shell(const Draw& d, const Style& style, const uint8_t* vertex, size_t count, const uint32_t* index, size_t indices,
            float screenWidth, float screenHeight, std::vector<uint8_t>& outVertex, std::vector<uint32_t>& outIndex)
 {
-    // Distances are in the client's units; a character is about 116 tall.
-    constexpr float kNear = 8.01f, kFull = 400.0f, kPush = 1.2f, kFacing = 0.5f, kGone = 2500.0f;
+    // Distances are in the client's units: a character is about 160 tall and the town camera about 1850 away from it.
+    constexpr float kNear = 8.01f, kFull = 1900.0f, kPush = 1.2f, kFacing = 0.5f, kGone = 6000.0f;
     outVertex.clear();
     outIndex.clear();
     float nearest = 1e9f;
@@ -267,13 +269,16 @@ void Shell(const Draw& d, const Style& style, const uint8_t* vertex, size_t coun
         side[group[i] * 2] += x;
         side[group[i] * 2 + 1] += y;
     }
+    const float wide = style.width * std::max(1.0f, screenHeight / 1080.0f);
+    // How far back the line sits: more for a wide one, or it shows through sloped faces.
+    const float back = 2.0f * wide * 2.0f / screenHeight / std::max(d.focal, 0.1f);
     // Direction and width once per place.
     for (size_t i = 0; i < count; i++) {
         if (group[i] != i)
             continue;
         float *x = &side[i * 2], *y = x + 1;
         const float length = std::max(std::sqrt(*x * *x + *y * *y), 1e-3f);
-        const float w = in(i)->clip[3], pixels = style.width * std::clamp(kFull / std::max(w, 1.0f), style.thin, 1.0f);
+        const float w = in(i)->clip[3], pixels = wide * std::clamp(kFull / std::max(w, 1.0f), style.thin, 1.0f);
         *x *= pixels * 2.0f / screenWidth * w / length;
         *y *= pixels * 2.0f / screenHeight * w / length;
     }
@@ -300,7 +305,7 @@ void Shell(const Draw& d, const Style& style, const uint8_t* vertex, size_t coun
                 const float* move = &side[size_t(group[i]) * 2];
                 const In* from = in(i);
                 const float clip[3] = {from->clip[0] + move[0], from->clip[1] + move[1],
-                                       from->clip[2] * (1.0f - kPush / from->clip[3])};
+                                       from->clip[2] * (1.0f - std::max(kPush / from->clip[3], back * std::clamp(kFull / from->clip[3], style.thin, 1.0f)))};
                 std::memcpy(v, clip, 12);
                 const float line = -1.0f;
                 std::memcpy(v + 0x34, &d.line, 4);
@@ -384,18 +389,34 @@ void* LightMany(Vec* out, const Context* c)
     return r;
 }
 
-void Report(const Lights& l, const Vec& v, size_t added)
+// One line a minute: what was shaded and what it cost.
+void Report(const Vec& v, size_t added, uint64_t ticks)
 {
-    static std::atomic<int> left{12};
-    static std::atomic<uint32_t> last{0};
-    const uint32_t kind = uint32_t(v.size) * 31u + uint32_t(Bright(l.colour[KeyLight(l)]) * 100.0f);
-    if (left.load(std::memory_order_relaxed) <= 0 || last.exchange(kind) == kind || left.fetch_sub(1) <= 0)
-        return;
-    const int k = KeyLight(l);
+    static std::atomic<uint64_t> next{0}, models{0}, lined{0}, spent{0}, most{0};
+    static std::atomic<uint32_t> nearest{UINT32_MAX}, farthest{0};
     float w;
     std::memcpy(&w, v.data + 12, 4);
-    Log("toon: %zu vertices, %zu for the line, distance %.0f, key %.2f %.2f %.2f ambient %.2f %.2f %.2f", v.size - added, added, w,
-        l.colour[k][0], l.colour[k][1], l.colour[k][2], l.ambient[0], l.ambient[1], l.ambient[2]);
+    const uint32_t at = uint32_t(std::clamp(w, 0.0f, 1e6f));
+    models.fetch_add(1, std::memory_order_relaxed);
+    lined.fetch_add(added != 0, std::memory_order_relaxed);
+    spent.fetch_add(ticks, std::memory_order_relaxed);
+    if (ticks > most.load(std::memory_order_relaxed))
+        most.store(ticks, std::memory_order_relaxed);
+    if (at < nearest.load(std::memory_order_relaxed))
+        nearest.store(at, std::memory_order_relaxed);
+    if (at > farthest.load(std::memory_order_relaxed))
+        farthest.store(at, std::memory_order_relaxed);
+    const uint64_t now = GetTickCount64();
+    uint64_t due = next.load(std::memory_order_relaxed);
+    if (now < due || !next.compare_exchange_strong(due, now + 60000) || !due)
+        return;
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    const uint64_t n = models.exchange(0);
+    Log("toon: %llu parts shaded in the last minute, %llu with a line, distance %u to %u, avg %.1f us, max %.1f us", n,
+        lined.exchange(0), nearest.exchange(UINT32_MAX), farthest.exchange(0),
+        double(spent.exchange(0)) * 1e6 / double(hz.QuadPart) / double(std::max<uint64_t>(n, 1)),
+        double(most.exchange(0)) * 1e6 / double(hz.QuadPart));
 }
 
 // The client's lists come from the process heap, and it frees them there.
@@ -423,6 +444,8 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
 {
     if (!r->vertices.size || !Wanted(lights, params))
         return;
+    LARGE_INTEGER start, end;
+    QueryPerformanceCounter(&start);
     const Style style = g_styles[g_style.load(std::memory_order_acquire)];
     const Draw draw = Describe(*lights, matrix, style);
     Mark(draw, r->vertices.data, r->vertices.size);
@@ -438,7 +461,8 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
             Append(r->indices, index.data(), index.size(), 4))
             added = vertex.size() / 0x44;
     }
-    Report(*lights, r->vertices, added);
+    QueryPerformanceCounter(&end);
+    Report(r->vertices, added, uint64_t(end.QuadPart - start.QuadPart));
 }
 
 bool Jump(const char* key, uint64_t target, uint64_t& at)

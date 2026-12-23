@@ -33,7 +33,7 @@ struct Style {
     float edge;      // -1 to 1: where the shadow starts
     float highlight;
     float rim;
-    float width;     // line width in screen pixels
+    float width;     // line width in pixels, scaled up above 1080 lines
     float tint;      // 0 black lines, 1 lines in the texture's colour
     float thin;      // width left on far models
 };
@@ -42,6 +42,7 @@ struct Style {
 struct Draw {
     float shade, shine;
     uint32_t lit, line;
+    float focal;  // clip units a unit of height takes at distance 1
 };
 Draw Describe(const Lights& lights, const float* matrix, const Style& style);
 
