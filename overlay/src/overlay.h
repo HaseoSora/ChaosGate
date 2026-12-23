@@ -53,6 +53,8 @@ struct Dx12Frame {
 class Dx12Renderer {
 public:
     virtual bool Bind() = 0;
+    // Whether windows can leave the game window.
+    virtual bool Outside() = 0;
     virtual void BeforeBuild() = 0;
     virtual void NewFrame() = 0;
     virtual void AfterRender() = 0;

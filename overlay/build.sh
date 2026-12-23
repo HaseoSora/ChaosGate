@@ -18,10 +18,9 @@ INCS=(-I"$HERE/src" -I"$TP/imgui" -I"$TP/imgui/backends" -I"$TP/Vulkan-Headers/i
 FLAGS=(-ffile-prefix-map="$HERE/.."=/chaosgate -std=c++20 -O2 -g0 -Wall -Wno-unused-function -ffunction-sections -fdata-sections)
 
 SRCS=("$HERE/src/layer.cpp" "$HERE/src/overlay.cpp" "$HERE/src/log.cpp" "$HERE/src/login.cpp" "$HERE/src/api.cpp" "$HERE/src/clipboard.cpp" "$HERE/src/host.cpp" "$HERE/src/memory.cpp" "$HERE/src/roottrap.cpp" "$HERE/src/codewrite.cpp" "$HERE/src/graphics.cpp" "$HERE/src/crt.cpp" "$HERE/src/post.cpp" "$HERE/src/post_preset.cpp" "$HERE/src/post_vk.cpp" "$HERE/src/post_dx12.cpp" "$HERE/src/textures.cpp" "$HERE/src/texswap.cpp" "$HERE/src/texswap_core.cpp" "$HERE/src/texswap_pack.cpp" "$HERE/src/texswap_dx12.cpp" "$HERE/src/textpage.cpp" "$HERE/src/safemem.cpp" "$HERE/src/rawmem.cpp"
-      "$HERE/src/renderer.cpp" "$HERE/src/dx12.cpp" "$HERE/src/shaderpatch.cpp" "$HERE/src/ultrawide.cpp" "$HERE/src/hudlayout.cpp" "$HERE/src/smoothfields.cpp" "$HERE/src/textures_dx12.cpp" "$HERE/src/guard.cpp"
+      "$HERE/src/renderer.cpp" "$HERE/src/dx12.cpp" "$HERE/src/shaderpatch.cpp" "$HERE/src/ultrawide.cpp" "$HERE/src/hudlayout.cpp" "$HERE/src/smoothfields.cpp" "$HERE/src/textures_dx12.cpp" "$HERE/src/outside_dx12.cpp" "$HERE/src/guard.cpp"
       "$TP/imgui/imgui.cpp" "$TP/imgui/imgui_draw.cpp" "$TP/imgui/imgui_tables.cpp" "$TP/imgui/imgui_widgets.cpp"
-      "$TP/imgui/imgui_demo.cpp" "$TP/imgui/backends/imgui_impl_vulkan.cpp" "$TP/imgui/backends/imgui_impl_win32.cpp"
-      "$TP/imgui/backends/imgui_impl_dx12.cpp")
+      "$TP/imgui/imgui_demo.cpp" "$TP/imgui/backends/imgui_impl_vulkan.cpp" "$TP/imgui/backends/imgui_impl_win32.cpp")
 
 [ -n "${CHAOSGATE_TEST:-}" ] && DEFS+=(-DCG_TEST)
 if [ -d "$HERE/src/ext" ] && [ -z "${CHAOSGATE_PUBLIC:-}" ]; then
@@ -38,7 +37,7 @@ for s in "${SRCS[@]}"; do
   extra=()
   case "$s" in
     # d3d12.dll, dxgi.dll and d3dcompiler_47.dll stay out of the import table; dx12.cpp resolves these at run time.
-    *imgui_impl_dx12.cpp) extra=(-w -DCreateDXGIFactory1=cg_CreateDXGIFactory1 -DD3DCompile=cg_D3DCompile) ;;
+    */outside_dx12.cpp) extra=(-w -DCreateDXGIFactory1=cg_CreateDXGIFactory1 -DD3DCompile=cg_D3DCompile) ;;
     "$TP"/*) extra=(-w) ;;
     *memory.cpp|*roottrap.cpp|*codewrite.cpp|*graphics.cpp|*texswap*.cpp|*safemem.cpp|*guard.cpp|*/ext/*.cpp) extra=(-fms-extensions) ;;
   esac

@@ -268,7 +268,7 @@ void ReadConfig()
     wchar_t autoLogin[8] = L"";
     GetEnvironmentVariableW(L"CHAOSGATE_AUTO_LOGIN", autoLogin, 8);
     g_autoLogin = autoLogin[0] == L'1';
-    g_viewports = !g_dx12 && GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
+    g_viewports = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
 }
 
 // The ini is parsed again only when its write time or size changed.
@@ -929,7 +929,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         // ChaosGate's settings write multi_viewport; picked up within a second.
         if (ImGui::GetTime() >= g_nextViewportCheck) {
             g_nextViewportCheck = ImGui::GetTime() + 1.0;
-            const bool want = !g_dx12 && ViewportSetting();
+            const bool want = ViewportSetting() && ops.Outside();
             if (want != g_viewports) {
                 g_viewports = want;
                 if (want) {
@@ -1033,6 +1033,7 @@ struct VulkanOps {
         Disable("Vulkan backend init failed");
         return false;
     }
+    bool Outside() const { return true; }
     bool Linear() const { return IsSrgb(t.format); }
     void BeforeBuild() { textures::Process(t); }
     void NewFrame() { ImGui_ImplVulkan_NewFrame(); }
@@ -1043,6 +1044,7 @@ struct Dx12Ops {
     const Dx12Frame& f;
     Dx12Renderer& r;
     bool Bind() { return r.Bind(); }
+    bool Outside() { return r.Outside(); }
     bool Linear() const { return f.linear; }
     void BeforeBuild() { r.BeforeBuild(); }
     void NewFrame() { r.NewFrame(); }
