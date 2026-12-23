@@ -1308,6 +1308,8 @@ public sealed class MainForm : Form
             if (inject != null)
             {
                 var result = await inject;
+                if (_inject == waiting)
+                    _inject = null;
                 Program.Log(result.Log);
                 if (IsDisposed || waiting!.IsCancellationRequested)
                     return;
