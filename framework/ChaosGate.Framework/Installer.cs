@@ -798,7 +798,7 @@ internal static unsafe partial class Installer
             {
                 PluginManager.SetEnabled(e, enabled);
             }
-            if (e.Loaded && e.Instance!.HasSettings)
+            if (PluginManager.HasSettings(e))
             {
                 Ui.SameLine();
                 if (Ui.Button("Settings"))

@@ -135,7 +135,7 @@ internal static unsafe class Host
         Perf.LogFirstDraws();
         foreach (var e in PluginManager.Active)
         {
-            if (hidden || !e.SettingsOpen || e.Instance is not { HasSettings: true })
+            if (hidden || !e.SettingsOpen || !PluginManager.HasSettings(e))
                 continue;
             Exception? error = null;
             // Height follows the content, so settings a plugin adds later never sit below the edge.
@@ -162,7 +162,7 @@ internal static unsafe class Host
                     Ui.PopStyleColor();
                     Ui.Spacing();
                 }
-                try { e.Instance.DrawSettings(); }
+                try { e.Instance!.DrawSettings(); }
                 catch (Exception ex) { error = ex; }
             }
             var unbalanced = Native.Api->UiRecover() != 0;

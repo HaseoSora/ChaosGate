@@ -1031,6 +1031,17 @@ internal static partial class PluginManager
         Notifications.Add("Plugin stopped", $"{e.Display.Name}: {ex.Message}", NotifyKind.Error);
     }
 
+    // HasSettings is the plugin's own code; one that throws stops the plugin, not the frame.
+    public static bool HasSettings(PluginEntry e)
+    {
+        try { return e.Instance is { HasSettings: true }; }
+        catch (Exception ex)
+        {
+            Fault(e, ex);
+            return false;
+        }
+    }
+
     // Name of the plugin whose code is on the exception's stack, for errors raised on plugin threads.
     public static string? OwnerOf(Exception? ex)
     {
