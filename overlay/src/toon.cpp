@@ -33,16 +33,16 @@ constexpr std::string_view kColour = "let vc = i.colour;";
 constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
 constexpr size_t kMaxText = 0x4000;
 
-// Params bit 29 is free in the client. Marked vertices carry the light angle in colour.r, the view angle in colour.g, the
+// Params bit 25 is free in the client. Marked vertices carry the light angle in colour.r, the view angle in colour.g, the
 // lit colour in region, and the style in pattern_blend, which the client reads only when z > 0. z < 0 is an outline.
-constexpr uint32_t kMarked = 1u << 29;
+constexpr uint32_t kMarked = 1u << 25;
 constexpr std::string_view kToon = R"(fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
 let k = i.colour.r;
 let e = abs(i.colour.g);
 let w = fwidth(k) + 0.005;
 let v = fwidth(e) + 0.01;
-if ((i.params & (1u << 29u)) == 0u) { return i.colour; }
+if ((i.params & (1u << 25u)) == 0u) { return i.colour; }
 let c = unpack4x8unorm(i.region);
 let s = i.pattern_blend;
 if (s.z < 0.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
@@ -98,7 +98,7 @@ bool Rewrite(char* text, size_t size, std::string& why)
     }
     std::string out = ink::Compact(source);
     if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
-        Count(out, "29u") != 0 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
+        Count(out, "25u") != 0 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
         why = "the shader changed";
         return false;
     }
@@ -384,20 +384,20 @@ void Shell(const Draw& d, const Style& style, const uint8_t* vertex, size_t coun
 
 namespace {
 
-// Client 0.1.825a.
+// Where client 0.1.825a keeps the text; anywhere else costs a scan of the read-only data.
 constexpr uint32_t kTextRva = 0x376A00B;
-constexpr uint32_t kLight = 0xB57BD0, kLightCall = 0xB2FB48;
-constexpr uint32_t kLightMany = 0xB1B480, kLightManyCall = 0xB2FA61;
-constexpr uint32_t kConverted = 0xB577E8;
-constexpr uint32_t kBuild = 0xFD4A20;
+// Every camera of the client goes through the look-at. sameCall is the last but one of the compares that let the client keep
+// a finished part; both arguments are draw records + 0xA0, and the matrices, equal by then, are at + 0x168.
+struct Places {
+    uint32_t light, lightCall, lightMany, lightManyCall, converted, build, same, sameCall, bake, look;
+};
+constexpr Places kPlaces[] = {
+    // 0.1.825a
+    {0xB57BD0, 0xB2FB48, 0xB1B480, 0xB2FA61, 0xB577E8, 0xFD4A20, 0xB0BC60, 0xAFDEC9, 0xB1410, 0x186BA0},
+};
 // The start of the function that picks a model's lights.
 constexpr uint8_t kBuildCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01};
 constexpr size_t kBuildMoved = 6;
-// Every camera of the client goes through this look-at; it starts with the same pushes.
-// The last but one of the compares that let the client keep a finished part; both arguments are draw records + 0xA0, and the
-// matrices, equal by then, are at + 0x168.
-constexpr uint32_t kSame = 0xB0BC60, kSameCall = 0xAFDEC9, kBake = 0xB1410;
-constexpr uint32_t kLook = 0x186BA0;
 constexpr uint8_t kBakeCode[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0};
 constexpr size_t kBakeMoved = 5;
 constexpr uint8_t kLookCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0};
@@ -674,14 +674,16 @@ bool Hook(uint64_t image, std::string& why)
         std::memcpy(&rel, reinterpret_cast<const void*>(image + site + 1), 4);
         return *reinterpret_cast<const uint8_t*>(image + site) == 0xE8 && rel == int32_t(target) - int32_t(site + 5);
     };
-    if (!calls(kLightCall, kLight) || !calls(kLightManyCall, kLightMany) || !calls(kSameCall, kSame) ||
-        std::memcmp(reinterpret_cast<const void*>(image + kBuild), kBuildCode, sizeof kBuildCode) != 0 ||
-        std::memcmp(reinterpret_cast<const void*>(image + kLook), kLookCode, sizeof kLookCode) != 0 ||
-        std::memcmp(reinterpret_cast<const void*>(image + kBake), kBakeCode, sizeof kBakeCode) != 0 ||
-        std::memcmp(reinterpret_cast<const void*>(image + kConverted), kConvertedCode, sizeof kConvertedCode) != 0) {
-        why = "the model code is not the one of 0.1.825a";
+    const auto starts = [&](uint32_t site, const auto& code) { return std::memcmp(reinterpret_cast<const void*>(image + site), code, sizeof code) == 0; };
+    const Places* found = std::find_if(std::begin(kPlaces), std::end(kPlaces), [&](const Places& p) {
+        return calls(p.lightCall, p.light) && calls(p.lightManyCall, p.lightMany) && calls(p.sameCall, p.same) && starts(p.build, kBuildCode) &&
+               starts(p.look, kLookCode) && starts(p.bake, kBakeCode) && starts(p.converted, kConvertedCode);
+    });
+    if (found == std::end(kPlaces)) {
+        why = "the model code is not one it knows";
         return false;
     }
+    const Places& p = *found;
     uint64_t one = 0, many = 0, build = 0, look = 0, same = 0, bake = 0;
     if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many) ||
         !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.look", uint64_t(&LookAt), look) ||
@@ -706,7 +708,7 @@ bool Hook(uint64_t image, std::string& why)
         return false;
     }
     cave[n++] = 0xE9;
-    const int32_t back = Rel(image + kConverted + sizeof kConvertedCode, at + n + 4);
+    const int32_t back = Rel(image + p.converted + sizeof kConvertedCode, at + n + 4);
     std::memcpy(cave + n, &back, 4);
     n += 4;
     if (codewrite::CaveWrite("toon.converted", at, sizeof cave, cave, uint32_t(n)) != codewrite::kDone) {
@@ -726,26 +728,26 @@ bool Hook(uint64_t image, std::string& why)
         std::memcpy(code + size + 1, &rest, 4);
         return codewrite::CaveWrite(key, moved, 16, code, uint32_t(size + 5)) == codewrite::kDone ? moved : 0;
     };
-    const uint64_t building = start("toon.build.start", kBuild, kBuildMoved), looking = start("toon.look.start", kLook, kBuildMoved),
-                   baking = start("toon.bake.start", kBake, kBakeMoved);
+    const uint64_t building = start("toon.build.start", p.build, kBuildMoved), looking = start("toon.look.start", p.look, kBuildMoved),
+                   baking = start("toon.bake.start", p.bake, kBakeMoved);
     if (!building || !looking || !baking) {
         why = "the code cave could not be written";
         return false;
     }
     g_build = reinterpret_cast<decltype(g_build)>(building);
     g_look = reinterpret_cast<decltype(g_look)>(looking);
-    g_same = reinterpret_cast<decltype(g_same)>(image + kSame);
+    g_same = reinterpret_cast<decltype(g_same)>(image + p.same);
     g_bake = reinterpret_cast<Bake>(baking);
-    g_light = reinterpret_cast<decltype(g_light)>(image + kLight);
-    g_lightMany = reinterpret_cast<decltype(g_lightMany)>(image + kLightMany);
+    g_light = reinterpret_cast<decltype(g_light)>(image + p.light);
+    g_lightMany = reinterpret_cast<decltype(g_lightMany)>(image + p.lightMany);
     struct Edit {
         uint64_t at;
         uint32_t size;
         uint8_t from[8], to[8];
-    } edits[7] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}, {image + kLook, 5}, {image + kSameCall + 1, 4}, {image + kBake, 5}};
-    const int32_t rel[2] = {Rel(one, image + kLightCall + 5), Rel(many, image + kLightManyCall + 5)};
-    const int32_t jump = Rel(at, image + kConverted + 5), pick = Rel(build, image + kBuild + 5),
-                  camera = Rel(look, image + kLook + 5), keep = Rel(same, image + kSameCall + 5), field = Rel(bake, image + kBake + 5);
+    } edits[7] = {{image + p.lightCall + 1, 4}, {image + p.lightManyCall + 1, 4}, {image + p.converted, 5}, {image + p.build, 5}, {image + p.look, 5}, {image + p.sameCall + 1, 4}, {image + p.bake, 5}};
+    const int32_t rel[2] = {Rel(one, image + p.lightCall + 5), Rel(many, image + p.lightManyCall + 5)};
+    const int32_t jump = Rel(at, image + p.converted + 5), pick = Rel(build, image + p.build + 5),
+                  camera = Rel(look, image + p.look + 5), keep = Rel(same, image + p.sameCall + 5), field = Rel(bake, image + p.bake + 5);
     for (Edit& e : edits)
         std::memcpy(e.from, reinterpret_cast<const void*>(e.at), e.size);
     std::memcpy(edits[0].to, &rel[0], 4);

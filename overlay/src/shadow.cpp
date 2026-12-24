@@ -134,19 +134,25 @@ uint32_t FogFloor(float least)
 #ifndef CG_INK_STANDALONE
 namespace {
 
-// The str of each shader part: where its pointer and length are, the length and how the text begins.
+// Each shader part: its length and how the text begins.
 struct Part {
-    uint32_t at, length;
+    uint32_t length;
     std::string_view begins, ours;
 };
 const Part kParts[] = {
-    {0x3770F70, 0x3C1, "\n// Unfiltered float bindings", kCount},
-    {0x37713D0, 0xE0, "\n@group(0) @binding(1) var winding", kSelect},
-    {0x3771538, 0x11F, "\n@group(0) @binding(1) var opacity", kDarken},
+    {0x3C1, "\n// Unfiltered float bindings", kCount},
+    {0xE0, "\n@group(0) @binding(1) var winding", kSelect},
+    {0x11F, "\n@group(0) @binding(1) var opacity", kDarken},
 };
-constexpr uint32_t kCall = 0xB01E40, kPass = 0xB29FA0;
-// mov qword [rbp+118h], 0: the last two shader weights. Its immediate becomes the first of them.
-constexpr uint32_t kWeights = 0xB2A7DA;
+// Where the pointer and length of each shader part are, and the code. weights is mov qword [rbp+118h], 0, the last two shader
+// weights; its immediate becomes the first of them.
+struct Places {
+    uint32_t text[std::size(kParts)], call, pass, weights;
+};
+constexpr Places kPlaces[] = {
+    // 0.1.825a
+    {{0x3770F70, 0x37713D0, 0x3771538}, 0xB01E40, 0xB29FA0, 0xB2A7DA},
+};
 constexpr uint8_t kWeightsCode[] = {0x48, 0xC7, 0x85, 0x18, 0x01, 0x00, 0x00, 0, 0, 0, 0};
 
 struct Group {
@@ -272,19 +278,24 @@ void Install(uint64_t image)
         uint64_t size;
     };
     constexpr size_t kCountOfParts = std::size(kParts);
+    // The code first: the pointers of another client could lead anywhere.
+    int32_t rel = 0;
+    const Places* found = std::find_if(std::begin(kPlaces), std::end(kPlaces), [&](const Places& p) {
+        std::memcpy(&rel, reinterpret_cast<const void*>(image + p.call + 1), 4);
+        return *reinterpret_cast<const uint8_t*>(image + p.call) == 0xE8 && rel == int32_t(p.pass) - int32_t(p.call + 5) &&
+               std::memcmp(reinterpret_cast<const void*>(image + p.weights), kWeightsCode, sizeof kWeightsCode) == 0;
+    });
     Text* text[kCountOfParts];
-    bool known = true;
-    for (size_t n = 0; n < kCountOfParts; n++) {
-        text[n] = reinterpret_cast<Text*>(image + kParts[n].at);
-        known &= text[n]->size == kParts[n].length && std::string_view(text[n]->data, kParts[n].length).starts_with(kParts[n].begins);
+    bool known = found != std::end(kPlaces);
+    for (size_t n = 0; known && n < kCountOfParts; n++) {
+        text[n] = reinterpret_cast<Text*>(image + found->text[n]);
+        known = text[n]->size == kParts[n].length && std::string_view(text[n]->data, kParts[n].length).starts_with(kParts[n].begins);
     }
-    int32_t rel;
-    std::memcpy(&rel, reinterpret_cast<const void*>(image + kCall + 1), 4);
-    if (!known || *reinterpret_cast<const uint8_t*>(image + kCall) != 0xE8 || rel != int32_t(kPass) - int32_t(kCall + 5) ||
-        std::memcmp(reinterpret_cast<const void*>(image + kWeights), kWeightsCode, sizeof kWeightsCode) != 0) {
-        Log("shadow: off, the shadow code is not the one of 0.1.825a");
+    if (!known) {
+        Log("shadow: off, the shadow code is not one it knows");
         return;
     }
+    const Places& p = *found;
     uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};
     const uint64_t target = uint64_t(&Draw);
     std::memcpy(code + 6, &target, 8);
@@ -293,8 +304,8 @@ void Install(uint64_t image)
         Log("shadow: off, no code cave");
         return;
     }
-    g_pass = reinterpret_cast<Pass>(image + kPass);
-    g_number = image + kWeights + 7;
+    g_pass = reinterpret_cast<Pass>(image + p.pass);
+    g_number = image + p.weights + 7;
     const auto write = [](Text* at, const Text& value) {
         DWORD old = 0;
         if (!VirtualProtect(at, sizeof *at, PAGE_READWRITE, &old))
@@ -310,8 +321,8 @@ void Install(uint64_t image)
         if (!write(text[written], {kParts[written].ours.data(), kParts[written].ours.size()}))
             break;
     }
-    const int32_t to = int32_t(int64_t(at - (image + kCall + 5)));
-    const bool done = written == kCountOfParts && codewrite::Swap(image + kCall + 1, 4, reinterpret_cast<const uint8_t*>(&rel), reinterpret_cast<const uint8_t*>(&to), 0) == codewrite::kDone;
+    const int32_t to = int32_t(int64_t(at - (image + p.call + 5)));
+    const bool done = written == kCountOfParts && codewrite::Swap(image + p.call + 1, 4, reinterpret_cast<const uint8_t*>(&rel), reinterpret_cast<const uint8_t*>(&to), 0) == codewrite::kDone;
     // The parts are only good together.
     for (size_t n = 0; !done && n < written; n++)
         write(text[n], before[n]);
