@@ -1192,12 +1192,19 @@ public sealed class MainForm : Form
         SetButtons();
     }
 
-    // The session's plugin errors and holds are on disk now; the client is not hashed again.
+    // The session's plugin errors and holds are on disk now, and the renderer or the client may have changed.
     private async void OnGameExited()
     {
         UpdateOverlayLine();
         UpdateLoginLine();
         UpdatePluginsLine();
+        if (!_busy)
+        {
+            await ReloadInstallAsync();
+            if (IsDisposed)
+                return;
+            UpdateAll();
+        }
         await RefreshSafetyAsync();
     }
 
@@ -1225,22 +1232,19 @@ public sealed class MainForm : Form
     {
         if (_busy || _starting)
             return;
-        var install = _install;
-        if (direct)
+        SetBusy(true, direct ? "Starting the game..." : "Starting the official launcher...");
+        GameInstall install;
+        try
         {
-            SetBusy(true, "Starting the game...");
-            try
-            {
-                install = await ReloadInstallAsync();
-            }
-            catch (Exception ex)
-            {
-                Program.Log("launch: " + ex.Message);
-                SetBusy(false, ex.Message);
-                return;
-            }
-            SetBusy(false, _status);
+            install = await ReloadInstallAsync();
         }
+        catch (Exception ex)
+        {
+            Program.Log("launch: " + ex.Message);
+            SetBusy(false, ex.Message);
+            return;
+        }
+        SetBusy(false, _status);
         // One game at a time, modded or not: a second client would read the same controller.
         if (GameRunning())
         {
