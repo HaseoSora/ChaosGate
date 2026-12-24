@@ -1,0 +1,76 @@
+# Changelog
+
+## 0.8.40
+
+- Inkwell: Lia Fail's light no longer changes with the camera.
+- Inkwell: characters don't flicker near lamps.
+- Inkwell: towns don't look like a dungeon for a moment.
+
+## 0.8.39
+
+- Plugins can add cel shading, drawn shadows and outlines to the game (API level 25). The new Inkwell plugin uses it.
+- Fragment Ultrawide handles more resolutions and HUD scales on Vulkan. By HaseoSora.
+- The Find button also finds the game through shortcuts named Epitaph.
+- Fixed the overlay not loading after you changed the renderer in the official launcher while ChaosGate was open.
+- A damaged game settings file no longer turns off the Play button.
+- On Linux, Play can't be pressed a second time while the game is starting.
+- On Mac and in the Steam Deck's Gaming Mode, menu windows stay inside the game window.
+- Clearer wording in the launcher and the plugin manager.
+
+## 0.8.38
+
+- Menu windows can leave the game window on DX12 too.
+- The Updates page lists recently updated plugins.
+- What's new stays on the launcher's Updates tab, with the notes of earlier versions.
+- Shorter freezes when plugins load or update.
+- Fixed the overlay missing on some DX12 starts, or turning off when the game re-creates its window.
+- A damaged settings file is replaced by its last good copy.
+- Starts on more Wine and Proton builds.
+
+## 0.8.37.1
+
+- Hovering a plugin's Update button shows only what changed since your version.
+
+## 0.8.37
+
+- Plugins can move, scale and hide other plugins' windows (API level 23, by XeroOmega). Moving the game's own HUD and Smooth Fields (API level 24) come in a later update.
+- Texture packs show each row at its own art's scale.
+- Fixed a game crash when a dead key (´ ` ~ ^) is typed while a ChaosGate window has the keyboard.
+- Custom background and accent colours, from a colour grid.
+- The Classic menu theme is now called Slate.
+- Plugin settings have their own tab, and the launcher settings are grouped.
+- Long launcher messages and plugin errors show in full when you hover over them.
+
+## 0.8.36
+
+- Plugins can ask for ultrawide from the next game start (API level 22). Fragment Ultrawide by HaseoSora uses it, on Vulkan and DX12.
+- Ultrawide says when a resize or the Aspect ratio setting needs a restart, and when turning it off needs one.
+- The plugin browser can sort by Recently updated.
+- Texture plugins that need a restart now say so.
+
+## 0.8.34
+
+- Works with client 0.1.825a.
+- Plugin settings windows open at the height of their content.
+- Plugins whose changes need a game restart say so on their card, in their settings and in a toast (API level 21).
+- Plugins reload when files in their subfolders change, such as their art.
+- The repository box shows an example address, and docs/PLUGINS.md explains how to host a plugin list on GitHub.
+
+## 0.8.33
+
+- New CRT plugin: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and custom .slangp presets, on Vulkan and DX12.
+- Mega Bezel comes in four versions (Potato, STD, STD without reflection, ADV) with settings you can adjust and paste, and a warning that it is heavy.
+- Fixed the black block and corner garbage with 3D 1 curvature on Vulkan.
+- New option "Filter plugin windows too" in the CRT plugin. ChaosGate's own windows, the plugin manager and toasts stay sharp above the filter.
+- Copy and paste work in ChaosGate text boxes.
+- Third-party plugin repositories, under Settings, Plugins.
+- A third-party plugin whose name the official list takes is held, and can be replaced with the official one.
+- Names that only look like an official plugin's name are refused.
+- Uninstalling a plugin can delete its settings.
+- Texture packs: BC1 and BC3 art.
+- Textures that were already loaded when their swap was registered are found without a restart, on Vulkan and DX12.
+- The plugin manager minimizes, fades while a slider is held and scales with the window.
+- Plugin cards no longer catch the mouse wheel.
+- Plugin API levels 17 to 20. Code caves for plugins (level 18); ItemIcons uses them for armour weight icons.
+- Plugins can carry their pictures in an art folder.
+- Third-party notices cover the CRT shaders, librashader and DXC.
