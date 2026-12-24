@@ -15,6 +15,7 @@
 
 #include "codewrite.h"
 #include "log.h"
+#include "scenery.h"
 #include "shadow.h"
 #include "ultrawide.h"
 #endif
@@ -503,7 +504,11 @@ struct Result {
 
 void Converted(Result* r, const Lights* lights, uint32_t params, const float* matrix)
 {
-    if (!r->vertices.size || !Wanted(lights, params))
+    if (!r->vertices.size)
+        return;
+    if (!lights)
+        scenery::Part(r->vertices.data, r->vertices.size, params);
+    if (!Wanted(lights, params))
         return;
     LARGE_INTEGER start, end;
     QueryPerformanceCounter(&start);
@@ -651,6 +656,7 @@ void Install()
     VirtualProtect(text, length, old, &old);
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
     g_ready = true;
+    scenery::SetReady();
     shadow::Install(uint64_t(image));
 }
 
