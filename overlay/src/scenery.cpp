@@ -6,8 +6,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "area.h"
@@ -105,36 +107,82 @@ void Keep(const float* clip, const float* at, float radius, bool reached, double
 // When the client last lit a new field, 0 once a known piece of it is drawn: the old area still votes while it loads.
 std::atomic<uint64_t> g_entering{0};
 
-// Maps borrow props from other maps, so the pieces on screen vote by size and one sun lights the whole map.
-void Vote(int sun, size_t count)
+// Known pieces seen in this area, each counted once: a still camera leaves only the moving props to be drawn, and many of
+// those are shared with dungeons. A look is a quarter second with enough different pieces in it.
+constexpr size_t kPieces = std::size(kSuns);
+constexpr uint32_t kFew = 8, kMemory = 12;
+std::atomic<uint32_t> g_seen[kPieces], g_points[kPieces], g_drawn[kPieces];
+std::atomic<uint32_t> g_look{1}, g_since{1}, g_quarter{1};
+
+bool NewLight()
 {
-    constexpr uint64_t kWindow = 250;
-    static std::atomic<uint32_t> votes[kField + 1];
+    static area::Light known{};
+    area::Light light;
+    if (!area::Main(light))
+        return false;
+    float off = 0.0f;
+    for (int c = 0; c < 3; c++)
+        off = std::max({off, std::fabs(light.dir[c] - known.dir[c]), std::fabs(light.ambient[c] - known.ambient[c])});
+    if (off <= 0.03f)
+        return false;
+    known = light;
+    return true;
+}
+
+void Judge()
+{
+    static int before = -1;
+    static bool moved = false;
+    const uint32_t look = g_look.load(std::memory_order_relaxed);
+    const uint8_t current = g_sun.load(std::memory_order_relaxed);
+    const uint32_t quarter = g_quarter.fetch_add(1, std::memory_order_relaxed);
+    uint32_t here = 0, same = 0;
+    for (size_t i = 0; i < kPieces; i++)
+        if (g_drawn[i].load(std::memory_order_relaxed) == quarter) {
+            here++;
+            same += kSuns[i].from == current;
+        }
+    // Many pieces and none of the map we were in, or another light: this is a new area. A menu can bring another light while
+    // the camera stands still, so that alone is not enough.
+    moved |= NewLight();
+    const bool fresh = here >= kFew && (moved || !same);
+    moved &= !fresh;
+    const uint32_t since = g_since.load(std::memory_order_relaxed);
+    uint64_t votes[kField + 1] = {};
+    for (size_t i = 0; i < kPieces; i++) {
+        if (fresh && g_drawn[i].load(std::memory_order_relaxed) != quarter)
+            g_seen[i] = 0;
+        const uint32_t seen = g_seen[i].load(std::memory_order_relaxed);
+        // Dungeon props are common in towns, town pieces are rare in dungeons.
+        if (seen >= since && look - seen < kMemory)
+            votes[kSuns[i].from] += uint64_t(g_points[i].load(std::memory_order_relaxed)) * (kSuns[i].from == kNoSun ? 1 : 4);
+    }
+    const uint64_t* most = std::max_element(std::begin(votes), std::end(votes));
+    const int best = *most ? int(most - votes) : -1;
+    // Twice in a row, so a look at one corner does not turn the light.
+    if (best >= 0 && std::exchange(before, best) == best)
+        g_sun.store(uint8_t(best), std::memory_order_relaxed);
+    if (here >= kFew)
+        g_look = look + 1;
+}
+
+// Maps borrow props from other maps, so the pieces vote by size and one sun lights the whole map.
+void Vote(size_t piece, size_t count)
+{
     static std::atomic<uint64_t> next{0};
-    static std::atomic<int> before{-1};
-    if (const uint64_t since = g_entering.load(std::memory_order_relaxed)) {
-        if (sun != kField && GetTickCount64() - since < 20000)
+    const uint64_t now = GetTickCount64();
+    if (const uint64_t entered = g_entering.load(std::memory_order_relaxed)) {
+        if (kSuns[piece].from != kField && now - entered < 20000)
             return;
         g_entering = 0;
+        g_since = ++g_look;
     }
-    votes[sun].fetch_add(uint32_t(count), std::memory_order_relaxed);
-    const uint64_t now = GetTickCount64();
+    g_points[piece].store(uint32_t(count), std::memory_order_relaxed);
+    g_seen[piece].store(g_look.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_drawn[piece].store(g_quarter.load(std::memory_order_relaxed), std::memory_order_relaxed);
     uint64_t due = next.load(std::memory_order_relaxed);
-    if (now < due || !next.compare_exchange_strong(due, now + kWindow))
-        return;
-    int best = -1;
-    uint32_t most = 0;
-    for (int i = 0; i <= kField; i++) {
-        // Dungeon props are common in towns, town pieces are rare in dungeons.
-        const uint32_t v = votes[i].exchange(0, std::memory_order_relaxed) * (i == kNoSun ? 1 : 4);
-        if (v > most) {
-            most = v;
-            best = i;
-        }
-    }
-    // Twice in a row, so a look at one corner does not turn the light.
-    if (best >= 0 && before.exchange(best, std::memory_order_relaxed) == best)
-        g_sun.store(uint8_t(best), std::memory_order_relaxed);
+    if (now >= due && next.compare_exchange_strong(due, now + 250))
+        Judge();
 }
 
 float Smooth(float from, float to, float v)
@@ -449,7 +497,8 @@ void Report(size_t count, uint32_t params, int sun, uint64_t ticks)
 
 } // namespace
 
-int SunOf(const uint8_t* normals, size_t count)
+// The piece's place in kSuns, or -1.
+static int Find(const uint8_t* normals, size_t count)
 {
     uint32_t h = 0x811C9DC5;
     const auto add = [&](uint8_t v) { h = (h ^ v) * 0x1000193; };
@@ -459,7 +508,13 @@ int SunOf(const uint8_t* normals, size_t count)
         for (size_t c = 0; c < 3; c++)
             add(normals[i * count / 16 * 3 + c]);
     const Sun* s = std::lower_bound(std::begin(kSuns), std::end(kSuns), h, [](const Sun& a, uint32_t key) { return a.key < key; });
-    return s != std::end(kSuns) && s->key == h ? s->from : -1;
+    return s != std::end(kSuns) && s->key == h ? int(s - kSuns) : -1;
+}
+
+int SunOf(const uint8_t* normals, size_t count)
+{
+    const int piece = Find(normals, count);
+    return piece < 0 ? -1 : kSuns[piece].from;
 }
 
 bool On() { return g_on.load(std::memory_order_relaxed); }
@@ -488,9 +543,9 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     uint64_t own[2];
     std::memcpy(own, mesh + 0x20, sizeof own);
     if (own[0] && own[1] == count && count >= 40) {
-        const int sun = SunOf(reinterpret_cast<const uint8_t*>(own[0]), count);
-        if (sun >= 0)
-            Vote(sun, count);
+        const int piece = Find(reinterpret_cast<const uint8_t*>(own[0]), count);
+        if (piece >= 0)
+            Vote(size_t(piece), count);
     }
     const Table& t = g_tables[g_table.load(std::memory_order_acquire)];
     const uint8_t painted = g_sun.load(std::memory_order_relaxed);
