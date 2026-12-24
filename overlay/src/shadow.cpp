@@ -18,19 +18,81 @@
 
 namespace cg::shadow {
 
+// Shadow volumes come in points of the client's mask, so a finer mask spreads them. The client counts whole faces; ours
+// count a little less than 1 where fog hides the ground, in 64ths, which a half float adds up exactly.
+const std::string_view kCount = R"(
+@group(0) @binding(1) var scene_depth: texture_2d<f32>;
+struct Face {
+    @builtin(position) screen: vec4<f32>,
+    @location(0) z: f32,
+    @location(1) @interpolate(flat) increment: f32,
+}
+@vertex fn face(@location(0) point: vec4<f32>) -> Face {
+    let finer = select(1., 4., inputs.weights.z > 0.);
+    var result: Face;
+    result.screen = vec4<f32>(point.xy * finer / inputs.dimensions.xy * vec2<f32>(2., -2.)
+        + vec2<f32>(-1., 1.), 0., 1.);
+    result.z = point.z / 4294967296.;
+    result.increment = point.w;
+    return result;
+}
+fn hidden(depth: f32) -> f32 {
+    let fog = u32(inputs.weights.y * 64.251 + 0.5);
+    if (inputs.weights.z <= 0. || fog == 0u) { return 0.; }
+    let end = 800. * pow(1.24, f32(fog & 15u));
+    let start = end * f32(fog >> 4u) / 16.;
+    return clamp((0.5 / (depth + 4.766e-7) - start) / (end - start), 0., 1.);
+}
+@fragment fn count(face: Face) -> @location(0) f32 {
+    let uv = face.screen.xy / inputs.dimensions.xy;
+    let p = mix(inputs.capture.xy, inputs.capture.zw, uv);
+    if any(p < vec2<f32>(0.)) || any(p >= inputs.dimensions.zw) { discard; }
+    let depth = textureLoad(scene_depth, vec2<i32>(p), 0).r;
+    let fade = floor(hidden(depth) * 8. + 0.5);
+    if face.z <= depth || fade > 7. { discard; }
+    return face.increment * (1. - fade / 64.);
+}
+)";
+
+const std::string_view kSelect = R"(
+@group(0) @binding(1) var winding: texture_2d<f32>;
+@fragment fn select_bucket(quad: Quad) -> @location(0) f32 {
+    let r = textureLoad(winding, vec2<i32>(quad.screen.xy), 0).r;
+    if r <= 0. { discard; }
+    let faces = ceil(r - 0.008);
+    let fade = clamp((faces - r) * 64. / max(faces, 1.), 0., 7.);
+    return inputs.weights.x * (1. - fade / 8.);
+}
+)";
+
 const std::string_view kDarken = R"(
 @group(0) @binding(1) var opacity: texture_2d<f32>;
 @group(0) @binding(2) var smoothing: sampler;
 fn mask(uv: vec2<f32>) -> f32 { return textureSampleLevel(opacity, smoothing, uv, 0.).r; }
+fn strongest(uv: vec2<f32>) -> f32 {
+    let g = textureGather(0, opacity, smoothing, uv);
+    return max(max(g.x, g.y), max(g.z, g.w));
+}
 @fragment fn darken(quad: Quad) -> @location(0) vec4<f32> {
+    let texels = vec2<f32>(textureDimensions(opacity));
+    let step = fwidth(quad.uv) * texels;
     let s = u32(max(inputs.weights.z, 0.));
-    let soft = f32((s >> 6u) & 31u) / 31.;
-    let d = (0.75 + soft * 2.) / vec2<f32>(textureDimensions(opacity));
-    let m = (mask(quad.uv + d) + mask(quad.uv - d) + mask(quad.uv + vec2<f32>(d.x, -d.y)) + mask(quad.uv + vec2<f32>(-d.x, d.y))) * 0.25;
-    let edge = fwidth(m) * 0.7;
     if (s == 0u) { return vec4<f32>(0.,0.,0., clamp(mask(quad.uv) * inputs.weights.y, 0.,1.)); }
+    let soft = f32((s >> 6u) & 31u) / 31.;
+    let reach = 0.75 + soft * 6.;
+    let d = reach / texels;
+    let e = d * vec2<f32>(1., -1.);
+    let corners = mask(quad.uv + d) + mask(quad.uv - d) + mask(quad.uv + e) + mask(quad.uv - e);
+    // Most of the picture has no shadow.
+    if (corners <= 0.) { return vec4<f32>(0.); }
+    let q = d * 0.7;
+    let sum = corners + mask(quad.uv + vec2<f32>(q.x, 0.)) + mask(quad.uv - vec2<f32>(q.x, 0.))
+        + mask(quad.uv + vec2<f32>(0., q.y)) + mask(quad.uv - vec2<f32>(0., q.y));
+    let top = max(max(strongest(quad.uv + d), strongest(quad.uv - d)), max(strongest(quad.uv + e), strongest(quad.uv - e)));
+    let m = sum * 0.125 / max(top, 0.001);
+    let edge = 0.35 * max(step.x, step.y) / reach;
     let w = clamp(soft * 0.4 + edge, 0.01, 0.4);
-    let a = smoothstep(0.42 - w, 0.42 + w, m) * f32(s & 63u) / 63.;
+    let a = smoothstep(0.42 - w, 0.42 + w, m) * top * f32(s & 63u) / 63.;
     return vec4<f32>(vec3<f32>(vec3<u32>(s >> 11u, s >> 15u, s >> 19u) & vec3<u32>(15u)) / 30., a);
 }
 )";
@@ -50,10 +112,30 @@ float Pack(const Style& style, const float* ambient)
     return float(n);
 }
 
+uint8_t FogCode(float slope, float base)
+{
+    if (!(slope < 0.0f))
+        return 0;
+    const float end = -base / slope, start = std::max((255.0f - base) / slope, 0.0f);
+    if (!(end > 800.0f) || end > 40000.0f)
+        return end > 0.0f && end <= 800.0f ? 1 : 0;
+    const int far_ = std::clamp(int(std::lround(std::log(end / 800.0f) / std::log(1.24f))), 1, 15);
+    return uint8_t(far_ | std::clamp(int(start / end * 16.0f + 0.5f), 0, 15) << 4);
+}
+
 #ifndef CG_INK_STANDALONE
 namespace {
 
-constexpr uint32_t kText = 0x3771538, kLength = 0x11F;  // str of the darken shader: pointer, length
+// The str of each shader part: where its pointer and length are, the length and how the text begins.
+struct Part {
+    uint32_t at, length;
+    std::string_view begins, ours;
+};
+const Part kParts[] = {
+    {0x3770F70, 0x3C1, "\n// Unfiltered float bindings", kCount},
+    {0x37713D0, 0xE0, "\n@group(0) @binding(1) var winding", kSelect},
+    {0x3771538, 0x11F, "\n@group(0) @binding(1) var opacity", kDarken},
+};
 constexpr uint32_t kCall = 0xB01E40, kPass = 0xB29FA0;
 // mov qword [rbp+118h], 0: the last two shader weights. Its immediate becomes the first of them.
 constexpr uint32_t kWeights = 0xB2A7DA;
@@ -82,6 +164,7 @@ Pass g_pass;
 uint64_t g_number;
 std::atomic<bool> g_ready{false}, g_on{false};
 std::mutex g_lock;
+std::atomic<uint8_t> g_fog{0};
 Style g_style{};
 float g_live = 0.0f;
 
@@ -122,21 +205,28 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
            Shadows* s)
 {
     constexpr uint64_t kMost = 32;
-    if (!s || !s->tapCount || !s->groupCount || s->groupCount > kMost)
+    if (!s || !s->tapCount || !s->groupCount)
         return g_pass(a, b, c, d, e, f, g, h, i, j, s);
     Report(*s);
     if (inklog::On())
-        inklog::Shadow(s->groupCount, s->groups[0].opacity, s->alpha, s->width, s->height);
-    if (!g_on.load(std::memory_order_relaxed))
-        return g_pass(a, b, c, d, e, f, g, h, i, j, s);
-    if (const std::unique_lock held(g_lock, std::try_to_lock); held)
+        inklog::Shadow(s->groupCount, s->groups[0].opacity, g_fog, s->width, s->height);
+    // The number in the code and the size of the mask belong together until the pass is done.
+    std::lock_guard<std::mutex> lk(g_lock);
+    if (g_on.load(std::memory_order_relaxed))
         Apply();
-    // One centred tap, and the strongest group at full, so the cut sits at the same place for every shadow.
-    uint8_t opacity[kMost], most = 1;
-    for (uint64_t n = 0; n < s->groupCount; n++)
-        most = std::max(most, opacity[n] = s->groups[n].opacity);
-    for (uint64_t n = 0; n < s->groupCount; n++)
-        s->groups[n].opacity = uint8_t(opacity[n] * 255u / most);
+    if (g_live == 0.0f)
+        return g_pass(a, b, c, d, e, f, g, h, i, j, s);
+    // One centred tap. 128 is a full shadow; the client fades some with less.
+    uint8_t opacity[kMost];
+    const uint64_t groups = std::min(s->groupCount, kMost);
+    for (uint64_t n = 0; n < groups; n++) {
+        opacity[n] = s->groups[n].opacity;
+        s->groups[n].opacity = uint8_t(std::min(opacity[n] * 255u / 128u, 255u));
+    }
+    const uint8_t alpha = s->alpha;
+    s->alpha = g_fog;
+    s->width *= 4;
+    s->height *= 4;
     const uint64_t taps = s->tapCount;
     float tap[2];
     std::memcpy(tap, s->taps[0], sizeof tap);
@@ -144,8 +234,11 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
     s->tapCount = 1;
     void* r = g_pass(a, b, c, d, e, f, g, h, i, j, s);
     s->tapCount = taps;
+    s->alpha = alpha;
+    s->width /= 4;
+    s->height /= 4;
     std::memcpy(s->taps[0], tap, sizeof tap);
-    for (uint64_t n = 0; n < s->groupCount; n++)
+    for (uint64_t n = 0; n < groups; n++)
         s->groups[n].opacity = opacity[n];
     return r;
 }
@@ -154,17 +247,29 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
 
 bool On() { return g_on.load(std::memory_order_relaxed); }
 
+void Fog(const float* line)
+{
+    const uint8_t code = line ? FogCode(line[0], line[1]) : 0;
+    if (g_fog.load(std::memory_order_relaxed) != code)
+        g_fog.store(code, std::memory_order_relaxed);
+}
+
 void Install(uint64_t image)
 {
     struct Text {
         const char* data;
         uint64_t size;
     };
-    auto* text = reinterpret_cast<Text*>(image + kText);
+    constexpr size_t kCountOfParts = std::size(kParts);
+    Text* text[kCountOfParts];
+    bool known = true;
+    for (size_t n = 0; n < kCountOfParts; n++) {
+        text[n] = reinterpret_cast<Text*>(image + kParts[n].at);
+        known &= text[n]->size == kParts[n].length && std::string_view(text[n]->data, kParts[n].length).starts_with(kParts[n].begins);
+    }
     int32_t rel;
     std::memcpy(&rel, reinterpret_cast<const void*>(image + kCall + 1), 4);
-    if (text->size != kLength || !std::string_view(text->data, kLength).starts_with("\n@group(0) @binding(1) var opacity") ||
-        *reinterpret_cast<const uint8_t*>(image + kCall) != 0xE8 || rel != int32_t(kPass) - int32_t(kCall + 5) ||
+    if (!known || *reinterpret_cast<const uint8_t*>(image + kCall) != 0xE8 || rel != int32_t(kPass) - int32_t(kCall + 5) ||
         std::memcmp(reinterpret_cast<const void*>(image + kWeights), kWeightsCode, sizeof kWeightsCode) != 0) {
         Log("shadow: off, the shadow code is not the one of 0.1.825a");
         return;
@@ -179,18 +284,26 @@ void Install(uint64_t image)
     }
     g_pass = reinterpret_cast<Pass>(image + kPass);
     g_number = image + kWeights + 7;
-    DWORD old = 0;
-    if (!VirtualProtect(text, sizeof *text, PAGE_READWRITE, &old)) {
-        Log("shadow: off, the shader could not be replaced (%lu)", GetLastError());
-        return;
+    const auto write = [](Text* at, const Text& value) {
+        DWORD old = 0;
+        if (!VirtualProtect(at, sizeof *at, PAGE_READWRITE, &old))
+            return false;
+        *at = value;
+        VirtualProtect(at, sizeof *at, old, &old);
+        return true;
+    };
+    Text before[kCountOfParts];
+    size_t written = 0;
+    for (; written < kCountOfParts; written++) {
+        before[written] = *text[written];
+        if (!write(text[written], {kParts[written].ours.data(), kParts[written].ours.size()}))
+            break;
     }
-    const Text before = *text;
-    *text = {kDarken.data(), kDarken.size()};
     const int32_t to = int32_t(int64_t(at - (image + kCall + 5)));
-    const bool done = codewrite::Swap(image + kCall + 1, 4, reinterpret_cast<const uint8_t*>(&rel), reinterpret_cast<const uint8_t*>(&to), 0) == codewrite::kDone;
-    if (!done)
-        *text = before;
-    VirtualProtect(text, sizeof *text, old, &old);
+    const bool done = written == kCountOfParts && codewrite::Swap(image + kCall + 1, 4, reinterpret_cast<const uint8_t*>(&rel), reinterpret_cast<const uint8_t*>(&to), 0) == codewrite::kDone;
+    // The parts are only good together.
+    for (size_t n = 0; !done && n < written; n++)
+        write(text[n], before[n]);
     g_ready = done;
     Log(done ? "shadow: drawn shadows ready" : "shadow: off, the shadow code could not be written");
 }

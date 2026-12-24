@@ -44,6 +44,6 @@ struct MapPart {
     float agreed, off;
 };
 void Scenery(const MapPart& part);
-void Shadow(size_t groups, uint32_t opacity, uint32_t alpha, uint32_t width, uint32_t height);
+void Shadow(size_t groups, uint32_t opacity, uint32_t fog, uint32_t width, uint32_t height);
 
 } // namespace cg::inklog

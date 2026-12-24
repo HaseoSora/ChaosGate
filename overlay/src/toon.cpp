@@ -532,6 +532,8 @@ void Scenery(const Context& c, float* colour, size_t count)
     scenery::Part(c.mesh, reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
                   whole ? reinterpret_cast<const float*>(screen->data) + c.begin * 4 : nullptr, reinterpret_cast<const float*>(slot[-3]),
                   colour, count, uint32_t(slot[4]));
+    if (slot[4] & 1u << 18 && slot[6] && shadow::On())
+        shadow::Fog(*reinterpret_cast<const float* const*>(slot[6]));
 }
 
 void Lit(const Context& c, float* colour, size_t count)

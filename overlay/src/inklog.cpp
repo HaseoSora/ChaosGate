@@ -226,14 +226,18 @@ void Scenery(const MapPart& p)
     g_vertices = parts = lit = 0;
 }
 
-void Shadow(size_t groups, uint32_t opacity, uint32_t alpha, uint32_t width, uint32_t height)
+void Shadow(size_t groups, uint32_t opacity, uint32_t fog, uint32_t width, uint32_t height)
 {
     const uint64_t now = GetTickCount64();
     std::lock_guard<std::mutex> lk(g_state);
+    static uint32_t passes = 0;
+    passes++;
     if (now - g_shadowAt < 1000)
         return;
+    Line("ground shadows: %zu groups, opacity %u, fog %02X, mask %ux%u, %u passes in %llu ms", groups, opacity, fog, width, height, passes,
+         (unsigned long long)(now - g_shadowAt));
+    passes = 0;
     g_shadowAt = now;
-    Line("ground shadows: %zu groups, opacity %u, alpha %u, mask %ux%u", groups, opacity, alpha, width, height);
 }
 
 } // namespace cg::inklog
