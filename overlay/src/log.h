@@ -27,5 +27,7 @@ bool InLog();
 std::wstring HomeDir();
 std::string ToUtf8(const std::wstring& w);
 bool RunningUnderWine();
+// "Linux" or "Darwin" under Wine, empty on Windows.
+std::string HostSysname();
 
 } // namespace cg

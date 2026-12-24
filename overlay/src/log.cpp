@@ -77,6 +77,22 @@ bool RunningUnderWine()
     return wine;
 }
 
+std::string HostSysname()
+{
+#ifdef CG_TEST
+    wchar_t t[32] = L"";
+    if (GetEnvironmentVariableW(L"CHAOSGATE_TEST_SYSNAME", t, 32) > 0)
+        return !wcscmp(t, L"darwin") ? "Darwin" : ToUtf8(t);
+#endif
+    using Fn = void(CDECL*)(const char**, const char**);
+    auto fn = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version");
+    const char* sys = nullptr;
+    const char* release = nullptr;
+    if (fn)
+        fn(&sys, &release);
+    return sys ? sys : "";
+}
+
 std::string ToUtf8(const std::wstring& w)
 {
     if (w.empty())

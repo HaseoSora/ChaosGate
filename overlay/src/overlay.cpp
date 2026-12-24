@@ -317,6 +317,18 @@ bool ViewportSetting()
     return value;
 }
 
+// Gamescope (Steam Deck's Gaming Mode) shows one window at a time, so a second one would cover the game.
+bool OneWindowDesktop()
+{
+    static const bool one = [] {
+        const bool on = GetEnvironmentVariableW(L"GAMESCOPE_WAYLAND_DISPLAY", nullptr, 0) > 0;
+        if (on)
+            Log("overlay: windows outside the game stay off in gamescope");
+        return on;
+    }();
+    return one;
+}
+
 int CreateViewportSurface(ImGuiViewport* vp, ImU64, const void*, ImU64* out)
 {
     return (int)CreateSurface(g_backendDevice, (HWND)vp->PlatformHandleRaw, (VkSurfaceKHR*)out);
@@ -585,6 +597,11 @@ void KeepGameInFront()
     for (int i = 1; i < pio.Viewports.Size; i++) {
         if ((HWND)pio.Viewports[i]->PlatformHandleRaw != fg)
             continue;
+        // A window manager can refuse or undo this; asking every frame would make the two windows fight.
+        static double next = 0.0;
+        if (ImGui::GetTime() < next)
+            return;
+        next = ImGui::GetTime() + 0.25;
         const bool ok = SetForegroundWindow(g_hwnd) != 0;
         // The outside window's focus loss reached ImGui, the game window's gain did not (sent inside the frame).
         if (ok)
@@ -961,7 +978,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         // ChaosGate's settings write multi_viewport; picked up within a second.
         if (ImGui::GetTime() >= g_nextViewportCheck) {
             g_nextViewportCheck = ImGui::GetTime() + 1.0;
-            const bool want = ViewportSetting() && ops.Outside();
+            const bool want = ViewportSetting() && !OneWindowDesktop() && ops.Outside();
             if (want != g_viewports) {
                 g_viewports = want;
                 if (want) {

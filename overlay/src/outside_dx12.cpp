@@ -10,9 +10,12 @@ namespace cg::dx12::outside {
 namespace {
 
 bool g_failed = false;
+// This DXGI refused the preferred swapchain settings.
+bool g_plain = false;
 thread_local bool t_own = false;
 
 constexpr double kRefresh = 0.1;
+constexpr double kStuck = 0.5;
 constexpr DWORD kResizeWaitMs = 2000;
 
 struct Own {
@@ -25,6 +28,8 @@ struct WindowData : ImGui_ImplDX12_ViewportData {
     using ImGui_ImplDX12_ViewportData::ImGui_ImplDX12_ViewportData;
     uint64_t picture = 0;
     double drawnAt = -1.0;
+    double waitingSince = -1.0;
+    bool tearing = false;
 };
 
 uint64_t Mix(uint64_t h, const void* data, size_t size)
@@ -88,7 +93,19 @@ void DropSwapchain(ImGui_ImplDX12_ViewportData* vd)
     SafeRelease(vd->SwapChain);
 }
 
-bool MakeSwapchain(ImGui_ImplDX12_Data* bd, ImGui_ImplDX12_ViewportData* vd, HWND hwnd, ImVec2 size)
+HRESULT CreateSwapchain(ImGui_ImplDX12_Data* bd, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1& sd, IDXGISwapChain1** sc)
+{
+#ifdef CG_TEST
+    wchar_t t[8] = L"";
+    if (GetEnvironmentVariableW(L"CHAOSGATE_TEST_OUTSIDE_FAIL", t, 8) && (sd.Flags || wcscmp(t, L"first")))
+        return E_FAIL;
+#endif
+    Own own;
+    const HRESULT hr = bd->pdxgiFactory->CreateSwapChainForHwnd(bd->pCommandQueue, hwnd, &sd, nullptr, nullptr, sc);
+    return SUCCEEDED(hr) && !*sc ? E_FAIL : hr;
+}
+
+bool MakeSwapchain(ImGui_ImplDX12_Data* bd, WindowData* vd, HWND hwnd, ImVec2 size)
 {
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     sd.BufferCount = vd->NumFramesInFlight;
@@ -101,18 +118,16 @@ bool MakeSwapchain(ImGui_ImplDX12_Data* bd, ImGui_ImplDX12_ViewportData* vd, HWN
     sd.Scaling = DXGI_SCALING_NONE;
     sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT | (bd->tearingSupport ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
     IDXGISwapChain1* sc = nullptr;
-    HRESULT hr;
-    {
-        Own own;
-        hr = bd->pdxgiFactory->CreateSwapChainForHwnd(vd->CommandQueue, hwnd, &sd, nullptr, nullptr, &sc);
+    HRESULT hr = g_plain ? E_FAIL : CreateSwapchain(bd, hwnd, sd, &sc);
+    if (FAILED(hr)) {
+        if (!g_plain)
+            Log("dx12: outside swapchain refused (0x%08lX); trying plain settings", (unsigned long)hr);
+        g_plain = true;
+        sd.Scaling = DXGI_SCALING_STRETCH;
+        sd.Flags = 0;
+        hr = CreateSwapchain(bd, hwnd, sd, &sc);
     }
-#ifdef CG_TEST
-    if (sc && GetEnvironmentVariableW(L"CHAOSGATE_TEST_OUTSIDE_FAIL", nullptr, 0)) {
-        SafeRelease(sc);
-        hr = E_FAIL;
-    }
-#endif
-    if (FAILED(hr) || !sc) {
+    if (FAILED(hr)) {
         Fail("CreateSwapChainForHwnd", hr);
         return false;
     }
@@ -136,9 +151,39 @@ bool MakeSwapchain(ImGui_ImplDX12_Data* bd, ImGui_ImplDX12_ViewportData* vd, HWN
         vd->FrameCtx[i].RenderTargetCpuDescriptors = rtv;
         rtv.ptr += bd->pd3dDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
-    vd->SwapChain->SetMaximumFrameLatency(vd->NumFramesInFlight);
-    vd->SwapChainWaitableObject = vd->SwapChain->GetFrameLatencyWaitableObject();
+    vd->tearing = (sd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
+    if (sd.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+        vd->SwapChain->SetMaximumFrameLatency(vd->NumFramesInFlight);
+        vd->SwapChainWaitableObject = vd->SwapChain->GetFrameLatencyWaitableObject();
+    }
     return MakeTargets(bd, vd);
+}
+
+// False while the window's earlier frames are still queued. A Wine DXGI that never signals is not asked again.
+bool ReadyForFrame(WindowData* vd, double now)
+{
+    if (!vd->SwapChainWaitableObject)
+        return true;
+    bool ready = WaitForSingleObject(vd->SwapChainWaitableObject, 0) == WAIT_OBJECT_0;
+#ifdef CG_TEST
+    static const bool stuck = GetEnvironmentVariableW(L"CHAOSGATE_TEST_OUTSIDE_STUCK", nullptr, 0) > 0;
+    ready = ready && !stuck;
+#endif
+    if (ready) {
+        vd->waitingSince = -1.0;
+        return true;
+    }
+    if (vd->waitingSince < 0.0)
+        vd->waitingSince = now;
+    if (!RunningUnderWine() || now - vd->waitingSince < kStuck)
+        return false;
+    static bool logged = false;
+    if (!logged)
+        Log("dx12: outside swapchain never reported ready; drawing without asking it");
+    logged = true;
+    CloseHandle(vd->SwapChainWaitableObject);
+    vd->SwapChainWaitableObject = nullptr;
+    return true;
 }
 
 void CreateWindowData(ImGuiViewport* vp)
@@ -216,7 +261,7 @@ void Render(ImGuiViewport* vp, void*)
     ImGui_ImplDX12_FrameContext& fc = vd->FrameCtx[vd->FrameIndex % vd->NumFramesInFlight];
     if (bd->Fence->GetCompletedValue() < fc.FenceValue)
         return;
-    if (vd->SwapChainWaitableObject && WaitForSingleObject(vd->SwapChainWaitableObject, 0) != WAIT_OBJECT_0)
+    if (!ReadyForFrame(vd, now))
         return;
     ID3D12GraphicsCommandList* list = vd->CommandList;
     HRESULT hr = fc.CommandAllocator->Reset();
@@ -253,12 +298,16 @@ void Render(ImGuiViewport* vp, void*)
     fc.FenceValue = bd->FenceLastSignaledValue;
     {
         Own own;
-        hr = vd->SwapChain->Present(0, bd->tearingSupport ? DXGI_PRESENT_ALLOW_TEARING : 0);
+        hr = vd->SwapChain->Present(0, vd->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
     }
     if (FAILED(hr))
         return Fail("Present", hr);
     vd->picture = picture;
     vd->drawnAt = now;
+    static bool logged = false;
+    if (!logged)
+        Log("dx12: first frame drawn outside the game%s", g_plain ? " (plain swapchain)" : "");
+    logged = true;
 }
 
 } // namespace
@@ -284,6 +333,6 @@ bool Usable(DXGI_FORMAT fmt)
 
 bool OwnCall() { return t_own; }
 
-void Reset() { g_failed = false; }
+void Reset() { g_failed = g_plain = false; }
 
 } // namespace cg::dx12::outside

@@ -973,19 +973,6 @@ uint16_t HostMachine()
     return fn && fn(GetCurrentProcess(), &process, &native) ? native : 0;
 }
 
-std::string HostSysname()
-{
-    if (const std::wstring t = TestEnv(L"CHAOSGATE_TEST_SYSNAME"); !t.empty())
-        return t == L"darwin" ? "Darwin" : ToUtf8(t);
-    using Fn = void(CDECL*)(const char**, const char**);
-    auto fn = (Fn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_host_version");
-    const char* sys = nullptr;
-    const char* release = nullptr;
-    if (fn)
-        fn(&sys, &release);
-    return sys ? sys : "";
-}
-
 void NameThread(HANDLE h, const wchar_t* name)
 {
     using Fn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
