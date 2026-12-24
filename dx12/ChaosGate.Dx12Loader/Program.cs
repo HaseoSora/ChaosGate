@@ -350,7 +350,7 @@ internal static class Program
             if (which == 1)
                 return Fail("The DX12 overlay could not start. See the overlay log.", "the overlay could not install its hooks", Inactive);
             if (which == 2)
-                return Fail("The DX12 overlay stayed off because the Vulkan overlay has this game. See the overlay log.", "the overlay stayed inert (Vulkan layer requested or active)", Inactive);
+                return Fail("The DX12 overlay did not load because the Vulkan overlay is already set for this game. See the overlay log.", "the overlay stayed inert (Vulkan layer requested or active)", Inactive);
             if (which == WaitHandle.WaitTimeout)
                 return started.WaitOne(0)
                     ? Fail("The DX12 overlay is still starting. See the overlay log.", $"started, no ready signal within {StartedReadyTimeout.TotalMinutes:0} min", Inactive)

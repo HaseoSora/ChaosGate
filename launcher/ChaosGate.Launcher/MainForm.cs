@@ -48,7 +48,7 @@ public sealed class MainForm : Form
     private readonly GateButton _browseButton = new() { Text = "Browse..." };
     private readonly GateCheck _overlayCheck = new() { Text = "Load overlay and plugins" };
     private readonly GateCheck _autoLoginCheck = new() { Text = "Log in automatically" };
-    private readonly GateCheck _closeCheck = new() { Text = "Close ChaosGate after launch" };
+    private readonly GateCheck _closeCheck = new() { Text = "Close the launcher once the game starts" };
     private readonly Label _loginValue = new();
     private readonly Label _keyValue = new();
     private readonly GateButton _keyButton = new() { Text = "Change" };
@@ -208,7 +208,7 @@ public sealed class MainForm : Form
                 SetStatus("Moving ChaosGate files. Wait a moment.");
                 return;
             }
-            if (_busy && MessageBox.Show(this, "ChaosGate is still working (update or settings). Close anyway?", "ChaosGate",
+            if (_busy && MessageBox.Show(this, "An update or settings change is still running. Close ChaosGate anyway?", "ChaosGate",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                 e.Cancel = true;
         };
@@ -400,9 +400,9 @@ public sealed class MainForm : Form
         BuildUpdatesPage(_pages[2]);
         SelectPage(0);
 
-        _tips.SetToolTip(_playButton, "Updates the game first.");
-        _tips.SetToolTip(_officialButton, "The overlay still loads when the game starts from it.");
-        _tips.SetToolTip(_autoLoginCheck, "Fills in the login box through the overlay once per session, before you reach a town or field.");
+        _tips.SetToolTip(_playButton, "Updates the game if needed, then starts it.");
+        _tips.SetToolTip(_officialButton, "Opens the official launcher. If the overlay is on, it also loads in the game you start there.");
+        _tips.SetToolTip(_autoLoginCheck, "Types your saved login into the game's login box, once each time you start the game.");
 
         Controls.AddRange(new Control[] { _minButton, _closeButton, _emblem, _playButton, _updateButton, _officialButton, _cancelButton });
         Controls.AddRange(_tabs);
@@ -538,9 +538,9 @@ public sealed class MainForm : Form
     private const string Notice = "Unofficial community launcher and plugin host for .hack//Epitaph. "
                                 + "Use it at your own risk and follow the server's rules.";
 
-    private const string Facts = "- Game files are never changed. Only games it starts load the overlay.\n"
-                               + "- Game updates run official launcher code, on checked versions only.\n"
-                               + "- The login is encrypted on this PC and only typed into the login box.\n"
+    private const string Facts = "- Game files are never changed. The overlay loads only in games started from ChaosGate.\n"
+                               + "- Game updates use the official launcher's own code, and only launcher versions ChaosGate knows.\n"
+                               + "- Your login is encrypted on this PC and typed only into the game.\n"
                                + "- At the .hack//Epitaph team's request, plugins add no automation, reveal nothing the game hides "
                                + "and replace nothing players earn or buy.\n\n"
                                + "Not affiliated with the .hack//Epitaph team or the owners of .hack.";
@@ -575,7 +575,7 @@ public sealed class MainForm : Form
         _factsLabel = (Label)page.Controls[^1];
         PlaceUpdateToggles(false);
         _updateCheckBox.Enabled = _updateBetaBox.Enabled = _updater.Enabled;
-        _tips.SetToolTip(_updateBetaBox, "Testing versions may have bugs, and turning this off keeps yours until a newer release.");
+        _tips.SetToolTip(_updateBetaBox, "Testing versions may have bugs. If you turn this off, you keep the version you have until a newer normal release.");
         page.Controls.AddRange(new Control[] { _updateLabel, _checkUpdateButton, _applyUpdateButton, _updateNotesButton, _goBackButton, _repairButton,
             _updateCheckBox, _updateBetaBox });
     }
@@ -767,7 +767,7 @@ public sealed class MainForm : Form
         if (await UpdateAsync())
             await LaunchAsync(direct: true, official: _official);
         else if (_bridgeRefused)
-            await LaunchAsync(direct: false, "This official launcher version is not supported yet.");
+            await LaunchAsync(direct: false, "ChaosGate doesn't support this version of the official launcher yet.");
     }
 
     // Returns true when the game is current and ready to start.
@@ -814,7 +814,7 @@ public sealed class MainForm : Form
                 _official = new OfficialLaunch(client, update.Values.TryGetValue("sha256", out var sha) ? sha : "", args);
             if (!install.CanLaunchWith(_official))
             {
-                SetBusy(false, install.Problem ?? "Update finished, but the install is not as expected. Use the official launcher.");
+                SetBusy(false, install.Problem ?? "The update finished, but the game is not ready to start. Press \"Official launcher\" and let it check the game.");
                 return false;
             }
             SetBusy(false, string.IsNullOrEmpty(version) ? "Up to date." : $"Up to date ({version}).");
@@ -860,7 +860,7 @@ public sealed class MainForm : Form
                 return true;
             case BridgeStatus.Unsupported:
                 _bridgeRefused = BridgeClient.Available;
-                SetBusy(false, (r.Error ?? "This official launcher version is not supported yet.") + " Use \"Official launcher\".");
+                SetBusy(false, (r.Error ?? "ChaosGate doesn't support this version of the official launcher yet.") + " Press \"Official launcher\" instead.");
                 return false;
             default:
                 SetBusy(false, what + ": " + (r.Error ?? "unknown error"));
@@ -928,7 +928,7 @@ public sealed class MainForm : Form
         try
         {
             LoginStore.Save(dlg.Username, dlg.Password);
-            SetStatus(_autoLoginCheck.Checked ? "Login saved." : "Login saved. Automatic login is off.");
+            SetStatus(_autoLoginCheck.Checked ? "Login saved." : "Login saved, but \"Log in automatically\" is off.");
         }
         catch (Exception ex)
         {
@@ -973,10 +973,10 @@ public sealed class MainForm : Form
                 _clientRow.Set($"{i.ClientVersion}, installed", Level.Good);
                 break;
             case ClientState.Changed:
-                _clientRow.Set($"{i.ClientVersion}, update waiting", Level.Warn);
+                _clientRow.Set($"{i.ClientVersion}. Press Play to check for updates.", Level.Warn);
                 break;
             case ClientState.UpdatePending:
-                _clientRow.Set("Update interrupted. Play finishes it.", Level.Warn);
+                _clientRow.Set("The last update was interrupted. Press Play to finish it.", Level.Warn);
                 break;
             default:
                 _clientRow.Set(i.Problem ?? "Not found", Level.Bad);
@@ -1011,7 +1011,7 @@ public sealed class MainForm : Form
         if (i.Endpoint.Length == 0)
             _serverRow.Set("Unknown", Level.Off);
         else if (!ServerProbe.TryParse(i.Endpoint, out _, out _))
-            _serverRow.Set(setUp ? "Public, ready" : "Public, set up on next Play", setUp ? Level.Good : Level.Warn);
+            _serverRow.Set(setUp ? "Public, ready" : "Public. Play sets up the connection.", setUp ? Level.Good : Level.Warn);
         else if (_serverUp == null ||!_serverProbed.Equals(i.Endpoint, StringComparison.OrdinalIgnoreCase))
             _serverRow.Set("Checking...", Level.Off);
         else if (_serverUp == false)
@@ -1019,7 +1019,7 @@ public sealed class MainForm : Form
         else if (setUp)
             _serverRow.Set("Reachable", Level.Good, ReachableTip);
         else
-            _serverRow.Set("Reachable, set up on next Play", Level.Warn, ReachableTip);
+            _serverRow.Set("Reachable. Play sets up the connection.", Level.Warn, ReachableTip);
     }
 
     // A connection only shows the server is up; the game asks for the login state itself.
@@ -1118,7 +1118,7 @@ public sealed class MainForm : Form
         var enabled = Plugins.EnabledStatus();
         if (!_overlayCheck.Checked)
         {
-            _pluginsRow.Set(enabled.Count == 0 ? "None enabled" : $"{enabled.Count} enabled, off with the overlay", Level.Off);
+            _pluginsRow.Set(enabled.Count == 0 ? "None enabled" : $"{enabled.Count} enabled, but the overlay is off", Level.Off);
             return;
         }
         if (enabled.Count == 0)
@@ -1147,21 +1147,21 @@ public sealed class MainForm : Form
         var user = LoginStore.LoadUsername();
         if (user != null && LoginStore.IsCreateName(user))
         {
-            const string create = "The saved name ends in _C, which makes the server create the account again. Automatic login is off until you save it without _C.";
-            _loginRow.Set("Ends in _C. Save it again.", Level.Warn, create);
+            const string create = "The saved name ends in _C, which makes the server create the account again. Automatic login stays off until you save the name without _C.";
+            _loginRow.Set("The name ends in _C. Save it without _C.", Level.Warn, create);
             _loginValue.Text = create;
             _loginValue.ForeColor = T.Warn;
         }
         else if (user != null)
         {
-            _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, saved, automatic" : $"{user}, automatic login off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
+            _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, logs in automatically" : $"{user}, automatic login off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
             _loginValue.Text = "Login saved for " + user;
             _loginValue.ForeColor = Fore;
         }
         else if (LoginStore.Exists)
         {
-            const string unreadable = "The saved login can't be read on this PC or account. Set it again.";
-            _loginRow.Set("Can't be read. Set it again.", Level.Warn, unreadable);
+            const string unreadable = "The saved login can't be read on this PC or Windows account. Enter it again.";
+            _loginRow.Set("Can't be read. Enter it again.", Level.Warn, unreadable);
             _loginValue.Text = unreadable;
             _loginValue.ForeColor = T.Warn;
         }
@@ -1310,7 +1310,7 @@ public sealed class MainForm : Form
             {
                 Program.Log(StartDiagnostics.Describe(facts, direct, install.Backend, overlayState, envSet, StartDiagnostics.InheritedLoaderVariables()));
             }
-            SetStatus((note != null ? note + " " : "") + (direct ? "Game started" : "Official launcher started") + (overlay ? " with the overlay." : " without the overlay.")
+            SetStatus((note != null ? note + " " : "") + (direct ? "Game started" : "Official launcher started") + (!overlay ? " without the overlay." : warning != null || inject != null ? "." : " with the overlay.")
                       + (block != null ? " " + OverlayOffText(block) : "") + (warning != null ? " " + warning : "")
                       + (inject != null ? " Loading the DX12 overlay..." : ""));
             if (block != null)

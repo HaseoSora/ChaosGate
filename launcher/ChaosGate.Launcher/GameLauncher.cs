@@ -38,7 +38,7 @@ public static class GameLauncher
                                       bool layerPath = false, List<string>? envSet = null)
     {
         if (!install.CanLaunchWith(official))
-            throw new IOException("The client is not in the state the official launcher left it. Use Play instead.");
+            throw new IOException("The game files changed since the last update check. Press Play again.");
 
         var clientDir = Path.GetDirectoryName(install.Client)!;
         var psi = new ProcessStartInfo(install.Client)

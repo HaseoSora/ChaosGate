@@ -96,7 +96,7 @@ public sealed class Worker : MarshalByRefObject
             string hash = Sha256(exe);
             if (Array.IndexOf(Supported, hash) < 0)
             {
-                Out("ERROR This version of the official launcher is not supported yet (sha256 " + hash.Substring(0, 12) + "). Use the official launcher.");
+                Out("ERROR ChaosGate doesn't support this version of the official launcher yet (sha256 " + hash.Substring(0, 12) + ").");
                 return Program.Unsupported;
             }
             // The official launcher comes from a download, so it may carry a zone mark that LoadFrom refuses (0x80131515); its hash is checked above.
@@ -124,7 +124,7 @@ public sealed class Worker : MarshalByRefObject
             if (inner == ex && (inner is MissingMemberException || inner is TargetParameterCountException || inner is AmbiguousMatchException
                 || inner is InvalidCastException || inner is ArgumentException))
             {
-                Out("ERROR This version of the official launcher is not supported yet (" + inner.Message + "). Use the official launcher.");
+                Out("ERROR ChaosGate doesn't support this version of the official launcher yet (" + inner.Message + ").");
                 return Program.Unsupported;
             }
             Out("ERROR " + (string.IsNullOrEmpty(inner.Message) ? inner.GetType().Name : inner.Message));

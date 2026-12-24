@@ -350,7 +350,7 @@ internal sealed class AppUpdater
     public CheckResult Evaluate(AppRelease r)
     {
         if (r.Format != AppReleases.Format)
-            return new CheckResult(CheckKind.Manual, "A newer ChaosGate may be out. Download it from the release page.");
+            return new CheckResult(CheckKind.Manual, "This version can't read the newest release. Look for a newer ChaosGate on the release page.");
         if (AppReleases.Check(r, Keys) is { } bad)
             return new CheckResult(CheckKind.Refused, bad);
         if (!PluginSignature.AppUrl(r.DownloadUrl) || !AppReleases.DownloadFitsChannel(r))
@@ -376,8 +376,8 @@ internal sealed class AppUpdater
         {
             "start" => " It did not start last time.",
             "install" => " It did not install last time.",
-            "back" => " You went back from it last time.",
-            _ => " ChaosGate went back from it last time.",
+            "back" => " Last time, you went back to the older version.",
+            _ => " Last time, ChaosGate went back to the older version.",
         };
     }
 
