@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.41
+
+- In windows outside the game you can type in search boxes, and quick clicks work.
+- The launcher shows how many plugins are on. Hover over the row for their names.
+
 ## 0.8.40
 
 - Inkwell: Lia Fail's light no longer changes with the camera.
