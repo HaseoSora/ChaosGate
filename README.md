@@ -14,33 +14,35 @@ Game files are never changed. A saved login is encrypted for your Windows user.
 
 Plugins install from the plugin manager in game (Insert).
 
-The overlay works with both of the game's renderers, Vulkan and DX12. Choose the renderer under Game settings in ChaosGate, or in the official launcher's settings. Both change the same setting.
+The overlay works when the game runs on Vulkan or DirectX 12 (DX12), not on OpenGL. With the renderer on Automatic it only loads if the game picks Vulkan. If it doesn't appear, choose Vulkan or DirectX 12 yourself.
+
+Close the game, then choose the renderer under Game settings in ChaosGate or in the official launcher's settings. Both change the same setting.
 
 ### Linux and Mac
 
 ChaosGate is made for Windows. Players test it on Linux and Mac; we don't.
 
 - **Linux (Wine or Proton):** Vulkan and DX12 both work.
-- **Mac (CrossOver):** use DX12.
+- **Mac (CrossOver):** use DX12. HD Text and texture packs do not work there yet.
 
 For Vulkan on Linux, ChaosGate installs the Khronos Vulkan loader in the Wine prefix. It stays there after you close the game, and the game uses it even when you start it without ChaosGate. To remove it, run `"ChaosGate Launcher.exe" --wine-undo` in the same prefix.
 
-With Vulkan under Proton, HD Text can flicker in chat. To avoid it, use DX12 or set the chat font to Type 2 or 3.
+With Vulkan under Proton, HD Text can flicker in chat. To avoid it, use DX12 or set the font to Type 2 or 3 in the game's F1 menu, under Chat.
 
 ## Updates
 
-ChaosGate and its plugins update from GitHub. Every release is signed and checked before it installs. Your settings, login and plugins are kept.
+ChaosGate and the official plugins update from GitHub. Every one of these updates is signed and checked before it installs. Third-party plugins update from their own list and are not signed by ChaosGate. Your settings, login and plugins are kept.
 
 ## Features
 
-- Plugin manager in game (Insert). You can minimize it to its title bar. It fades while you drag a slider, so you can see the HUD behind it, and it scales with the game window.
+- Plugin manager in game (Insert). You can minimize it to its title bar. It fades while you drag a slider, so you can see the HUD behind it, and its contents zoom when you resize it.
 - Official plugins come from a signed list. You can add third-party plugin lists under Settings, Plugins. Their plugins show a THIRD-PARTY badge and update only from their own list.
 - If an official plugin has the same name as a third-party plugin you installed, or a very similar one, yours does not load and shows CONFLICT. You can uninstall it or replace it with the official one.
 - The Updates page lists recently updated plugins with the date and what changed.
 - When you uninstall a plugin, you can choose to delete its settings too.
 - Copy and paste work in ChaosGate's text boxes.
-- HD texture packs, including packs with BC1 and BC3 textures. Textures the game has already loaded can change without a restart.
-- CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. Plugin windows stay sharp unless you turn on "Filter plugin windows too". ChaosGate's own windows always stay sharp.
+- HD texture packs, including packs with BC1 and BC3 textures. Textures the game has already loaded can often change without a restart; ChaosGate says when one is needed.
+- CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. Plugin windows stay sharp unless you turn on "Filter plugin windows too". ChaosGate's own windows stay sharp, except while a plugin has a pop-up open.
 - ItemIcons shows armour slot and weight (light, medium, heavy) on armour icons.
 - For plugin makers: plugin API up to level 24. See [docs/PLUGINS.md](docs/PLUGINS.md).
 
