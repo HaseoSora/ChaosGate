@@ -15,8 +15,8 @@ struct Style {
     float flames;     // light of flames and spells
 };
 
-constexpr uint8_t kNoSun = 72;
-// Where the light of a known map piece comes from in steps of 5 degrees, kNoSun indoors, -1 for an unknown piece.
+constexpr uint8_t kNoSun = 72, kField = 73;
+// Where the light of a known map piece comes from in steps of 5 degrees, kNoSun indoors, kField for a field, -1 for an unknown piece.
 // normals are the piece's own, 3 signed bytes each.
 int SunOf(const uint8_t* normals, size_t count);
 

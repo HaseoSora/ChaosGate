@@ -8,13 +8,17 @@
 namespace cg::area {
 
 // A set the client lights a model with.
-void Seen(const inklog::SceneLight* lights, size_t count, double seconds);
+void Seen(const inklog::SceneLight* lights, size_t count, const float* ambient, double seconds);
 
-// Toward the main light, in the world. False when the area has none or it is not known yet.
-bool Sun(float* dir);
+struct Light {
+    float dir[3];  // toward the main light, in the world
+    float ambient[3], colour[3];
+};
+// False when the area has no main light or it is not known yet.
+bool Main(Light& light);
 
 struct Lamp {
-    float at[3], colour[3], range;  // colour times strength
+    float at[3], colour[3], nearest, range;  // colour times strength; full light up to nearest
 };
 struct Lamps {
     int count;

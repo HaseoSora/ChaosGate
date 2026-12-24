@@ -31,12 +31,17 @@ struct Table {
     float lift[256], painted[256], facing[256];
     float indoors[256], raise[256];
     float cold[3], warm[3], coldIndoors[3], warmIndoors[3], direction, glow, own, rich, flames;
+    // Fields, by the cosine to the sun: what the light changes by, how lit it is, and what turns a colour into its paint.
+    float relit[256][3], sunny[256], paint[256], coldField[3], warmField[3];
+    bool area;
 };
 
 std::atomic<bool> g_ready{false}, g_on{false};
 // A reader takes the newest finished copy.
 Table g_tables[4];
 std::atomic<uint32_t> g_table{0};
+std::mutex g_fill;
+Style g_style{};
 // Pieces the game adds itself take the light of the map they stand in.
 std::atomic<uint8_t> g_sun{kNoSun};
 
@@ -101,7 +106,7 @@ void Keep(const float* clip, const float* at, float radius, bool reached, double
 void Vote(int sun, size_t count)
 {
     constexpr uint64_t kWindow = 250;
-    static std::atomic<uint32_t> votes[kNoSun + 1];
+    static std::atomic<uint32_t> votes[kField + 1];
     static std::atomic<uint64_t> next{0};
     static std::atomic<int> before{-1};
     votes[sun].fetch_add(uint32_t(count), std::memory_order_relaxed);
@@ -111,7 +116,7 @@ void Vote(int sun, size_t count)
         return;
     int best = -1;
     uint32_t most = 0;
-    for (int i = 0; i <= kNoSun; i++) {
+    for (int i = 0; i <= kField; i++) {
         // Dungeon props are common in towns, town pieces are rare in dungeons.
         const uint32_t v = votes[i].exchange(0, std::memory_order_relaxed) * (i == kNoSun ? 1 : 4);
         if (v > most) {
@@ -130,7 +135,65 @@ float Smooth(float from, float to, float v)
     return t * t * (3.0f - 2.0f * t);
 }
 
-void Fill(const Style& style, Table& t)
+float Grey(const float* c) { return 0.30f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+
+// The hue of a colour at the brightness of white.
+void Hue(const float* c, float low, float high, float* out)
+{
+    const float grey = std::max(Grey(c), 1e-3f);
+    for (int i = 0; i < 3; i++)
+        out[i] = std::clamp(c[i] / grey, low, high);
+}
+
+// A drawn colour moved toward the hue of the area's light, as bright as it was.
+void Blend(const float* drawn, float share, const float* light, float weight, float* out)
+{
+    float a[3], b[3];
+    Hue(drawn, 0.0f, 9.0f, a);
+    Hue(light, 0.6f, 1.6f, b);
+    for (int c = 0; c < 3; c++)
+        a[c] = std::pow(a[c], share) * std::pow(b[c], weight);
+    const float scale = Grey(drawn) / std::max(Grey(a), 1e-3f);
+    for (int c = 0; c < 3; c++)
+        out[c] = std::clamp(a[c] * scale, 0.45f, 1.5f);
+}
+
+// Less for a light that has a colour of its own.
+float Plain(const float* c)
+{
+    const float top = std::max({c[0], c[1], c[2]});
+    return 1.0f - 0.9f * (top - std::min({c[0], c[1], c[2]})) / std::max(top, 1e-3f);
+}
+
+// The client lights a field once when it loads: paint * (ambient + facing * sun). The smooth light is taken out again and put
+// back with a drawn edge. Flat ground keeps its brightness.
+void FillField(const Style& style, const area::Light& light, const float* cold, const float* warm, Table& t)
+{
+    const float lift = 1.0f + 0.25f * std::clamp(style.lift, 0.0f, 1.0f), ground = std::max(light.dir[2], 0.3f);
+    const float shade = std::clamp(style.shade, 0.0f, 1.0f) * 0.85f * Plain(light.ambient),
+                sun = std::clamp(style.warm, 0.0f, 1.0f) * Plain(light.colour), *A = light.ambient, *S = light.colour;
+    float blue[3], gold[3];
+    Hue(cold, 0.0f, 9.0f, blue);
+    Hue(warm, 0.0f, 9.0f, gold);
+    for (int c = 0; c < 3; c++) {
+        t.coldField[c] = 1.0f + (blue[c] - 1.0f) * shade;
+        t.warmField[c] = 1.0f + (gold[c] - 1.0f) * sun;
+    }
+    for (int i = 0; i < 256; i++) {
+        const float facing = float(i) / 255.0f, drawn = ground * Smooth(0.04f, 0.30f, facing) + std::max(facing - ground, 0.0f) * 0.6f,
+                    now = facing + (drawn - facing) * t.direction;
+        float most = 0.0f;
+        for (int c = 0; c < 3; c++) {
+            const float full = A[c] + facing * S[c];
+            most = std::max(most, full);
+            t.relit[i][c] = (A[c] + ground * S[c]) / std::max(A[c] * lift + ground * S[c], 0.02f) * (A[c] * lift + now * S[c]) / std::max(full, 0.02f);
+        }
+        t.sunny[i] = std::min(now / ground, 1.0f);
+        t.paint[i] = 256.0f / 255.0f / std::max(most, 0.05f);
+    }
+}
+
+void Fill(const Style& style, const area::Light* light, Table& t)
 {
     constexpr float kCold[3] = {0.62f, 0.76f, 1.12f}, kWarm[3] = {1.20f, 1.06f, 0.76f};
     // Blue-grey of the same brightness as white.
@@ -148,10 +211,19 @@ void Fill(const Style& style, Table& t)
         t.painted[i] = Smooth(0.35f, 0.9f, light);
         t.facing[i] = Smooth(-0.02f, 0.30f, side);
     }
+    float cold[3], sunlit[3], room[3];
+    std::memcpy(cold, kCold, sizeof cold);
+    std::memcpy(sunlit, kWarm, sizeof sunlit);
+    std::memcpy(room, kIndoors, sizeof room);
+    if (light) {
+        Blend(kCold, 0.6f, light->ambient, 0.8f, cold);
+        Blend(kWarm, 0.6f, light->colour, 0.6f, sunlit);
+        Blend(kIndoors, 0.4f, light->ambient, 0.6f, room);
+    }
     for (int c = 0; c < 3; c++) {
-        t.cold[c] = 1.0f + (kCold[c] - 1.0f) * shade;
-        t.coldIndoors[c] = 1.0f + (kIndoors[c] - 1.0f) * shade * 0.45f;
-        t.warm[c] = 1.0f + (kWarm[c] - 1.0f) * warm;
+        t.cold[c] = 1.0f + (cold[c] - 1.0f) * shade;
+        t.coldIndoors[c] = 1.0f + (room[c] - 1.0f) * shade * 0.45f;
+        t.warm[c] = 1.0f + (sunlit[c] - 1.0f) * warm;
         t.warmIndoors[c] = 1.0f + (kWarm[c] - 1.0f) * warm * 0.35f;
     }
     t.direction = std::clamp(style.direction, 0.0f, 1.0f);
@@ -159,11 +231,26 @@ void Fill(const Style& style, Table& t)
     t.rich = 0.60f * warm;
     t.glow = 0.30f * std::clamp(style.lift, 0.0f, 1.0f);
     t.flames = std::clamp(style.flames, 0.0f, 1.0f);
+    t.area = light != nullptr;
+    if (light)
+        FillField(style, *light, kCold, kWarm, t);
+}
+
+void Refill(const Style* style)
+{
+    std::lock_guard<std::mutex> lk(g_fill);
+    if (style)
+        g_style = *style;
+    area::Light light;
+    const bool known = area::Main(light);
+    const uint32_t next = (g_table.load() + 1) % 4;
+    Fill(g_style, known ? &light : nullptr, g_tables[next]);
+    g_table.store(next, std::memory_order_release);
 }
 
 // The light on one part, in the part's own space.
 struct Rays {
-    bool sun, indoors;
+    bool sun, indoors, field;
     float dir[3];
     float level;  // the cosine of flat ground, a little less
 };
@@ -193,10 +280,31 @@ void ShadeRoom(const Table& t, const Rays& r, const float* normals, float* colou
     }
 }
 
+void ShadeField(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
+{
+    // A piece without surface directions was not lit by the client.
+    const int flat = int(std::clamp(r.dir[2], 0.3f, 1.0f) * 255.0f);
+    for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
+        const bool turned = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2] >= 0.25f;
+        const float s = normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2];
+        const int facing = turned ? int(std::clamp(s, 0.0f, 1.0f) * 255.0f) : flat;
+        const int paint = int(std::clamp(std::max({colour[0], colour[1], colour[2]}) * t.paint[facing], 0.0f, 128.0f));
+        const float lit = t.painted[paint] * t.sunny[facing], up = t.lift[paint];
+        float k[3];
+        for (int c = 0; c < 3; c++)
+            k[c] = std::max(colour[c], 0.0f) * t.relit[facing][c] * up * (t.coldField[c] + (t.warmField[c] - t.coldField[c]) * lit);
+        const float most = std::max({k[0], k[1], k[2], 255.0f});
+        for (int c = 0; c < 3; c++)
+            colour[c] = k[c] * (255.0f / most);
+    }
+}
+
 void Shade(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
 {
     if (r.indoors)
         return ShadeRoom(t, r, normals, colour, count);
+    if (r.field && t.area)
+        return ShadeField(t, r, normals, colour, count);
     // Flat ground is the middle: brightening it would burn out snow and sand.
     const float more = 0.16f * t.direction / (1.0f - r.level), less = 0.50f * t.direction / (1.0f + r.level);
     for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
@@ -216,7 +324,7 @@ void Shade(const Table& t, const Rays& r, const float* normals, float* colour, s
     }
 }
 
-// Adds the light of flames and spells, falling to nothing at their range as on characters. Works where the camera sees things:
+// Adds the light of flames and spells, full up to nearest and falling evenly to nothing at their range, as on characters. Works where the camera sees things:
 // distances are the same there, and the converter has the positions on screen already. Returns how many reached the part.
 int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, const float* normals, const float* screen, float* colour, size_t count, float* ball)
 {
@@ -264,7 +372,7 @@ int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, cons
             const float square = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             if (!(square < wide))
                 continue;
-            const float length = std::max(std::sqrt(square), 1.0f), fade = 1.0f - length / range;
+            const float length = std::max(std::sqrt(square), 1.0f), fade = std::min((range - length) / std::max(range - lamp.nearest, 1.0f), 1.0f);
             const float along = n[0] * (d[0] * axes[0] + d[1] * axes[1] + d[2] * axes[2]) + n[1] * (d[0] * axes[3] + d[1] * axes[4] + d[2] * axes[5]) +
                                 n[2] * (d[0] * axes[6] + d[1] * axes[7] + d[2] * axes[8]);
             // A little past the edge, or a flame in a wall's plane would not reach it.
@@ -273,7 +381,7 @@ int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, cons
                 continue;
             // The void around rooms is painted black and stays so.
             const float painted = std::min(std::max({colour[i * 4], colour[i * 4 + 1], colour[i * 4 + 2]}) / 16.0f, 1.0f);
-            const float add = 230.0f * strength * fade * std::sqrt(fade) * std::min(facing, 1.0f) * painted;
+            const float add = 230.0f * strength * fade * std::min(facing, 1.0f) * painted;
             float* k = colour + i * 4;
             for (int c = 0; c < 3; c++)
                 k[c] += add * lamp.colour[c];
@@ -374,11 +482,13 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     const uint8_t painted = g_sun.load(std::memory_order_relaxed);
     Rays r{};
     r.indoors = painted == kNoSun;
+    r.field = painted == kField;
     place::Spot spot;
-    float sun[3];
+    area::Light main;
+    const float* sun = main.dir;
     const bool placed = place::Find(clip, spot);
     int from = -1;
-    if (placed && area::Sun(sun)) {
+    if (placed && area::Main(main)) {
         // The light on the characters, turned into the part's space.
         r.sun = true;
         r.level = 0.8f * std::max(sun[2], 0.0f);
@@ -390,13 +500,14 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
         from = (int(std::lround(std::atan2(sun[1], sun[0]) * 57.29578f)) + 360) % 360;
     } else if (!r.indoors) {
         // The direction the map was painted with, 42 degrees high.
-        const float at = float(painted) * 0.0872665f;
+        const float at = (r.field ? 63.0f : float(painted)) * 0.0872665f;
+        r.field = false;
         r.sun = true;
         r.dir[0] = 0.743f * std::cos(at);
         r.dir[1] = 0.743f * std::sin(at);
         r.dir[2] = 0.669f;
         r.level = 0.8f * r.dir[2];
-        from = painted * 5;
+        from = painted == kField ? 315 : painted * 5;
     }
     Shade(t, r, normals, colour, count);
     int burning = 0, reached = 0;
@@ -431,16 +542,20 @@ bool Stale(const float* clip)
     static std::atomic<uint64_t> looked{0};
     uint64_t last = looked.load(std::memory_order_relaxed);
     if (tick != last && looked.compare_exchange_strong(last, tick)) {
-        static float before[5];
-        float now[5] = {};
-        now[3] = place::Now().age >= 0;
-        now[4] = g_sun.load(std::memory_order_relaxed);
-        area::Sun(now);
+        constexpr int kValues = sizeof(area::Light) / sizeof(float) + 2;
+        static float before[kValues];
+        float now[kValues] = {};
+        area::Light main;
+        if (area::Main(main))
+            std::memcpy(now, &main, sizeof main);
+        now[kValues - 2] = place::Now().age >= 0;
+        now[kValues - 1] = g_sun.load(std::memory_order_relaxed);
         float change = 0.0f;
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < kValues; i++)
             change += std::fabs(now[i] - before[i]);
         if (change > 0.02f) {
             std::memcpy(before, now, sizeof before);
+            Refill(nullptr);
             Redo();
             return true;
         }
@@ -489,9 +604,7 @@ extern "C" int CgToonScenery(const cg::scenery::Style* style, uint32_t size)
         last = *style;
         Redo();
     }
-    const uint32_t next = (g_table.load() + 1) % 4;
-    Fill(*style, g_tables[next]);
-    g_table.store(next, std::memory_order_release);
+    Refill(style);
     g_on = style->on != 0;
     cg::inklog::Line("settings: scenery %u, direction %.2f, brighter %.2f, blue %.2f, warm %.2f, flames %.2f", style->on, style->direction,
                      style->lift, style->shade, style->warm, style->flames);

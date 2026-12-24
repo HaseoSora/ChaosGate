@@ -12,16 +12,16 @@ namespace {
 std::mutex g_lock;
 
 struct Vote {
-    float dir[3];
+    Light light;
     int count;
 };
 Vote g_votes[8];
-float g_sun[3], g_before[3];
+Light g_sun, g_before;
 bool g_has = false, g_had = false;
 double g_next = 0.0;
 
 struct Flame {
-    float at[3], colour[3], range, power, target;
+    float at[3], colour[3], nearest, range, power, target;
     double seen;
     uint32_t set;
     bool used;
@@ -38,12 +38,17 @@ bool Same(const float* a, const float* b, float most)
     return true;
 }
 
-void Count(const float* dir, double now)
+bool Same(const Light& a, const Light& b)
+{
+    return Same(a.dir, b.dir, 0.01f) && Same(a.ambient, b.ambient, 0.03f) && Same(a.colour, b.colour, 0.03f);
+}
+
+void Count(const Light& light, double now)
 {
     for (Vote& v : g_votes) {
-        if (v.count && !Same(v.dir, dir, 0.01f))
+        if (v.count && !Same(v.light, light))
             continue;
-        std::memcpy(v.dir, dir, sizeof v.dir);
+        v.light = light;
         v.count++;
         break;
     }
@@ -52,11 +57,11 @@ void Count(const float* dir, double now)
     g_next = now + 0.25;
     // Menus light their own models, so the light most models get counts, twice in a row.
     const Vote* best = std::max_element(std::begin(g_votes), std::end(g_votes), [](const Vote& a, const Vote& b) { return a.count < b.count; });
-    if (g_had && Same(g_before, best->dir, 0.01f)) {
-        std::memcpy(g_sun, best->dir, sizeof g_sun);
-        g_has = g_sun[0] != 0.0f || g_sun[1] != 0.0f || g_sun[2] != 0.0f;
+    if (g_had && Same(g_before, best->light)) {
+        g_sun = best->light;
+        g_has = g_sun.dir[0] != 0.0f || g_sun.dir[1] != 0.0f || g_sun.dir[2] != 0.0f;
     }
-    std::memcpy(g_before, best->dir, sizeof g_before);
+    g_before = best->light;
     g_had = true;
     for (Vote& v : g_votes)
         v.count = 0;
@@ -82,9 +87,10 @@ void Move(double now)
 
 } // namespace
 
-void Seen(const inklog::SceneLight* lights, size_t count, double now)
+void Seen(const inklog::SceneLight* lights, size_t count, const float* ambient, double now)
 {
-    float dir[3] = {};
+    Light main{};
+    std::memcpy(main.ambient, ambient, sizeof main.ambient);
     for (size_t i = 0; i < count; i++) {
         const inklog::SceneLight& l = lights[i];
         if (l.kind == 2 || l.kind == 4)
@@ -92,14 +98,16 @@ void Seen(const inklog::SceneLight* lights, size_t count, double now)
         const float n = std::sqrt(l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2]);
         if (!(n > 1e-4f))
             continue;
-        for (int c = 0; c < 3; c++)
-            dir[c] = -l.dir[c] / n;
+        for (int c = 0; c < 3; c++) {
+            main.dir[c] = -l.dir[c] / n;
+            main.colour[c] = l.colour[c] * std::clamp(l.intensity, 0.0f, 3.0f);
+        }
         break;
     }
     std::lock_guard<std::mutex> lk(g_lock);
-    Count(dir, now);
+    Count(main, now);
     // Lights of a menu stand in another world.
-    if (g_has && !Same(dir, g_sun, 0.01f))
+    if (g_has && !Same(main.dir, g_sun.dir, 0.01f))
         return;
     g_set++;
     for (size_t i = 0; i < count; i++) {
@@ -130,6 +138,7 @@ void Seen(const inklog::SceneLight* lights, size_t count, double now)
         }
         std::memcpy(mine->at, l.at, sizeof mine->at);
         std::memcpy(mine->colour, l.colour, sizeof mine->colour);
+        mine->nearest = std::clamp(l.nearest, 0.0f, l.range);
         mine->range = l.range;
         mine->target = std::clamp(l.intensity, 0.0f, 3.0f);
         mine->seen = now;
@@ -137,10 +146,10 @@ void Seen(const inklog::SceneLight* lights, size_t count, double now)
     }
 }
 
-bool Sun(float* dir)
+bool Main(Light& light)
 {
     std::lock_guard<std::mutex> lk(g_lock);
-    std::memcpy(dir, g_sun, sizeof g_sun);
+    light = g_sun;
     return g_has;
 }
 
@@ -161,6 +170,7 @@ Lamps Flames(double now)
         std::memcpy(out.lamp[i].at, f.at, sizeof f.at);
         for (int c = 0; c < 3; c++)
             out.lamp[i].colour[c] = f.colour[c] * f.power;
+        out.lamp[i].nearest = f.nearest;
         out.lamp[i].range = f.range;
     }
     return out;

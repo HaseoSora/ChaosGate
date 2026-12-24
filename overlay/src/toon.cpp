@@ -438,7 +438,10 @@ struct LightSet {
     int64_t tag;
     const inklog::SceneLight* lights;
     size_t count;
+    uint8_t unknown[0x18];
+    float ambient[4];
 };
+static_assert(offsetof(LightSet, ambient) == 0x30);
 void* (*g_build)(Lights*, const LightSet*, const float*, uint64_t);
 void* (*g_look)(float*, const float*, const float*);
 
@@ -468,7 +471,7 @@ void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag
     QueryPerformanceFrequency(&hz);
     const double seconds = double(now.QuadPart) / double(hz.QuadPart);
     if (map)
-        area::Seen(set->lights, set->count, seconds);
+        area::Seen(set->lights, set->count, set->ambient, seconds);
     if (cel)
         steady::Apply(*out, set->lights, set->count, matrix, seconds);
     if (map)
