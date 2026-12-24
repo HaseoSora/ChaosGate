@@ -1277,7 +1277,7 @@ internal static unsafe partial class Installer
             catch (IOException ex) { Notifications.Add("Setting not saved", ex.Message, NotifyKind.Error); }
         }
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("Lets windows move onto another screen. Needs windowed or borderless mode.");
+            Ui.SetTooltip("Lets windows move outside the game window, also onto another screen.");
         var notify = S.Notifications;
         if (Ui.Checkbox("Show notifications##Notifications", ref notify))
         {
