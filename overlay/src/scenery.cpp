@@ -28,8 +28,9 @@ constexpr Sun kSuns[] = {
 
 // Everything that does not depend on the vertex, by its brightest channel or by the cosine to the sun.
 struct Table {
-    float lift[256], painted[256], indoors[256], facing[256];
-    float cold[3], coldIndoors[3], warm[3], direction, glow, flames;
+    float lift[256], painted[256], facing[256];
+    float indoors[256], raise[256];
+    float cold[3], warm[3], coldIndoors[3], warmIndoors[3], direction, glow, own, rich, flames;
 };
 
 std::atomic<bool> g_ready{false}, g_on{false};
@@ -132,23 +133,30 @@ float Smooth(float from, float to, float v)
 void Fill(const Style& style, Table& t)
 {
     constexpr float kCold[3] = {0.62f, 0.76f, 1.12f}, kWarm[3] = {1.20f, 1.06f, 0.76f};
-    // Blue-grey of the same brightness as white: rooms keep their mood.
+    // Blue-grey of the same brightness as white.
     constexpr float kIndoors[3] = {0.78f, 0.98f, 1.50f};
     const float shade = std::clamp(style.shade, 0.0f, 1.0f), lift = std::clamp(style.lift, 0.0f, 1.0f) * 0.55f,
                 warm = std::clamp(style.warm, 0.0f, 1.0f);
     for (int i = 0; i < 256; i++) {
         const float light = float(i) / 128.0f, side = float(i) / 127.5f - 1.0f;
         t.indoors[i] = Smooth(0.1f, 0.95f, light);
-        t.lift[i] = 1.0f + (std::min(std::pow(std::clamp(light, 0.02f, 1.0f), -lift), 3.0f) - 1.0f) * (1.0f - t.indoors[i]);
+        const float up = std::clamp(light, 0.02f, 1.0f);
+        t.lift[i] = 1.0f + (std::min(std::pow(up, -lift), 3.0f) - 1.0f) * (1.0f - t.indoors[i]);
+        // A room's light is painted: its bright places gain, the dark ones hardly.
+        t.raise[i] = (1.0f + (std::pow(up, -lift * 0.27f) - 1.0f) * (1.0f - t.indoors[i])) *
+                     (1.0f + warm * (0.40f * Smooth(0.55f, 1.0f, light) - 0.20f));
         t.painted[i] = Smooth(0.35f, 0.9f, light);
         t.facing[i] = Smooth(-0.02f, 0.30f, side);
     }
     for (int c = 0; c < 3; c++) {
         t.cold[c] = 1.0f + (kCold[c] - 1.0f) * shade;
-        t.coldIndoors[c] = 1.0f + (kIndoors[c] - 1.0f) * shade;
+        t.coldIndoors[c] = 1.0f + (kIndoors[c] - 1.0f) * shade * 0.45f;
         t.warm[c] = 1.0f + (kWarm[c] - 1.0f) * warm;
+        t.warmIndoors[c] = 1.0f + (kWarm[c] - 1.0f) * warm * 0.35f;
     }
     t.direction = std::clamp(style.direction, 0.0f, 1.0f);
+    t.own = 0.50f * warm;
+    t.rich = 0.60f * warm;
     t.glow = 0.30f * std::clamp(style.lift, 0.0f, 1.0f);
     t.flames = std::clamp(style.flames, 0.0f, 1.0f);
 }
@@ -160,34 +168,51 @@ struct Rays {
     float level;  // the cosine of flat ground, a little less
 };
 
+// Coloured paint is the glow of a torch or a crystal: it keeps its hue and gains the most. Plain stone stays plain.
+void ShadeRoom(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
+{
+    const float side = r.sun ? 0.16f * t.direction : 0.0f;
+    for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
+        const float top = std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f);
+        const float low = std::min({colour[0], colour[1], colour[2]});
+        const int light = int(top);
+        const float hue = Smooth(0.10f, 0.45f, (top - low) / std::max(top, 1.0f)), lit = t.indoors[light];
+        float up = t.raise[light] * (1.0f + t.own * hue);
+        // A piece without surface directions takes none.
+        if (normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2] >= 0.25f)
+            up *= 1.0f + side * std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
+        const float grey = 0.30f * colour[0] + 0.59f * colour[1] + 0.11f * colour[2], rich = 1.0f + t.rich * hue;
+        float k[3];
+        for (int c = 0; c < 3; c++) {
+            const float tint = t.coldIndoors[c] + (t.warmIndoors[c] - t.coldIndoors[c]) * lit;
+            k[c] = std::max(grey + (colour[c] - grey) * rich, 0.0f) * up * (1.0f + (tint - 1.0f) * (1.0f - hue));
+        }
+        const float most = std::max({k[0], k[1], k[2], 255.0f});
+        for (int c = 0; c < 3; c++)
+            colour[c] = k[c] * (255.0f / most);
+    }
+}
+
 void Shade(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
 {
-    const float* cold = r.indoors ? t.coldIndoors : t.cold;
-    // Outdoors flat ground is the middle: brightening it would burn out snow and sand.
+    if (r.indoors)
+        return ShadeRoom(t, r, normals, colour, count);
+    // Flat ground is the middle: brightening it would burn out snow and sand.
     const float more = 0.16f * t.direction / (1.0f - r.level), less = 0.50f * t.direction / (1.0f + r.level);
     for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
         const int light = int(std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f));
-        float lit = t.indoors[light], up = t.lift[light];
-        if (r.sun) {
-            const float n = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2];
-            const float s = std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
-            const bool turned = n >= 0.25f;
-            if (!r.indoors) {
-                // A piece without surface directions counts as facing the sun.
-                const float facing = turned ? t.facing[int((s + 1.0f) * 127.5f)] : 1.0f;
-                lit = t.painted[light] * (1.0f - t.direction * (1.0f - facing));
-                if (turned)
-                    up *= 1.0f + (s - r.level) * (s > r.level ? more : less);
-                up *= 1.0f + t.glow * (1.0f - lit);
-            } else if (turned) {
-                // As much brighter on one side as darker on the other.
-                const float k = 0.35f * s * t.direction;
-                up *= 1.0f + k;
-                lit = std::clamp(lit + k, 0.0f, 1.0f);
-            }
-        }
+        const float n = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2];
+        const float s = std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
+        const bool turned = n >= 0.25f;
+        // A piece without surface directions counts as facing the sun.
+        const float facing = turned ? t.facing[int((s + 1.0f) * 127.5f)] : 1.0f;
+        const float lit = t.painted[light] * (1.0f - t.direction * (1.0f - facing));
+        float up = t.lift[light];
+        if (turned)
+            up *= 1.0f + (s - r.level) * (s > r.level ? more : less);
+        up *= 1.0f + t.glow * (1.0f - lit);
         for (int c = 0; c < 3; c++)
-            colour[c] = std::min(colour[c] * up * (cold[c] + (t.warm[c] - cold[c]) * lit), 255.0f);
+            colour[c] = std::min(colour[c] * up * (t.cold[c] + (t.warm[c] - t.cold[c]) * lit), 255.0f);
     }
 }
 
