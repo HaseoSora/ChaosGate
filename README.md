@@ -14,9 +14,18 @@ Game files are never changed. A saved login is encrypted for your Windows user.
 
 Plugins install from the plugin manager in game (Insert).
 
-The overlay works with the game's Vulkan and DX12 renderers; pick one in the official launcher's settings. ChaosGate follows that choice.
+The overlay works with both of the game's renderers, Vulkan and DX12. Choose the renderer in the official launcher's settings; ChaosGate uses the same one.
 
-The overlay, plugins and auto login are built for Windows. On Linux (Wine or Proton) both renderers work: for Vulkan, ChaosGate puts the Khronos Vulkan loader into the Wine prefix and registers the overlay there. That setup stays after the game closes, so starting the game without ChaosGate also uses that loader. To undo it, run `"ChaosGate Launcher.exe" --wine-undo` in the same prefix. With Vulkan under Proton, HD Text can flicker in chat; DX12 or chat font Type 2 or 3 avoids it. On Mac (CrossOver) use DX12. Linux and Mac are tested by players, not by us.
+### Linux and Mac
+
+ChaosGate is made for Windows. Players test it on Linux and Mac; we don't.
+
+- **Linux (Wine or Proton):** Vulkan and DX12 both work.
+- **Mac (CrossOver):** use DX12.
+
+For Vulkan on Linux, ChaosGate installs the Khronos Vulkan loader in the Wine prefix. It stays there after you close the game, and the game uses it even when you start it without ChaosGate. To remove it, run `"ChaosGate Launcher.exe" --wine-undo` in the same prefix.
+
+With Vulkan under Proton, HD Text can flicker in chat. To avoid it, use DX12 or set the chat font to Type 2 or 3.
 
 ## Updates
 
@@ -24,26 +33,27 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ## Features
 
-- Plugin manager in game (Insert). It minimizes to its title bar, fades while you hold a slider so the HUD behind it shows, and scales with the game window.
+- Plugin manager in game (Insert). You can minimize it to its title bar. It fades while you drag a slider, so you can see the HUD behind it, and it scales with the game window.
 - Official plugins come from a signed list. You can add third-party plugin lists under Settings, Plugins. Their plugins show a THIRD-PARTY badge and update only from their own list.
-- A third-party plugin whose name the official list takes is held and shows CONFLICT. You can uninstall it or replace it with the official plugin.
+- If an official plugin comes out with the same name as a third-party plugin you have, yours is turned off and shows CONFLICT. You can uninstall it or replace it with the official one.
 - The Updates page lists recently updated plugins with the date and what changed.
-- Uninstalling a plugin can delete its settings too.
-- Text boxes copy and paste through the Windows clipboard.
-- HD texture packs, including BC1 and BC3 art. Textures the game loaded before a swap was registered are swapped without a restart.
-- CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. The option "Filter plugin windows too" filters plugin windows as well; ChaosGate's own windows stay sharp.
+- When you uninstall a plugin, you can choose to delete its settings too.
+- Copy and paste work in ChaosGate's text boxes.
+- HD texture packs, including packs with BC1 and BC3 textures. Textures the game has already loaded can change without a restart.
+- CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. Plugin windows stay sharp unless you turn on "Filter plugin windows too". ChaosGate's own windows always stay sharp.
 - ItemIcons shows armour slot and weight (light, medium, heavy) on armour icons.
-- Plugin API levels 17 to 24: CRT post filter and presets, code caves, texture pack formats, restart alerts, ultrawide requests, HUD layout, Smooth Fields.
+- For plugin makers: plugin API up to level 24. See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Changelog
 
 ### 0.8.39
 
 - Fragment Ultrawide handles more resolutions and HUD scales on Vulkan. By HaseoSora.
-- Find also follows shortcuts named Epitaph.
-- The overlay loads with the right renderer after you change it in game and start through the official launcher.
-- Play works when the game's settings file is damaged.
+- The Find button also finds the game through shortcuts named Epitaph.
+- Fixed the wrong overlay loading when you changed the renderer in game and then started from the official launcher.
+- Play now works even if the game's settings file is damaged.
 - On Linux, Play can't be pressed a second time while the game is starting.
+- Clearer wording in the launcher and the plugin manager.
 
 ### 0.8.38
 
