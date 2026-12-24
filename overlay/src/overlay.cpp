@@ -525,6 +525,8 @@ void CreateContextOnce()
         io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     // Owned by the game window, so handing focus back to the game never puts it above them.
     io.ConfigViewportsNoDefaultParent = false;
+    // Focus going back to the game window would clear the active item: a search box, or a button before its release.
+    io.ConfigViewportsPlatformFocusSetsImGuiFocus = false;
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding = 6.0f;
@@ -563,12 +565,25 @@ void ShowWithoutFocus(ImGuiViewport* vp)
     SetWindowPos((HWND)vp->PlatformHandleRaw, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE);
 }
 
+// WS_EX_NOACTIVATE alone does not stop a click from activating a window of the foreground thread. A click made while
+// another program is in front still activates it, and KeepGameInFront then brings the game forward.
+void KeepClicksFromFocusing(ImGuiViewport* vp)
+{
+    const ImGuiWindow* window = static_cast<ImGuiViewportP*>(vp)->Window;
+    const bool popup = window && (window->Flags & (ImGuiWindowFlags_ChildMenu | ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_Popup));
+    if (popup || GetForegroundWindow() == g_hwnd)
+        vp->Flags |= ImGuiViewportFlags_NoFocusOnClick;
+    else
+        vp->Flags &= ~ImGuiViewportFlags_NoFocusOnClick;
+}
+
 // The backend rewrites the extended style when a viewport's flags change.
 void UpdateWithoutFocus(ImGuiViewport* vp)
 {
     if (g_platformUpdateWindow)
         g_platformUpdateWindow(vp);
     KeepNoActivate(vp);
+    KeepClicksFromFocusing(vp);
 }
 
 void SetFocusNowhere(ImGuiViewport*) {}
