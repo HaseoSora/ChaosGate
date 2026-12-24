@@ -18,6 +18,7 @@
 #include "imgui_impl_dx12.h"
 #include "log.h"
 #include "memory.h"
+#include "outside_dx12.h"
 #include "overlay.h"
 #include "perf.h"
 #include "post.h"
@@ -461,6 +462,7 @@ void ReleaseGpu()
     g_scDevice.store(nullptr, std::memory_order_release);
     SafeRelease(g_gpu.device);
     g_gpu = Gpu{};
+    outside::Reset();
     ClearLastDirect();
     g_noQueueFrames = 0;
     g_slotStalled = false;
@@ -659,6 +661,7 @@ bool EnsureBackend(DXGI_FORMAT fmt)
         overlay::Disable("ImGui DX12 pipeline creation failed (is d3dcompiler_47.dll missing?)");
         return false;
     }
+    outside::Install();
     g_gpu.backend = true;
     g_gpu.backendFormat = fmt;
     g_gpu.draws = 0;
@@ -764,7 +767,16 @@ bool SubmitFrame(IDXGISwapChain* sc, ImDrawData* dd)
 
 struct Renderer final : overlay::Dx12Renderer {
     IDXGISwapChain* sc = nullptr;
-    bool Bind() override { return EnsureBackend(g_desc.Format); }
+    bool Bind() override
+    {
+        // Outside windows are made and resized before Submit would notice a lost device.
+        if (g_gpu.device->GetDeviceRemovedReason() != S_OK) {
+            g_checkRemoved = true;
+            return false;
+        }
+        return EnsureBackend(g_desc.Format);
+    }
+    bool Outside() override { return outside::Usable(g_gpu.backendFormat); }
     void BeforeBuild() override
     {
 #ifdef CG_TEST
@@ -945,7 +957,7 @@ HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
         t_inPresent = false;
     }
     const HRESULT hr = orig(sc, sync, flags);
-    if (FAILED(hr) && !g_disabled.load())
+    if (FAILED(hr) && !t_holds && !g_disabled.load())
         Guard("Present result", [sc, hr] { AfterPresent(sc, hr); });
     return hr;
 }
@@ -959,7 +971,7 @@ HRESULT STDMETHODCALLTYPE HkPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags,
         t_inPresent = false;
     }
     const HRESULT hr = orig(sc, sync, flags, params);
-    if (FAILED(hr) && !g_disabled.load())
+    if (FAILED(hr) && !t_holds && !g_disabled.load())
         Guard("Present1 result", [sc, hr] { AfterPresent(sc, hr); });
     return hr;
 }
@@ -989,6 +1001,8 @@ void AfterResize(IDXGISwapChain* sc, const char* name, HRESULT hr, UINT count, U
 HRESULT STDMETHODCALLTYPE HkResizeBuffers(IDXGISwapChain* sc, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
 {
     const ResizeFn orig = (ResizeFn)g_resize.orig;
+    if (outside::OwnCall())
+        return orig(sc, count, w, h, fmt, flags);
     if (!g_disabled.load())
         Guard("ResizeBuffers", [sc] { BeforeResize(sc); });
     const HRESULT hr = orig(sc, count, w, h, fmt, flags);
@@ -1005,6 +1019,8 @@ HRESULT STDMETHODCALLTYPE HkResizeBuffers1(IDXGISwapChain3* sc, UINT count, UINT
                                            const UINT* masks, IUnknown* const* queues)
 {
     const Resize1Fn orig = (Resize1Fn)g_resize1.orig;
+    if (outside::OwnCall())
+        return orig(sc, count, w, h, fmt, flags, masks, queues);
     if (!g_disabled.load())
         Guard("ResizeBuffers1", [sc] { BeforeResize(sc); });
     const HRESULT hr = orig(sc, count, w, h, fmt, flags, masks, queues);
@@ -1053,6 +1069,8 @@ void NoteQueue(ID3D12CommandQueue* q)
             Log("dx12: direct queue seen (#%d, priority %d)", seen, d.Priority);
         return;
     }
+    if (known >= 8)
+        return;
     const int slot = g_otherCount.fetch_add(1);
     if (slot < 8) {
         g_otherQueues[slot].store(q);
@@ -1292,7 +1310,8 @@ struct Scan {
     void Look(uint64_t word, int off, int inner)
     {
         uint64_t vptr = 0;
-        if ((void*)word == g_dummyQueue.load(std::memory_order_relaxed) || !ReadWord(cache, word, &vptr) ||
+        // The dummy queue is freed by now; a live queue can have its address.
+        if ((inner >= 0 && (void*)word == g_dummyQueue.load(std::memory_order_relaxed)) || !ReadWord(cache, word, &vptr) ||
             !KnownQueueVt(vptr))
             return;
         for (int i = 0; i < distinct && i < 4; i++)
@@ -1511,6 +1530,8 @@ void ResizeQueues(UINT count, IUnknown* const* queues)
 HRESULT STDMETHODCALLTYPE HkCreateSc(IDXGIFactory* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out)
 {
     const HRESULT hr = ((CreateScFn)g_createSc.orig)(f, dev, d, out);
+    if (outside::OwnCall())
+        return hr;
     if (SUCCEEDED(hr))
         Guard("CreateSwapChain", [dev] { OnFactoryQueue(dev); });
     if (SUCCEEDED(hr) && out && *out && ultrawide::Enabled()) {
@@ -1527,6 +1548,8 @@ HRESULT STDMETHODCALLTYPE HkCreateScHwnd(IDXGIFactory2* f, IUnknown* dev, HWND h
                                          const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fs, IDXGIOutput* o, IDXGISwapChain1** out)
 {
     const HRESULT hr = ((CreateScHwndFn)g_createScHwnd.orig)(f, dev, hw, d, fs, o, out);
+    if (outside::OwnCall())
+        return hr;
     if (SUCCEEDED(hr))
         Guard("CreateSwapChainForHwnd", [dev] { OnFactoryQueue(dev); });
     if (SUCCEEDED(hr) && out && *out && ultrawide::Enabled()) {
@@ -1886,7 +1909,7 @@ void OnAttach(HMODULE self)
 
 } // namespace cg::dx12
 
-// imgui_impl_dx12.cpp is compiled with these names in place of the DLL imports.
+// outside_dx12.cpp is compiled with these names in place of the DLL imports.
 extern "C" HRESULT WINAPI cg_CreateDXGIFactory1(REFIID riid, void** factory)
 {
     return cg::dx12::g_createFactory1 ? cg::dx12::g_createFactory1(riid, factory) : E_NOTIMPL;

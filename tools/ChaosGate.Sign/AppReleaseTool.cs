@@ -97,6 +97,17 @@ internal static class AppReleaseTool
             throw new InvalidOperationException($"ChaosGate {release.Version} is not above the published {(channel == null ? "release" : "test version")} {p.Version}");
     }
 
+    /// <summary>Adds the published main release's notes below this release's own.</summary>
+    public static void CarryNotes(AppRelease release, string? publishedPath, IReadOnlyList<string> keys)
+    {
+        if (publishedPath == null || !File.Exists(publishedPath))
+            return;
+        var p = AppReleases.Parse(File.ReadAllBytes(publishedPath));
+        if (AppReleases.Check(p, keys) is { } bad)
+            throw new InvalidOperationException(publishedPath + " does not verify: " + bad);
+        release.Notes = AppReleases.WithHistory(release, p);
+    }
+
     private static string? SafetyProblem(SafetyList s, IReadOnlyList<string> keys)
     {
         SignedLists.Normalize(s);

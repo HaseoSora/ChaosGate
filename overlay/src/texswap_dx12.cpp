@@ -19,6 +19,7 @@
 
 #include "api.h"
 #include "dx12.h"
+#include "fencewait.h"
 #include "guard.h"
 #include "log.h"
 #include "perf.h"
@@ -4510,13 +4511,8 @@ ULONG STDMETHODCALLTYPE HkRelease(IUnknown* u)
     ReleaseSRWLockExclusive(&g_relLock);
     bool keep = false;
     if (f) {
-        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        bool done = ev && SUCCEEDED(f->SetEventOnCompletion(wait, ev)) && WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0;
-        done = done || f->GetCompletedValue() >= wait;
-        if (ev)
-            CloseHandle(ev);
+        keep = !cg::WaitFence(f, wait, 2000);
         f->Release();
-        keep = !done;
     }
     // A last reference whose wait timed out is leaked rather than freed under the GPU.
     const ULONG n = keep ? 0 : CG_REL_ORIG(orig(u));
@@ -4901,11 +4897,7 @@ void WaitEvicted(UINT n, ID3D12Pageable* const* objs, bool anyHeap)
     ReleaseSRWLockExclusive(&g_relLock);
     if (!f)
         return;
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (ev && SUCCEEDED(f->SetEventOnCompletion(wait, ev)))
-        WaitForSingleObject(ev, 2000);
-    if (ev)
-        CloseHandle(ev);
+    cg::WaitFence(f, wait, 2000);
     f->Release();
 }
 

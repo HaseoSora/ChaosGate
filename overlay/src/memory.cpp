@@ -598,6 +598,53 @@ void ApplySelf(int slot, uint64_t address)
     SetContext(GetCurrentThread(), &c);
 }
 
+using NtGetNextThreadFn = LONG(NTAPI*)(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attributes, ULONG flags, HANDLE* next);
+constexpr DWORD kThreadContextAccess = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+
+// Calls fn(id, handle) for every thread of this process; false when they could not be listed. A Toolhelp snapshot lists
+// the threads of every process and takes tens of milliseconds, so it is only the fallback.
+template <class Fn>
+bool ForEachThread(DWORD access, Fn&& fn)
+{
+    static const auto next = (NtGetNextThreadFn)(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread");
+    constexpr LONG kNoMoreEntries = (LONG)0x8000001A;
+    if (next) {
+        HANDLE t = nullptr;
+        bool any = false;
+        LONG status;
+        for (;;) {
+            HANDLE after = nullptr;
+            status = next(GetCurrentProcess(), t, access, 0, 0, &after);
+            if (t)
+                CloseHandle(t);
+            if (status < 0)
+                break;
+            t = after;
+            any = true;
+            if (const DWORD id = GetThreadId(t))
+                fn(id, t);
+        }
+        if (any && status == kNoMoreEntries)
+            return true;
+    }
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+        return false;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    const DWORD pid = GetCurrentProcessId();
+    for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid)
+            continue;
+        if (HANDLE t = OpenThread(access, FALSE, te.th32ThreadID)) {
+            fn(te.th32ThreadID, t);
+            CloseHandle(t);
+        }
+    }
+    CloseHandle(snap);
+    return true;
+}
+
 struct Applied {
     bool snapshot = false;
     int attempts = 0; // other threads opened and suspended
@@ -608,56 +655,33 @@ struct Applied {
 Applied ApplyToThreads(int slot, uint64_t address, std::vector<uint32_t>* done = nullptr)
 {
     Applied r;
-    int& touched = r.touched;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE) {
-        ApplySelf(slot, address);
-        return r;
-    }
-    r.snapshot = true;
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    const DWORD pid = GetCurrentProcessId();
     const DWORD self = GetCurrentThreadId();
-    if (Thread32First(snap, &te)) {
-        do {
-            if (te.th32OwnerProcessID != pid)
-                continue;
-            if (te.th32ThreadID == self)
-                continue; // handled by ApplySelf after the loop
-            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, te.th32ThreadID);
-            if (!t)
-                continue;
-            if (SuspendThread(t) == (DWORD)-1) {
-                CloseHandle(t);
-                continue;
+    r.snapshot = ForEachThread(kThreadContextAccess, [&](DWORD id, HANDLE t) {
+        if (id == self || SuspendThread(t) == (DWORD)-1)
+            return; // the caller is handled by ApplySelf below
+        r.attempts++;
+        bool set = false;
+        CONTEXT c{};
+        c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(t, &c)) {
+            if (address) {
+                (&c.Dr0)[slot] = address;
+                c.Dr7 |= (1ull << (2 * slot)); // Ln, RW/LEN both 0 = execute, one byte
+            } else {
+                (&c.Dr0)[slot] = 0;
+                c.Dr7 &= ~(1ull << (2 * slot));
             }
-            r.attempts++;
-            bool set = false;
-            CONTEXT c{};
-            c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-            if (GetThreadContext(t, &c)) {
-                if (address) {
-                    (&c.Dr0)[slot] = address;
-                    c.Dr7 |= (1ull << (2 * slot)); // Ln, RW/LEN both 0 = execute, one byte
-                } else {
-                    (&c.Dr0)[slot] = 0;
-                    c.Dr7 &= ~(1ull << (2 * slot));
-                }
-                c.Dr6 = 0;
-                set = SetContext(t, &c) != 0;
-            }
-            ResumeThread(t);
-            CloseHandle(t);
-            // After the resume: the suspended thread may hold the heap lock.
-            if (set) {
-                touched++;
-                if (done)
-                    done->push_back(te.th32ThreadID);
-            }
-        } while (Thread32Next(snap, &te));
-    }
-    CloseHandle(snap);
+            c.Dr6 = 0;
+            set = SetContext(t, &c) != 0;
+        }
+        ResumeThread(t);
+        // After the resume: the suspended thread may hold the heap lock.
+        if (set) {
+            r.touched++;
+            if (done)
+                done->push_back(id);
+        }
+    });
     ApplySelf(slot, address);
     return r;
 }
@@ -808,27 +832,18 @@ void MaintainNow()
         int64_t t0;
         ~Timed() { perf::maintain.Add(perf::Since(t0)); }
     } timed{t0};
-    std::vector<uint32_t> fresh;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE)
+    std::vector<uint32_t> ids, fresh;
+    if (!ForEachThread(THREAD_QUERY_LIMITED_INFORMATION, [&](DWORD id, HANDLE) { ids.push_back(id); }))
         return;
-    THREADENTRY32 te{};
-    te.dwSize = sizeof(te);
-    const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+    const DWORD self = GetCurrentThreadId();
     {
         std::lock_guard<std::mutex> l(g_threadMutex);
         if (g_armedThreads.insert(self).second)
             ArmSelf();
-        if (Thread32First(snap, &te)) {
-            do {
-                if (te.th32OwnerProcessID != pid)
-                    continue;
-                if (g_armedThreads.insert(te.th32ThreadID).second)
-                    fresh.push_back(te.th32ThreadID);
-            } while (Thread32Next(snap, &te));
-        }
+        for (uint32_t id : ids)
+            if (g_armedThreads.insert(id).second)
+                fresh.push_back(id);
     }
-    CloseHandle(snap);
     // Same lock as Disarm, so a slot disarmed meanwhile is never written into a new thread.
     {
         std::lock_guard<std::mutex> l(g_threadMutex);
@@ -1468,10 +1483,10 @@ void Disarm(int32_t slot)
     if (slot < 0 || slot >= (int)kSlotCount)
         return;
     SlotState& s = g_slots[slot];
-    const uint64_t was = s.address.exchange(0, std::memory_order_acq_rel);
-    if (!was)
+    if (!s.address.load(std::memory_order_acquire))
         return;
     if (s.kind.load(std::memory_order_relaxed) == kKindTrap) {
+        const uint64_t was = s.address.exchange(0, std::memory_order_acq_rel);
         if (was > 1) {
             const int site = s.site.load(std::memory_order_relaxed);
             const uint64_t hits = roottrap::Hits(site) - s.hitsBase.load(std::memory_order_relaxed);
@@ -1480,9 +1495,12 @@ void Disarm(int32_t slot)
         }
         return;
     }
-    // Held across the clear so Maintain cannot re-arm this slot afterwards.
+    // Held across the clear so Maintain cannot re-arm this slot afterwards. The slot is freed under the lock too: an arm
+    // that takes it over waits until its registers are cleared.
     {
         std::lock_guard<std::mutex> l(g_threadMutex);
+        if (!s.address.exchange(0, std::memory_order_acq_rel))
+            return;
         ApplyToThreads(slot, 0);
         // Thread ids are reused; with nothing armed, forget them so the next Arm covers every thread.
         bool any = false;

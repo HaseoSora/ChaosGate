@@ -328,6 +328,7 @@ internal static class Cli
             var release = AppReleaseTool.Pack(dir, outDir, url, File.ReadAllText(notesFile).Trim(), minVersion, channel);
             AppReleaseTool.RequireAbove(release, stableFrom, null, OfficialKeys.Ed25519);
             AppReleaseTool.RequireAbove(release, betaFrom, AppReleases.Beta, OfficialKeys.Ed25519);
+            AppReleaseTool.CarryNotes(release, stableFrom ?? safetyFrom, OfficialKeys.Ed25519);
             release.Safety = AppReleaseTool.PublishedSafety(safetyFrom, OfficialKeys.Ed25519);
             AppReleases.Sign(release, seed);
             if (AppReleases.Check(release, OfficialKeys.Ed25519) is { } bad)

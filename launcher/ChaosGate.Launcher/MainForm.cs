@@ -67,6 +67,7 @@ public sealed class MainForm : Form
     private readonly GateCheck _updateCheckBox = new() { Text = "Check at startup" };
     private readonly GateCheck _updateBetaBox = new() { Text = "Offer testing versions" };
     private AppRelease? _offer;
+    private AppRelease? _runningRelease;
     private bool _checking;
     private bool _restarting;
     private bool _moving;
@@ -86,6 +87,8 @@ public sealed class MainForm : Form
     private Process? _startingVia;
     private DateTime _startingUntil;
     private bool _starting;
+    // Set while a DX12 loader waits for the client.
+    private CancellationTokenSource? _inject;
 
     private const int ServerProbeSeconds = 60;
     private bool? _serverUp;
@@ -1025,7 +1028,7 @@ public sealed class MainForm : Form
     private async void ProbeServerIfDue()
     {
         var endpoint = _install.Endpoint;
-        if (_serverProbing || endpoint.Length == 0 || WindowState == FormWindowState.Minimized)
+        if (_serverProbing || _running || endpoint.Length == 0 || WindowState == FormWindowState.Minimized)
             return;
         var same = _serverProbed.Equals(endpoint, StringComparison.OrdinalIgnoreCase);
         if (same && DateTime.UtcNow - _serverProbeAt < TimeSpan.FromSeconds(ServerProbeSeconds))
@@ -1036,9 +1039,9 @@ public sealed class MainForm : Form
             var up = await ServerProbe.ReachableAsync(endpoint);
             if (IsDisposed)
                 return;
-            if (up == null)
+            if (up == null && !same)
                 Program.Log("server probe: endpoint not in host:port form");
-            else if (up != _serverUp || !same)
+            else if (up != null && (up != _serverUp || !same))
                 Program.Log("server probe: " + (up == true ? "reachable" : "offline"));
             _serverUp = up;
             _serverProbed = endpoint;
@@ -1186,7 +1189,6 @@ public sealed class MainForm : Form
         if (exited)
             OnGameExited();
         UpdateAnimation();
-        _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : _install.HasOfficialLauncher ? GateMode.Idle : GateMode.Offline;
         SetButtons();
     }
 
@@ -1214,8 +1216,8 @@ public sealed class MainForm : Form
         _notesButton.Enabled = !_busy && ready && BridgeClient.Available;
         _refreshButton.Enabled = !_busy;
         _checkUpdateButton.Enabled = _updater.Enabled && !_busy && !_running && !_checking;
-        _applyUpdateButton.Enabled = _goBackButton.Enabled = idle && !_checking && !_confirmFailed;
-        _repairButton.Enabled = idle;
+        _applyUpdateButton.Enabled = _goBackButton.Enabled = idle && _inject == null && !_checking && !_confirmFailed;
+        _repairButton.Enabled = idle && _inject == null;
         _emblem.Mode = _busy || _starting ? GateMode.Busy : _running ? GateMode.Running : ready ? GateMode.Idle : GateMode.Offline;
     }
 
@@ -1246,6 +1248,8 @@ public sealed class MainForm : Form
             UpdateGameLine();
             return;
         }
+        // An older start may still wait for its client; it must not load the overlay into this one.
+        _inject?.Cancel();
         var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && install.BackendSupportsOverlay
                      && (!install.IsDx12 || Dx12Loader.Available);
         var block = wanted ? OverlayBlock() : null;
@@ -1267,8 +1271,11 @@ public sealed class MainForm : Form
                            : !install.BackendSupportsOverlay ? "off (renderer)"
                            : install.IsDx12 && !Dx12Loader.Available ? "off (dx12 loader missing)"
                            : "off (client blocked)";
+        CancellationTokenSource? waiting = null;
         try
         {
+            if (dx12)
+                _inject = waiting = new CancellationTokenSource();
             var startedUtc = DateTime.UtcNow;
             Task<InjectResult>? inject = null;
             try
@@ -1277,7 +1284,7 @@ public sealed class MainForm : Form
                 {
                     using var game = GameLauncher.StartDirect(install, overlay, autoLogin, official, facts.LoaderOld, envSet);
                     if (dx12)
-                        inject = GameLauncher.InjectDx12Async(install, game.Id, startedUtc);
+                        inject = GameLauncher.InjectDx12Async(install, game.Id, startedUtc, waiting!.Token);
                 }
                 else
                 {
@@ -1286,7 +1293,7 @@ public sealed class MainForm : Form
                     _startingUntil = DateTime.UtcNow + TimeSpan.FromSeconds(45);
                     _starting = true;
                     if (dx12)
-                        inject = GameLauncher.InjectDx12Async(install, null, startedUtc);
+                        inject = GameLauncher.InjectDx12Async(install, null, startedUtc, waiting!.Token);
                 }
             }
             finally
@@ -1301,8 +1308,10 @@ public sealed class MainForm : Form
             if (inject != null)
             {
                 var result = await inject;
+                if (_inject == waiting)
+                    _inject = null;
                 Program.Log(result.Log);
-                if (IsDisposed)
+                if (IsDisposed || waiting!.IsCancellationRequested)
                     return;
                 SetStatus(result.Status);
                 if (!result.Ok)
@@ -1324,6 +1333,15 @@ public sealed class MainForm : Form
             var text = ex is System.ComponentModel.Win32Exception { NativeErrorCode: 740 } ? StartDiagnostics.AdminText : ex.Message;
             SetStatus(text);
             MessageBox.Show(this, text, "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (waiting != null)
+            {
+                if (_inject == waiting)
+                    _inject = null;
+                waiting.Dispose();
+            }
         }
         UpdateGameLine();
     }
@@ -1382,11 +1400,14 @@ public sealed class MainForm : Form
             SetButtons();
             return;
         }
-        _applyUpdateButton.Visible = _updateNotesButton.Visible = _offer != null;
+        _applyUpdateButton.Visible = _offer != null;
+        _runningRelease ??= _updater.InstalledRelease();
         var back = _offer == null && _updater.Enabled && _updater.HasPrevious ? _updater.LoadState().Previous : "";
         _goBackButton.Visible = back.Length > 0;
         _goBackButton.Text = "Go back to " + back;
-        PlaceUpdateToggles(_offer != null || back.Length > 0);
+        _updateNotesButton.Visible = (_offer ?? _runningRelease) != null;
+        _updateNotesButton.Left = S(_offer != null ? 158 : back.Length > 0 ? 208 : 0);
+        PlaceUpdateToggles(_updateNotesButton.Visible || back.Length > 0);
         if (text != null)
             _updateLabel.Text = text;
         else if (_offer != null)
@@ -1425,6 +1446,8 @@ public sealed class MainForm : Form
             await CheckUpdateAsync(startup);
             return true;
         }
+        if (r.Kind == CheckKind.UpToDate && r.Release is { } release && _updater.IsRunning(release))
+            _runningRelease = release;
         r = AppUpdater.ForSetting(r, _settings.UpdateBeta);
         _offer = r.Kind == CheckKind.Available ? r.Release : null;
         switch (r.Kind)
@@ -1450,9 +1473,10 @@ public sealed class MainForm : Form
 
     private void ShowUpdateNotes()
     {
-        if (_offer == null)
+        if ((_offer ?? _runningRelease) is not { } release)
             return;
-        using var dlg = new NotesForm($"ChaosGate {_offer.Version}{(AppReleases.IsBeta(_offer) ? " (testing version)" : "")}\n\n{(_offer.Notes.Length > 0 ? _offer.Notes : "No notes.")}") { Text = "What's new" };
+        var notes = AppReleases.NotesText(release, _offer != null ? LauncherUpdate.Version : null);
+        using var dlg = new NotesForm(notes.Length > 0 ? notes : "No notes.") { Text = "What's new" };
         dlg.ShowDialog(this);
     }
 
@@ -1731,7 +1755,14 @@ public sealed class MainForm : Form
             SetStatus("Folder not found: " + path);
             return;
         }
-        Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = false })?.Dispose();
+        try
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe", "\"" + path + "\"") { UseShellExecute = false })?.Dispose();
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            SetStatus("Could not open the folder: " + ex.Message);
+        }
     }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]

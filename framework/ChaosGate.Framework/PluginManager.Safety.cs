@@ -190,7 +190,7 @@ internal static partial class PluginManager
                 if (HeldNames.Remove(e.InternalName) && !e.Loaded && e.Error == null && e.Installed != null && IsEnabled(e))
                 {
                     Host.Log($"{e.InternalName} {e.Installed.Version}: no longer held, loading");
-                    Load(e);
+                    LoadSoon(e);
                 }
                 continue;
             }

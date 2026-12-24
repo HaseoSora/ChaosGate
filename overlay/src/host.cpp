@@ -22,6 +22,7 @@ struct hostfxr_initialize_parameters {
 };
 using hostfxr_initialize_for_runtime_config_fn = int32_t(__cdecl*)(const wchar_t*, const hostfxr_initialize_parameters*, hostfxr_handle*);
 using hostfxr_get_runtime_delegate_fn = int32_t(__cdecl*)(hostfxr_handle, int32_t, void**);
+using hostfxr_set_runtime_property_value_fn = int32_t(__cdecl*)(hostfxr_handle, const wchar_t*, const wchar_t*);
 using hostfxr_close_fn = int32_t(__cdecl*)(hostfxr_handle);
 using load_assembly_and_get_function_pointer_fn = int(__stdcall*)(const wchar_t*, const wchar_t*, const wchar_t*, const wchar_t*, void*, void**);
 constexpr int32_t hdt_load_assembly_and_get_function_pointer = 5;
@@ -97,6 +98,26 @@ std::wstring FindHostfxr(std::wstring& root)
     return best.empty() ? std::wstring() : root + L"\\host\\fxr\\" + best + L"\\hostfxr.dll";
 }
 
+// .NET ends the process when icu.dll loads but lacks a function or its data. Proton's icu.dll only forwards to
+// icuuc68.dll and icuin68.dll, which some Wine builds do not ship. The data check is the call .NET makes itself.
+bool IcuUnusable()
+{
+    if (!RunningUnderWine())
+        return false;
+    HMODULE icu = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!icu)
+        return false;
+    for (const char* name : {"u_strlen", "u_charsToUChars", "ucol_open", "udat_open"})
+        if (!GetProcAddress(icu, name))
+            return true;
+    auto dataVersion = (void(__cdecl*)(uint8_t*, int*))GetProcAddress(icu, "ulocdata_getCLDRVersion");
+    uint8_t version[4]{};
+    int error = 0;
+    if (dataVersion)
+        dataVersion(version, &error);
+    return !dataVersion || error > 0;
+}
+
 std::wstring FrameworkDir()
 {
     std::wstring dir = Env(L"CHAOSGATE_FRAMEWORK");
@@ -150,6 +171,11 @@ void Run()
         if (h)
             close(h);
         return;
+    }
+    if (IcuUnusable()) {
+        auto setProperty = (hostfxr_set_runtime_property_value_fn)GetProcAddress(fxr, "hostfxr_set_runtime_property_value");
+        rc = setProperty ? setProperty(h, L"System.Globalization.UseNls", L"true") : -1;
+        Log("framework: icu.dll does not work here; .NET uses Wine's language functions (0x%08X)", (unsigned)rc);
     }
     void* loadFn = nullptr;
     rc = getDelegate(h, hdt_load_assembly_and_get_function_pointer, &loadFn);

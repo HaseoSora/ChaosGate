@@ -262,6 +262,11 @@ internal sealed class AppUpdater
         }
     }
 
+    public bool IsRunning(AppRelease r) => AppReleases.Compare(r.Version, CurrentVersion) == 0;
+
+    /// <summary>The signed release this version was updated from; null for a copy that was unpacked by hand.</summary>
+    public AppRelease? InstalledRelease() => LoadRecord(InstalledPath) is { } r && IsRunning(r) ? r : null;
+
     // ---- check and download ----
 
     public async Task<CheckResult> CheckAsync()

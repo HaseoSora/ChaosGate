@@ -198,6 +198,31 @@ ImFont* AddFont(ImGuiIO& io, const char* file, float size)
     return io.Fonts->AddFontFromFileTTF(path.c_str(), size);
 }
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+const unsigned char kSelawik[] = {
+#embed "selawik/selawk.ttf"
+};
+#pragma clang diagnostic pop
+
+// Selawik has Segoe UI's letter widths; the scale and offset give it Segoe UI's line height (2210 + 514 units) too.
+ImFont* AddSegoeStandIn(ImGuiIO& io, float size)
+{
+    ImFontConfig cfg;
+    cfg.FontDataOwnedByAtlas = false;
+    cfg.ExtraSizeScale = (2027.0f + 431.0f) / (2210.0f + 514.0f);
+    cfg.GlyphOffset.y = size * (2210.0f - 2027.0f) / (2210.0f + 514.0f);
+    return io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(kSelawik), (int)sizeof(kSelawik), size, &cfg);
+}
+
+// Columns padded with spaces need a font with equal widths.
+ImFont* AddMonoStandIn(ImGuiIO& io, float size)
+{
+    ImFontConfig cfg;
+    cfg.SizePixels = size;
+    return io.Fonts->AddFontDefaultVector(&cfg);
+}
+
 bool IsSrgb(VkFormat f)
 {
     return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
@@ -268,7 +293,7 @@ void ReadConfig()
     wchar_t autoLogin[8] = L"";
     GetEnvironmentVariableW(L"CHAOSGATE_AUTO_LOGIN", autoLogin, 8);
     g_autoLogin = autoLogin[0] == L'1';
-    g_viewports = !g_dx12 && GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
+    g_viewports = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
 }
 
 // The ini is parsed again only when its write time or size changed.
@@ -495,9 +520,11 @@ void CreateContextOnce()
     style.Colors[ImGuiCol_WindowBg].w = 0.88f;
     g_fonts[0] = AddFont(io, "segoeui.ttf", 17.0f);
     if (!g_fonts[0])
-        g_fonts[0] = io.Fonts->AddFontDefault();
+        g_fonts[0] = AddSegoeStandIn(io, 17.0f);
     g_fonts[1] = AddFont(io, "bahnschrift.ttf", 17.0f);
     g_fonts[2] = AddFont(io, "consola.ttf", 15.0f);
+    if (!g_fonts[2])
+        g_fonts[2] = AddMonoStandIn(io, 15.0f);
     g_context = true;
     host::Start();
     Log("ImGui %s context created; toggle key 0x%02X; outside windows %s; client %s %s", IMGUI_VERSION, g_toggleKey, g_viewports ? "on" : "off", g_clientPath.c_str(),
@@ -590,7 +617,12 @@ bool BindWindow(HWND hwnd)
     if (g_hwnd) {
         if (IsWindow(g_hwnd) && g_origProc)
             SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_origProc);
+        // The shutdown clears every window's renderer data, and the renderer still uses the game window's.
+        ImGuiViewport* mainWindow = ImGui::GetMainViewport();
+        void* rendererData = mainWindow->RendererUserData;
+        mainWindow->RendererUserData = nullptr;
         ImGui_ImplWin32_Shutdown();
+        mainWindow->RendererUserData = rendererData;
         g_hwnd = nullptr;
         g_origProc = nullptr;
     }
@@ -929,7 +961,7 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         // ChaosGate's settings write multi_viewport; picked up within a second.
         if (ImGui::GetTime() >= g_nextViewportCheck) {
             g_nextViewportCheck = ImGui::GetTime() + 1.0;
-            const bool want = !g_dx12 && ViewportSetting();
+            const bool want = ViewportSetting() && ops.Outside();
             if (want != g_viewports) {
                 g_viewports = want;
                 if (want) {
@@ -1033,6 +1065,7 @@ struct VulkanOps {
         Disable("Vulkan backend init failed");
         return false;
     }
+    bool Outside() const { return true; }
     bool Linear() const { return IsSrgb(t.format); }
     void BeforeBuild() { textures::Process(t); }
     void NewFrame() { ImGui_ImplVulkan_NewFrame(); }
@@ -1043,6 +1076,7 @@ struct Dx12Ops {
     const Dx12Frame& f;
     Dx12Renderer& r;
     bool Bind() { return r.Bind(); }
+    bool Outside() { return r.Outside(); }
     bool Linear() const { return f.linear; }
     void BeforeBuild() { r.BeforeBuild(); }
     void NewFrame() { r.NewFrame(); }

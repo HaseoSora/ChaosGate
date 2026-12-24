@@ -39,7 +39,7 @@ internal static unsafe partial class Installer
     {
         (Page.Installed, SettingsTab.General), (Page.Settings, SettingsTab.Appearance), (Page.Settings, SettingsTab.General),
         (Page.Settings, SettingsTab.Profiles), (Page.About, SettingsTab.General), (Page.All, SettingsTab.General),
-        (Page.Settings, SettingsTab.Plugins),
+        (Page.Settings, SettingsTab.Plugins), (Page.Updates, SettingsTab.General),
     };
 #endif
     private static string _search = "";
@@ -567,6 +567,8 @@ internal static unsafe partial class Installer
             Card(e);
             Ui.PopId();
         }
+        if (_page == Page.Updates)
+            DrawUpdated(tags);
         Ui.EndChild();
     }
 
@@ -584,7 +586,7 @@ internal static unsafe partial class Installer
         foreach (var e in PluginManager.Entries.Values)
         {
             var state = (e.Installed != null ? 1 : 0) | (e.Error != null ? 2 : 0) | (PluginManager.HoldOf(e) != null ? 4 : 0)
-                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.StartPending(e) ? 32 : 0)
+                        | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.LoadPending(e) ? 32 : 0)
                         | (e.RestartText != null ? 64 : 0);
             var display = e.Display;
             if (n == _cardsState.Length)
@@ -607,18 +609,15 @@ internal static unsafe partial class Installer
             Page.Updates => q.Where(e => e.UpdateAvailable),
             _ => q,
         };
-        if (_search.Length > 0)
-            q = q.Where(e => e.Display.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)
-                             || e.Display.Description.Contains(_search, StringComparison.OrdinalIgnoreCase)
-                             || e.Display.Tags.Any(t => t.Contains(_search, StringComparison.OrdinalIgnoreCase)));
-        if (_tag > 0)
-        {
-            var tag = tags[_tag];
-            q = q.Where(e => e.Display.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase));
-        }
-        _cards = Sorted(q, S.Sort).ToList();
+        _cards = Sorted(q.Where(e => Matches(e, tags)), S.Sort).ToList();
         return _cards;
     }
+
+    private static bool Matches(PluginEntry e, string[] tags) =>
+        (_search.Length == 0 || e.Display.Name.Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || e.Display.Description.Contains(_search, StringComparison.OrdinalIgnoreCase)
+                             || e.Display.Tags.Any(t => t.Contains(_search, StringComparison.OrdinalIgnoreCase)))
+        && (_tag == 0 || e.Display.Tags.Contains(tags[_tag], StringComparer.OrdinalIgnoreCase));
 
     internal static IEnumerable<PluginEntry> Sorted(IEnumerable<PluginEntry> q, string sort) => sort switch
     {
@@ -646,7 +645,7 @@ internal static unsafe partial class Installer
     }
 
     private static int StatusRank(PluginEntry e) =>
-        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable || e.RestartText != null ? 1 : e.Loaded || PluginManager.StartPending(e) ? 2 : e.Installed != null ? 3 : 4;
+        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable || e.RestartText != null ? 1 : e.Loaded || PluginManager.LoadPending(e) ? 2 : e.Installed != null ? 3 : 4;
 
     private static (string Text, Vector4 Color) Status(PluginEntry e) =>
         e.Error != null ? ("ERROR", T.Bad)
@@ -657,7 +656,7 @@ internal static unsafe partial class Installer
         : e.RestartText != null ? ("RESTART", T.Warn)
         : e.UpdateAvailable ? ("UPDATE", T.Warn)
         : e.Loaded ? ("ACTIVE", T.Good)
-        : PluginManager.StartPending(e) ? ("LOADING", T.Accent2)
+        : PluginManager.LoadPending(e) ? ("LOADING", T.Accent2)
         : e.Installed != null ? ("OFF", T.TextDim)
         : e.Offer == null && e.Remote is { Verified: false } ? ("REFUSED", T.Bad)
         : ("AVAILABLE", T.Accent);
@@ -666,7 +665,10 @@ internal static unsafe partial class Installer
     private const Shape.Cut CardCuts = Shape.Cut.TopLeft | Shape.Cut.BottomRight;
 
     /// <summary>The changelog entries above the installed version; the whole text when no line starts with a version.</summary>
-    internal static string NewChanges(string changelog, string installed)
+    internal static string NewChanges(string changelog, string installed) => ChangesBetween(changelog, installed, null) ?? changelog;
+
+    // Null when no entry in the range starts with its version.
+    internal static string? ChangesBetween(string changelog, string from, string? to)
     {
         var kept = new List<string>();
         var (found, keep) = (false, false);
@@ -675,11 +677,12 @@ internal static unsafe partial class Installer
             var line = raw.Trim();
             var colon = line.IndexOf(':');
             if (colon > 0 && PluginSignature.ValidVersion(line[..colon]))
-                (found, keep) = (true, SignedLists.CompareVersions(line[..colon], installed) > 0);
+                (found, keep) = (true, SignedLists.CompareVersions(line[..colon], from) > 0
+                                       && (to == null || SignedLists.CompareVersions(line[..colon], to) <= 0));
             if (keep && line.Length > 0)
                 kept.Add(line);
         }
-        return found && kept.Count > 0 ? string.Join("\n", kept) : changelog;
+        return found && kept.Count > 0 ? string.Join("\n", kept) : null;
     }
 
     private static void ChangesTooltip(string text)
@@ -788,7 +791,7 @@ internal static unsafe partial class Installer
                 if (PluginManager.Accepts(e.Installed.ApiLevel))
                 {
                     if (Ui.Button("Retry"))
-                        PluginManager.Load(e);
+                        PluginManager.LoadSoon(e);
                     Ui.SameLine();
                 }
                 if (Ui.Button("Turn off"))
@@ -798,7 +801,7 @@ internal static unsafe partial class Installer
             {
                 PluginManager.SetEnabled(e, enabled);
             }
-            if (e.Loaded && e.Instance!.HasSettings)
+            if (PluginManager.HasSettings(e))
             {
                 Ui.SameLine();
                 if (Ui.Button("Settings"))
@@ -1329,12 +1332,8 @@ internal static unsafe partial class Installer
         }
         if (Ui.Button("Reload all"))
         {
-            foreach (var e in PluginManager.Entries.Values.Where(x => x.Loaded).ToList())
-            {
-                PluginManager.Unload(e);
-                PluginManager.Load(e);
-            }
-            Notifications.Add("Plugins reloaded", $"{PluginManager.Active.Length} active");
+            var count = PluginManager.ReloadAll();
+            Notifications.Add("Reloading plugins", $"{count} active");
         }
         Ui.SameLine();
         if (Ui.Button("Open plugin folder"))

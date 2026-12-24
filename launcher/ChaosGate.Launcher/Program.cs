@@ -16,6 +16,7 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        WineIcu.Apply();
         // Portable data lives in <exe folder>\data, which in the game's folder is the game's own Data folder.
         if (InstallLocator.IsGameFolder(AppContext.BaseDirectory))
         {
@@ -150,9 +151,16 @@ static class Program
         }
     }
 
+    private static readonly object LogLock = new();
     private static bool _logChecked;
 
     public static void Log(string line)
+    {
+        lock (LogLock)
+            WriteLog(line);
+    }
+
+    private static void WriteLog(string line)
     {
         try
         {
@@ -165,7 +173,19 @@ static class Program
                 if (File.Exists(path) && new FileInfo(path).Length > 1024 * 1024)
                     File.Move(path, Path.Combine(LauncherSettings.LogDir, "launcher.old.log"), overwrite: true);
             }
-            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}");
+            var bytes = System.Text.Encoding.UTF8.GetBytes($"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {line}{Environment.NewLine}");
+            // An update runs the old and the new launcher at once, and both write here.
+            for (var tries = 25; ; tries--)
+                try
+                {
+                    using var f = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read | FileShare.Delete, 1);
+                    f.Write(bytes);
+                    break;
+                }
+                catch (IOException) when (tries > 0)
+                {
+                    Thread.Sleep(4);
+                }
         }
         catch (Exception)
         {

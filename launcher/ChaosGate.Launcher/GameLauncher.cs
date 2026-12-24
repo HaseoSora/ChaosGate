@@ -81,10 +81,12 @@ public static class GameLauncher
     // Public and PTR clients read the same controller, so either one counts as a running game.
     internal static readonly string[] KnownClients = { "Epitaph", "Epitaph PTR", "Re-Fragment", "Re-Fragment PTR" };
 
-    /// <summary>Loads the overlay into the DX12 client once its window is up; pid when the launcher started it.</summary>
-    public static Task<InjectResult> InjectDx12Async(GameInstall install, int? pid, DateTime startedUtc) =>
+    /// <summary>Loads the overlay into the DX12 client once its window is up; pid when the launcher started it. Without one
+    /// it waits only while the official launcher runs.</summary>
+    public static Task<InjectResult> InjectDx12Async(GameInstall install, int? pid, DateTime startedUtc, CancellationToken stop) =>
         Dx12Loader.RunAsync(install.DataDir, ClientNames(install.Client), pid, startedUtc,
-                            Path.Combine(LauncherSettings.OverlayDir, LayerLibrary), settingsPath: install.SettingsPath);
+                            Path.Combine(LauncherSettings.OverlayDir, LayerLibrary), settingsPath: install.SettingsPath,
+                            officialLauncher: pid == null ? Path.GetFileNameWithoutExtension(install.OfficialLauncher) : null, stop: stop);
 
     /// <summary>Process names that count as a running game: the configured client plus the known ones.</summary>
     public static string[] ClientNames(string client)

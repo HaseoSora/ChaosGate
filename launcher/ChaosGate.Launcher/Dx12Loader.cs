@@ -21,7 +21,8 @@ public static class Dx12Loader
     private static readonly TimeSpan Limit = TimeSpan.FromMinutes(7);
 
     public static async Task<InjectResult> RunAsync(string dataDir, string[] names, int? pid, DateTime startedUtc, string dllPath,
-                                                    string? loaderPath = null, string? settingsPath = null)
+                                                    string? loaderPath = null, string? settingsPath = null,
+                                                    string? officialLauncher = null, CancellationToken stop = default)
     {
         var exe = loaderPath ?? LoaderPath;
         if (!File.Exists(exe))
@@ -53,6 +54,11 @@ public static class Dx12Loader
             psi.ArgumentList.Add("--settings");
             psi.ArgumentList.Add(settingsPath);
         }
+        if (officialLauncher != null)
+        {
+            psi.ArgumentList.Add("--launcher");
+            psi.ArgumentList.Add(officialLauncher);
+        }
         psi.ArgumentList.Add("--dll");
         psi.ArgumentList.Add(dllPath);
 
@@ -68,7 +74,8 @@ public static class Dx12Loader
         using (p)
         {
             using var limit = new CancellationTokenSource(Limit);
-            using var kill = limit.Token.Register(() =>
+            using var either = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, stop);
+            using var kill = either.Token.Register(() =>
             {
                 try { p.Kill(); }
                 catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { }
@@ -83,13 +90,17 @@ public static class Dx12Loader
                     log = log.Length == 0 ? line[4..] : log + "; " + line[4..];
             }
             await p.WaitForExitAsync();
-            await stderr;
+            var errors = (await stderr).Trim();
+            if (stop.IsCancellationRequested)
+                return new(Inactive, "", "dx12 overlay: waiting for the game stopped by a new start");
             if (limit.IsCancellationRequested)
                 return new(Failed, "The DX12 overlay loader stopped responding.", "dx12 overlay: loader stopped after 7 min");
             if (status.Length == 0)
                 status = "The DX12 overlay could not be loaded. See the launcher log.";
             if (log.Length == 0)
                 log = $"dx12 overlay: loader exit code {p.ExitCode}";
+            if (errors.Length > 0)
+                log += Environment.NewLine + (errors.Length > 1500 ? errors[..1500] : errors);
             return new(p.ExitCode is Ok or Inactive ? p.ExitCode : Failed, status, log);
         }
     }

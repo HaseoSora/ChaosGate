@@ -158,7 +158,7 @@ internal sealed class FrameworkSettings
         try
         {
             if (File.Exists(Path))
-                return Migrate(JsonSerializer.Deserialize<FrameworkSettings>(File.ReadAllText(Path), Json.Options) ?? new FrameworkSettings());
+                return Migrate(SafeFile.Read<FrameworkSettings>(Path));
         }
         catch (Exception ex)
         {
@@ -191,8 +191,7 @@ internal sealed class FrameworkSettings
     {
         try
         {
-            File.WriteAllText(Path + ".tmp", JsonSerializer.Serialize(this, Json.Options));
-            File.Move(Path + ".tmp", Path, overwrite: true);
+            SafeFile.Write(Path, JsonSerializer.Serialize(this, Json.Options));
         }
         catch (Exception ex)
         {

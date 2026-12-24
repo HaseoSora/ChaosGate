@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <cctype>
@@ -324,8 +325,29 @@ void Put(std::vector<uint32_t>& out, const std::vector<uint32_t>& in, size_t fro
 // SPIR-V header word 3 is the id bound.
 constexpr size_t kBound = 3;
 
+struct FillBounds {float right,bottom,top;};
+FillBounds ChatBounds(const std::string& xml)
+{
+    // Vertex position tests run independently for all four corners. The font
+    // changes the box width and row height even with chat scale held constant.
+    auto read=[&](const char* tag,float fallback,float limit) {
+        float v=std::atof(Tag(xml,tag).c_str());
+        return v>0 && v<=limit?v:fallback;
+    };
+    float font=read("chat_log_font_size",7,48);
+    float scale=read("chat_log_scale",.95127887f,3);
+    float rows=read("chat_log_visible_lines",8,64);
+    float size=std::max(1.f,font*scale/(7.f*.95127887f));
+    float height=std::max(1.f,size*(rows+1.f)/9.f);
+    // Keep the stock UV, solid-fill and layer tests. Include the input strip
+    // and allow for the vertical offset when the input line is hidden.
+    return {std::min(.65f,-1.f+.51f*size),
+            std::max(-.96f,-.63f-.16f*(size-1.f)),
+            std::min(.8f,-.222f+.245f*(height-1.f))};
+}
+
 // World vertex shader: Position.x * k, and stock chat fill quads moved left by (1 - k) in clip space.
-bool VkWorld(std::vector<uint32_t>& code)
+bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
 {
     constexpr size_t words = 694, functionStart = 437, positionStore = 625;
     const Geometry* g = Build(Vk);
@@ -340,20 +362,50 @@ bool VkWorld(std::vector<uint32_t>& code)
     uint32_t declarations[std::size(chatBackdropDeclarations)];
     std::copy(std::begin(chatBackdropDeclarations), std::end(chatBackdropDeclarations), declarations);
     declarations[17] = Bits(g->k - 1.0f);
+
+    declarations[25]=Bits(box.right);
+    declarations[29]=Bits(box.bottom);
+    declarations[33]=Bits(box.top);
     constexpr uint32_t scale[] = {0x50085, 4, 100, 88, 99};
     std::vector<uint32_t> out;
     out.reserve(words + 256);
     Put(out, code, 0, functionStart);
     Put(out, constants);
     Put(out, declarations);
+    // Below the original chat window, the status portrait shares the solid
+    // fill UV. Accept only the outer edges of the large chat body there.
+    constexpr uint32_t first = chatBackdropBound;
+    const uint32_t guards[] = {
+        0x4002b, 3, first, Bits(-.6301f),
+        0x4002b, 3, first+1, Bits(-.94f),
+        0x4002b, 3, first+2, Bits(box.right-.075f),
+    };
+    Put(out, guards);
     Put(out, code, functionStart, positionStore);
     Put(out, scale);
-    Put(out, chatBackdropPosition);
+    // Insert before the final OpSelect, preserving the existing UV/layer checks.
+    constexpr size_t at=std::size(chatBackdropPosition)-15;
+    static_assert(chatBackdropPosition[at]==0x600a9 && chatBackdropPosition[at+3]==0x81);
+    out.insert(out.end(),chatBackdropPosition,chatBackdropPosition+at);
+    const uint32_t predicate[] = {
+        0x500ba, 0x65, first+3, 0x6f, first,
+        0x500b8, 0x65, first+4, 0x6e, first+1,
+        0x500ba, 0x65, first+5, 0x6e, first+2,
+        0x500a6, 0x65, first+6, first+4, first+5,
+        0x500a6, 0x65, first+7, first+3, first+6,
+        0x500a7, 0x65, first+8, 0x81, first+7,
+    };
+    Put(out,predicate);
+    const auto tail=out.size();
+    out.insert(out.end(),chatBackdropPosition+at,std::end(chatBackdropPosition));
+    out[tail+3]=first+8;
     Put(out, code, positionStore + 3, words);
-    out[kBound] = chatBackdropBound;
+    out[kBound] = first+9;
     code.swap(out);
     return true;
 }
+
+bool VkWorld(std::vector<uint32_t>& code) { return PatchWorld(code,ChatBounds(Settings())); }
 
 // Presentation shader: swapchain x * k + pixel offset.
 bool VkPresent(std::vector<uint32_t>& code)
@@ -381,7 +433,7 @@ bool VkPresent(std::vector<uint32_t>& code)
     return true;
 }
 
-// Scene copy: UVs of 4096x3584 inputs become u * k + (1 - k) / 2. The two client builds differ in layout and ids.
+// Scene copy: UVs of integer-scaled 512x448 inputs become u * k + (1 - k) / 2. The two client builds differ in layout and ids.
 bool SceneCopy(std::vector<uint32_t>& code, size_t words, size_t declarationsEnd, size_t inputConstruct, uint32_t a,
                uint32_t bound)
 {
@@ -411,10 +463,30 @@ bool SceneCopy(std::vector<uint32_t>& code, size_t words, size_t declarationsEnd
     out.reserve(words + std::size(constants) + std::size(remapped));
     Put(out, code, 0, declarationsEnd);
     Put(out, constants);
+    // Keep the original 8x test. Extend it only to exact game surface sizes.
+    uint32_t next = bound;
+    for (uint32_t n = 1; n <= 16; ++n) {
+        if (n == 8) continue;
+        out.insert(out.end(), {0x4002b, 8, next++, 512*n, 0x4002b, 8, next++, 448*n});
+    }
     Put(out, code, declarationsEnd, inputConstruct);
-    Put(out, remapped);
+    // First 34 words query dimensions and calculate the original boolean.
+    constexpr size_t split = 4 + 5 + 5 + 5 + 5 + 5 + 5;
+    if (remapped[split] != 0x50051) return false;
+    out.insert(out.end(), remapped, remapped + split);
+    uint32_t match = a + 10;
+    for (uint32_t c = bound; c < bound + 30; c += 2) {
+        const uint32_t id = next;
+        out.insert(out.end(), {
+            0x500aa, 12, id, a+6, c, 0x500aa, 12, id+1, a+7, c+1,
+            0x500a7, 12, id+2, id, id+1, 0x500a6, 12, id+3, match, id+2});
+        match = id+3;
+        next += 4;
+    }
+    for (size_t i = split; i < std::size(remapped); ++i)
+        out.push_back(remapped[i] == a+10 ? match : remapped[i]);
     Put(out, code, inputConstruct + 12, words);
-    out[kBound] = bound;
+    out[kBound] = next;
     code.swap(out);
     return true;
 }
@@ -480,6 +552,8 @@ void DxPresentResult(bool ok) { Accepted(Dx, false, ok); }
 struct Track {
     const void* list;
     int sign;
+    bool sawGameplay, afterShortcuts;
+    int scale;
 };
 // A command buffer or list records on one thread at a time.
 thread_local Track t_track[4];
@@ -523,6 +597,52 @@ constexpr ChatClip ClassifyChatClip(int x, int y, int width, int height)
     if (bodyLow || bodyHigh)
         return {true, bodyLow ? kBodyLow : kBodyHigh};
     return {false, 0};
+}
+
+// Capture the actual moving controls in HUD units, so hit testing follows the clips.
+struct ChatRegions {
+    std::atomic<uint64_t> pending[32]{}, visible[32]{};
+    void record(int l,int t,int r,int b,bool body) {
+        if(l<0 || t<0 || r>4096 || b>3584 || r<=l || b<=t) return;
+        uint64_t box=uint64_t(l)|(uint64_t(t)<<13)|(uint64_t(r)<<26)|(uint64_t(b)<<39)|(uint64_t(body)<<52);
+        for(auto& entry: pending) {
+            uint64_t empty=0;
+            if(entry.load()==box || entry.compare_exchange_strong(empty,box)) break;
+        }
+    }
+    void publish(bool armed) {
+        for(int i=0;i<32;i++) {
+            auto box=pending[i].exchange(0);
+            visible[i].store(armed?box:0);
+        }
+    }
+    bool hit(int x,int y,bool wheel) const {
+        for(auto& entry:visible) {
+            auto v=entry.load();
+            if(!v || (!wheel && (v>>52))) continue;
+            if(x>=int(v&8191) && y>=int((v>>13)&8191) && x<int((v>>26)&8191) && y<int((v>>39)&8191)) return true;
+        }
+        return false;
+    }
+};
+ChatRegions regions;
+bool CornerGroup(int w,int h) {
+    // 212x247 and 231x269 have the same proportions. Allow rounding and edge truncation.
+    return w>=240 && h>=280 && w<=3700 && h<=3584 &&
+           (std::abs(w-h*.858)<=24+w*.055 || (h==3584 && w>=3050));
+}
+ChatClip AdaptiveChat(int l,int y,int r,int end) {
+    auto known=ClassifyChatClip(l,y,r-l,end-y);
+    if(known.matched) return known;
+    const int w=r-l, h=end-y;
+    if(l<0 || r>2700 || y<480 || end>3520 || w<=0 || h<=0) return {};
+    if(l<=32 && w>=320 && h>=152 && end>=1976 && w>=h*.65)
+        return {true,kBodyLow};
+    // Short tab, channel and dropdown clips on the left.
+    if(y>=960 && h>=24 && h<=224 && w>=16 && w<=560 &&
+       ((l<=32 && w>=h*.9 && w<=h*3.3) || (l>32 && w>=h*1.35 && w<=h*2.95 && l<=2200)))
+        return {true,1u};
+    return {};
 }
 
 // x, y in HUD units.
@@ -694,7 +814,7 @@ void HudReset(const void* list)
         t->list = nullptr;
 }
 
-void HudViewport(const void* list, bool hud)
+void HudViewport(const void* list, bool hud, int scale)
 {
     Track* t = FindTrack(list);
     if (!hud) {
@@ -707,6 +827,8 @@ void HudViewport(const void* list, bool hud)
         t->list = list;
     }
     t->sign = 0;
+    t->scale = scale;
+    t->sawGameplay = t->afterShortcuts = false;
 }
 
 bool Scissor(Backend b, const void* list, int32_t left, int32_t top, int32_t right, int32_t bottom, HudScissor& out)
@@ -715,35 +837,76 @@ bool Scissor(Backend b, const void* list, int32_t left, int32_t top, int32_t rig
         return false;
     Side& s = g_side[b];
     const Geometry& g = s.geo;
-    const auto chat = ClassifyChatClip(left, top, right - left, bottom - top);
-    const bool map = left == 3472 && (top == 152 || top == 200) && right == 4056 && bottom == top + 904;
     Track* t = FindTrack(list);
+    int scale = t ? t->scale : 8;
+    // Work in the game's 512 by 448 units, independently of render resolution.
+    // Recognize the map by its inset upper-right anchor and shape.
+    auto isMap = [&](int n) {
+        if (b != Vk)
+            return left==434*n && right==507*n && (top==19*n || top==25*n) && bottom==top+113*n;
+        const double w = (double(right)-left)/n, h = (double(bottom)-top)/n;
+        return w>=12 && w<=250 && h>=16 && right>=480*n && right<=512*n &&
+               top>=0 && top<=96*n && bottom<=400*n && std::abs(w-h*73/113)<=2.5+w*.055;
+    };
+    if (!t && b == Vk && right>0 && right<=8192) {
+        for (int n=1;n<=16;++n) if (isMap(n)) { scale=n; break; }
+    }
+    const bool map = isMap(scale);
+    const int rawLeft = left, rawRight = right;
+    const double offset = g.hudOffset * scale / 8.0;
+    auto norm = [scale](int x) {
+        return scale == 8 ? x : int(std::lround(double(x)/scale))*8;
+    };
+    left = norm(left); right = norm(right); top = norm(top); bottom = norm(bottom);
+    const auto chat = b==Vk && t ? AdaptiveChat(left,top,right,bottom) : ClassifyChatClip(left, top, right - left, bottom - top);
     out = {};
+    out.scale = scale;
     if (!t) {
         // Vulkan draws these clips outside the HUD viewport too; they keep the fitted 16:9 area.
         if (b != Vk || (!map && !chat.matched))
             return false;
         out.remap = true;
-        out.left = int32_t(std::floor(left * double(g.k) + g.hudOffset));
-        out.right = int32_t(std::floor(right * double(g.k) + g.hudOffset));
+        out.left = int32_t(std::floor(rawLeft * double(g.k) + offset));
+        out.right = int32_t(std::floor(rawRight * double(g.k) + offset));
         return true;
     }
-    const bool mapIcons = left == 2248 && top == 0 && right == 4096 && bottom == 2152;
-    const bool status = left == 0 && top == 1608 && right == 1696 && bottom == 3584;
-    const bool prompts = left == 2248 && top == 1432 && right == 4096 && bottom == 3584;
-    const int sign = chat.matched || status ? -1 : (map || mapIcons || prompts ? 1 : 0);
+    const int tol = b == Vk && scale != 8 ? 8 : 0;
+    auto groupFits = [&](int l,int y,int r,int end) {
+        return std::abs(left-l)<=tol && std::abs(top-y)<=tol &&
+               std::abs(right-r)<=tol && std::abs(bottom-end)<=tol;
+    };
+    const bool corner = b==Vk && CornerGroup(right-left,bottom-top);
+    const bool mapIcons = (corner && right==4096 && top==0) || groupFits(2248,0,4096,2152);
+    const bool status = (corner && left==0 && bottom==3584) || groupFits(0,1608,1696,3584);
+    const bool prompts = (corner && right==4096 && bottom==3584) || groupFits(2248,1432,4096,3584);
+    // Target the upper-left HUD viewport (the fourth corner). Preserve the
+    // in-game padding and move the whole group, including its clip, together.
+    // Keep the centered 4:3 viewport and the character preview untouched.
+    // Only the first full HUD clip following the shortcuts in a gameplay pass.
+    const bool follow = b==Vk && t->afterShortcuts && left==0 && top==0 && right==4096 && bottom==3584;
+    if(mapIcons || map || chat.matched) t->sawGameplay=true;
+    // Fields may omit the separate map icon pass. Accept the exact shortcut
+    // clip even without earlier gameplay evidence.
+    const bool exactShortcuts = groupFits(2560,1792,4096,3584);
+    t->afterShortcuts = (t->sawGameplay || exactShortcuts) && prompts && !mapIcons;
+    const bool interaction = follow || (corner && left==0 && top==0 && !mapIcons &&
+                             right>=960 && right<=3104 && bottom>=1120);
+    const int sign = chat.matched || status || interaction ? -1 : (map || mapIcons || prompts ? 1 : 0);
+    if (b==Vk && sign) {
+        if(chat.matched) regions.record(left,top,right,bottom,(chat.controls & (kBodyLow|kBodyHigh))!=0);
+    }
     if (chat.controls)
         s.pendingChat.fetch_or(chat.controls, std::memory_order_relaxed);
     if (sign != t->sign) {
         out.setViewport = true;
-        out.viewportX = float(sign * g.hudOffset);
+        out.viewportX = float(sign * offset);
         t->sign = sign;
     }
-    if (sign) {
-        const double base = g.hudOffset + sign * g.hudOffset;
+    if (sign && !follow) {
+        const double base = offset + sign * offset;
         out.remap = true;
-        out.left = int32_t(std::floor(left * double(g.k) + base));
-        out.right = int32_t(std::floor(right * double(g.k) + base));
+        out.left = int32_t(std::floor(rawLeft * double(g.k) + base));
+        out.right = int32_t(std::floor(rawRight * double(g.k) + base));
     }
     return out.setViewport || out.remap;
 }
@@ -770,9 +933,11 @@ void PublishChat(Backend b)
 {
     Side& s = g_side[b];
     if (Armed(b)) {
+        if(b==Vk) regions.publish(true);
         s.visibleChat.store(s.pendingChat.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
         return;
     }
+    if(b==Vk) regions.publish(false);
     s.visibleChat.store(0, std::memory_order_relaxed);
     if (s.idlePresents.load(std::memory_order_relaxed) > 600 ||
         s.idlePresents.fetch_add(1, std::memory_order_relaxed) != 600)
@@ -822,7 +987,7 @@ bool RouteChatMouse(HWND window, UINT message, WPARAM wParam, LPARAM& position, 
         // The chat keeps the fitted 16:9 HUD scale: the client height spans 3584 units.
         const int x = int(int64_t(p.x) * 4096 * 9 / (int64_t(g.height) * 16));
         const int y = int(int64_t(p.y) * 3584 / int64_t(g.height));
-        hit = HitChat(x, y, controls, wheel);
+        hit = b==Vk ? regions.hit(x,y,wheel) : HitChat(x, y, controls, wheel);
     }
     if (!hit)
         return false;
