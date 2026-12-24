@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include "codewrite.h"
+#include "inklog.h"
 #include "log.h"
 #endif
 
@@ -91,6 +92,8 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
     if (!s || !s->tapCount || !s->groupCount || s->groupCount > kMost)
         return g_pass(a, b, c, d, e, f, g, h, i, j, s);
     Report(*s);
+    if (inklog::On())
+        inklog::Shadow(s->groupCount, s->groups[0].opacity, s->alpha, s->width, s->height);
     if (!g_on.load(std::memory_order_relaxed))
         return g_pass(a, b, c, d, e, f, g, h, i, j, s);
     // One centred tap, and the strongest group at full, so the cut sits at the same place for every shadow.
@@ -166,6 +169,7 @@ extern "C" int CgToonShadow(const cg::shadow::Style* style, uint32_t size)
     using namespace cg::shadow;
     if (!g_ready || !style || size != sizeof(Style))
         return 0;
+    inklog::Line("settings: ground shadows %u, dark %.2f, soft %.2f, colour %.2f", style->on, style->dark, style->soft, style->tint);
     static float live = 0.0f;
     const float next = Pack(*style), none = 0.0f;
     if (next == live)

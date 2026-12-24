@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "ink.h"
+#include "steady.h"
 
 #ifndef CG_INK_STANDALONE
 #include <windows.h>
@@ -73,6 +74,15 @@ int KeyLight(const Lights& l)
         if (Bright(l.colour[i]) > Bright(l.colour[key]))
             key = i;
     return key;
+}
+
+// How much each light counts as the one that draws the shadow. Blended lights count the same, or the sum would jump with them.
+void Shares(const Lights& l, float* share)
+{
+    const steady::Kind kind = steady::KindOf(l);
+    const int key = kind == steady::kMain ? 0 : KeyLight(l);
+    for (int i = 0; i < 3; i++)
+        share[i] = kind == steady::kBlend ? 0.6f : float(i == key);
 }
 
 } // namespace
@@ -147,13 +157,15 @@ Camera Look(const float* m)
 
 // Brings the key light down toward the horizon, so models keep a shaded side. z is up in the space of the normals. It must
 // not depend on the camera, or the shading slides over the models as the view turns.
-void KeyDirection(const Lights& l, int key, float side, float* light)
+void KeyDirection(const Lights& l, float side, float* light)
 {
+    const bool steady = steady::KindOf(l) != steady::kNone;
+    const int key = steady ? 0 : KeyLight(l);
     std::memcpy(light, l.dir[key], 12);
     Normalize(light);
     // A light from straight above takes its side from the other lights.
     const float flat = std::sqrt(light[0] * light[0] + light[1] * light[1]);
-    if (flat < 0.1f) {
+    if (flat < 0.1f && !steady) {
         for (int i = 0; i < 3; i++) {
             if (i == key)
                 continue;
@@ -186,14 +198,17 @@ void UnpackSide(float packed, float& x, float& y)
 
 Draw Describe(const Lights& l, const float* matrix, const Style& style)
 {
-    const int key = KeyLight(l);
+    float share[3], power = 0.0f;
+    Shares(l, share);
+    for (int i = 0; i < 3; i++)
+        power += share[i] * Bright(l.colour[i]);
     Draw d{};
     const float y[3] = {matrix[1], matrix[5], matrix[9]}, w[3] = {matrix[3], matrix[7], matrix[11]};
     d.focal = std::sqrt(Dot(y, y) / std::max(Dot(w, w), 1e-9f));
     // The highlight needs the length of light + view; both are unit vectors.
     const Camera camera = Look(matrix);
     float light[3];
-    KeyDirection(l, key, style.side, light);
+    KeyDirection(l, style.side, light);
     const float half = std::sqrt(std::max(0.0f, 2.0f + 2.0f * Dot(light, camera.view)));
     d.lit = uint32_t(std::clamp(half * 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f) << 24;
     d.line = 0xFF000000u;
@@ -202,7 +217,7 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     for (int c = 0; c < 3; c++) {
         full[c] = l.ambient[c];
         for (int i = 0; i < 3; i++)
-            full[c] += (i == key ? 0.5f : 0.15f) * l.colour[i][c];
+            full[c] += (0.15f + 0.35f * share[i]) * l.colour[i][c];
         most = std::max(most, full[c]);
     }
     // A light brighter than white keeps some of its colour.
@@ -213,7 +228,7 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
         d.line |= uint32_t(v * tint * 255.0f + 0.5f) << (8 * c);
     }
     // A weak key light casts a weak shadow.
-    const float cast = std::clamp(0.5f * Bright(l.colour[key]) / 0.12f, 0.0f, 1.0f);
+    const float cast = std::clamp(0.5f * power / 0.12f, 0.0f, 1.0f);
     d.shade = float(Bits(style.shadow * cast) | Bits(style.deep * cast) << 7 | Bits(style.soft) << 14 |
                     uint32_t(std::clamp(style.rich * cast, 0.0f, 1.0f) * 7.0f + 0.5f) << 21);
     d.shine = float(Bits(style.rim * cast) | Bits(style.highlight * cast) << 7 | Bits(style.edge * 0.5f + 0.5f) << 14);
@@ -240,10 +255,9 @@ Style HeadStyle(Style style)
 
 void Angles(const Lights& l, const float* m, const float* n, float* colour, size_t count, float side)
 {
-    const int at = KeyLight(l);
     const Camera c = Look(m);
     float key[3];
-    KeyDirection(l, at, side, key);
+    KeyDirection(l, side, key);
     for (size_t i = 0; i < count; i++, n += 3, colour += 4) {
         colour[0] = Dot(n, key);
         colour[1] = Dot(n, c.view);
@@ -373,6 +387,10 @@ constexpr uint32_t kTextRva = 0x376A00B;
 constexpr uint32_t kLight = 0xB57BD0, kLightCall = 0xB2FB48;
 constexpr uint32_t kLightMany = 0xB1B480, kLightManyCall = 0xB2FA61;
 constexpr uint32_t kConverted = 0xB577E8;
+constexpr uint32_t kBuild = 0xFD4A20;
+// The start of the function that picks a model's lights.
+constexpr uint8_t kBuildCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01};
+constexpr size_t kBuildMoved = 6;
 // cmp rdi,-3; mov rbx,[rbp+0F0h]
 constexpr uint8_t kConvertedCode[] = {0x48, 0x83, 0xFF, 0xFD, 0x48, 0x8B, 0x9D, 0xF0, 0x00, 0x00, 0x00};
 // The region repeat, frame copy and water draws read region or the vertex uv themselves.
@@ -404,13 +422,52 @@ std::atomic<uint32_t> g_style{0};
 void (*g_light)(const Context*, Output*);
 void* (*g_lightMany)(Vec*, const Context*);
 
+// The converter lights a mesh and returns it on the same thread, so this tells Converted which mesh it has.
+thread_local bool t_head = false;
+thread_local const void* t_mesh = nullptr;
+
+struct LightSet {
+    int64_t tag;
+    const inklog::SceneLight* lights;
+    size_t count;
+};
+void* (*g_build)(Lights*, const LightSet*, const float*, uint64_t);
+
+void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag)
+{
+    void* r = g_build(out, set, matrix, flag);
+    if (!g_on.load(std::memory_order_relaxed) || set->tag == -1 || !set->count)
+        return r;
+    LARGE_INTEGER now, hz;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&hz);
+    steady::Apply(*out, set->lights, set->count, matrix, double(now.QuadPart) / double(hz.QuadPart));
+    if (inklog::On())
+        inklog::Built(out, set->lights, set->count, matrix + 12);
+    return r;
+}
+
+void LogHead(const Lights& l, const Draw& d, const Style& style, const Vec& v)
+{
+    inklog::Head h{};
+    h.vertices = v.size;
+    std::memcpy(&h.distance, v.data + 12, 4);
+    KeyDirection(l, style.side, h.key);
+    for (int i = 0; i < 3; i++) {
+        h.slots[i] = Bright(l.colour[i]);
+        h.ambient[i] = l.ambient[i];
+    }
+    h.brightest = KeyLight(l);
+    h.sun = steady::KindOf(l) == steady::kMain;
+    h.lit = d.lit & 0xFFFFFF;
+    h.mesh = t_mesh;
+    inklog::Shaded(h, &l);
+}
+
 bool Wanted(const Lights* lights, uint32_t params)
 {
     return lights && !(params & kSkip) && g_on.load(std::memory_order_relaxed);
 }
-
-// The converter lights a mesh and returns it on the same thread, so this tells Converted which mesh it has.
-thread_local bool t_head = false;
 
 // A mesh on one bone has 1 at +0xB8 and the bone at +0xBC.
 bool Head(const Context& c)
@@ -427,6 +484,7 @@ void Shade(const Context& c, float* colour, size_t count)
     if (!Wanted(*c.lights, uint32_t(slot[4])) || c.begin + count > c.normals->size)
         return;
     t_head = Head(c);
+    t_mesh = c.mesh;
     const Style& style = g_styles[g_style.load(std::memory_order_acquire)];
     Angles(**c.lights, reinterpret_cast<const float*>(slot[-3]), reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
            colour, count, t_head ? HeadStyle(style).side : style.side);
@@ -522,6 +580,8 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
     if (head)
         style = HeadStyle(style);
     const Draw draw = Describe(*lights, matrix, style);
+    if (head && inklog::On())
+        LogHead(*lights, draw, style, r->vertices);
     Mark(draw, r->vertices.data, r->vertices.size);
     size_t added = 0;
     if (style.line) {
@@ -557,12 +617,14 @@ bool Hook(uint64_t image, std::string& why)
         return *reinterpret_cast<const uint8_t*>(image + site) == 0xE8 && rel == int32_t(target) - int32_t(site + 5);
     };
     if (!calls(kLightCall, kLight) || !calls(kLightManyCall, kLightMany) ||
+        std::memcmp(reinterpret_cast<const void*>(image + kBuild), kBuildCode, sizeof kBuildCode) != 0 ||
         std::memcmp(reinterpret_cast<const void*>(image + kConverted), kConvertedCode, sizeof kConvertedCode) != 0) {
         why = "the model code is not the one of 0.1.825a";
         return false;
     }
-    uint64_t one = 0, many = 0;
-    if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many)) {
+    uint64_t one = 0, many = 0, build = 0;
+    if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many) ||
+        !Jump("toon.build", uint64_t(&Build), build)) {
         why = "no code cave";
         return false;
     }
@@ -590,22 +652,40 @@ bool Hook(uint64_t image, std::string& why)
         why = "the code cave could not be written";
         return false;
     }
+    // The moved start of the light picker, then a jump behind it.
+    uint8_t start[kBuildMoved + 5];
+    std::memcpy(start, kBuildCode, kBuildMoved);
+    const uint64_t moved = codewrite::CaveAt("toon.build.start", 16, 0);
+    if (!moved) {
+        why = "no code cave";
+        return false;
+    }
+    start[kBuildMoved] = 0xE9;
+    const int32_t rest = Rel(image + kBuild + kBuildMoved, moved + sizeof start);
+    std::memcpy(start + kBuildMoved + 1, &rest, 4);
+    if (codewrite::CaveWrite("toon.build.start", moved, 16, start, sizeof start) != codewrite::kDone) {
+        why = "the code cave could not be written";
+        return false;
+    }
+    g_build = reinterpret_cast<decltype(g_build)>(moved);
     g_light = reinterpret_cast<decltype(g_light)>(image + kLight);
     g_lightMany = reinterpret_cast<decltype(g_lightMany)>(image + kLightMany);
     struct Edit {
         uint64_t at;
         uint32_t size;
         uint8_t from[8], to[8];
-    } edits[3] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}};
+    } edits[4] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}};
     const int32_t rel[2] = {Rel(one, image + kLightCall + 5), Rel(many, image + kLightManyCall + 5)};
-    const int32_t jump = Rel(at, image + kConverted + 5);
+    const int32_t jump = Rel(at, image + kConverted + 5), pick = Rel(build, image + kBuild + 5);
     for (Edit& e : edits)
         std::memcpy(e.from, reinterpret_cast<const void*>(e.at), e.size);
     std::memcpy(edits[0].to, &rel[0], 4);
     std::memcpy(edits[1].to, &rel[1], 4);
     edits[2].to[0] = 0xE9;
     std::memcpy(edits[2].to + 1, &jump, 4);
-    for (int i = 0; i < 3; i++) {
+    edits[3].to[0] = 0xE9;
+    std::memcpy(edits[3].to + 1, &pick, 4);
+    for (int i = 0; i < 4; i++) {
         if (codewrite::Swap(edits[i].at, edits[i].size, edits[i].from, edits[i].to, 0) == codewrite::kDone)
             continue;
         while (i-- > 0)
@@ -680,6 +760,9 @@ extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
     g_styles[next] = *style;
     g_style.store(next, std::memory_order_release);
     g_on = style->cel != 0;
+    cg::inklog::Line("settings: cel %u, outline %u, shadow %.2f, second %.2f, soft %.2f, colour %.2f, size %.2f, highlight %.2f, rim %.2f, "
+                     "side light %.2f, face %.2f", style->cel, style->line, style->shadow, style->deep, style->soft, style->rich, style->edge,
+                     style->highlight, style->rim, style->side, style->face);
     return 1;
 }
 #endif

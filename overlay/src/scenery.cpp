@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 
+#include "inklog.h"
 #include "log.h"
 
 namespace cg::scenery {
@@ -172,6 +173,8 @@ void Part(const uint8_t* mesh, const float* normals, float* colour, size_t count
     const uint8_t sun = g_sun.load(std::memory_order_relaxed);
     Shade(g_tables[g_table.load(std::memory_order_acquire)], sun, normals, colour, count);
     QueryPerformanceCounter(&end);
+    if (inklog::On())
+        inklog::Scenery(count, sun == kNoSun ? -1 : sun * 5);
     Report(count, params, sun, uint64_t(end.QuadPart - start.QuadPart));
 }
 
@@ -189,5 +192,7 @@ extern "C" int CgToonScenery(const cg::scenery::Style* style, uint32_t size)
     Fill(*style, g_tables[next]);
     g_table.store(next, std::memory_order_release);
     g_on = style->on != 0;
+    cg::inklog::Line("settings: scenery %u, sun %.2f, brighter %.2f, blue %.2f, warm %.2f", style->on, style->sun, style->lift, style->shade,
+                     style->warm);
     return 1;
 }
