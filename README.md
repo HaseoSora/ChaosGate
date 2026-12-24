@@ -50,9 +50,9 @@ ChaosGate and the official plugins update from GitHub. Every one of these update
 
 ### 0.8.40
 
-- With Inkwell on, the light in Lia Fail no longer changes when you turn the camera.
-- With Inkwell on, the light on characters fades instead of jumping near groups of lamps.
-- With Inkwell on, a town or field no longer takes the look of a dungeon for a moment while the camera stands still.
+- Inkwell: Lia Fail's light no longer changes with the camera.
+- Inkwell: characters don't flicker near lamps.
+- Inkwell: towns don't look like a dungeon for a moment.
 
 ### 0.8.39
 

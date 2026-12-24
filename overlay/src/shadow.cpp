@@ -144,8 +144,7 @@ const Part kParts[] = {
     {0xE0, "\n@group(0) @binding(1) var winding", kSelect},
     {0x11F, "\n@group(0) @binding(1) var opacity", kDarken},
 };
-// Where the pointer and length of each shader part are, and the code. weights is mov qword [rbp+118h], 0, the last two shader
-// weights; its immediate becomes the first of them.
+// text: pointer and length of each shader part. weights: mov qword [rbp+118h], 0, whose immediate is replaced.
 struct Places {
     uint32_t text[std::size(kParts)], call, pass, weights;
 };
@@ -278,7 +277,7 @@ void Install(uint64_t image)
         uint64_t size;
     };
     constexpr size_t kCountOfParts = std::size(kParts);
-    // The code first: the pointers of another client could lead anywhere.
+    // Check the code before following any pointer.
     int32_t rel = 0;
     const Places* found = std::find_if(std::begin(kPlaces), std::end(kPlaces), [&](const Places& p) {
         std::memcpy(&rel, reinterpret_cast<const void*>(image + p.call + 1), 4);

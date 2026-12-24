@@ -107,15 +107,13 @@ void Keep(const float* clip, const float* at, float radius, bool reached, double
 // When the client last lit a new field, 0 once a known piece of it is drawn: the old area still votes while it loads.
 std::atomic<uint64_t> g_entering{0};
 
-// Known pieces seen in this area, each counted once: a still camera leaves only the moving props to be drawn, and many of
-// those are shared with dungeons. A look is a quarter second with enough different pieces in it.
+// With a still camera only moving props are drawn, and dungeons share many of them. So each piece counts once per area.
 constexpr size_t kPieces = std::size(kSuns);
 constexpr uint32_t kFew = 8, kMemory = 12;
 std::atomic<uint32_t> g_seen[kPieces], g_points[kPieces];
 std::atomic<uint64_t> g_drawn[kPieces];
 std::atomic<uint32_t> g_look{1}, g_since{1};
-// When the area's light last changed, 0 once the pieces drawn after it were counted. All parts are made again then, so what is
-// drawn in the first tenth of a second is the whole view.
+// When the area's light last changed, 0 once handled. Every part is redrawn within kView of it.
 std::atomic<uint64_t> g_relit{0};
 constexpr uint64_t kQuarter = 250, kView = 100;
 
@@ -132,7 +130,7 @@ void Judge(uint64_t now)
         }
     uint64_t relit = g_relit.load(std::memory_order_relaxed);
     const bool light = relit && now >= relit + kView && g_relit.compare_exchange_strong(relit, 0);
-    // Another light, or many pieces and none of the map we were in: this can be another area.
+    // New light, or many pieces and none of the current map: maybe a new area.
     const uint64_t from = light ? relit + 1 : here >= kFew && !same ? now - kQuarter + 1 : 0;
     const uint32_t since = g_since.load(std::memory_order_relaxed);
     uint64_t votes[kField + 1] = {};
@@ -485,7 +483,7 @@ void Report(size_t count, uint32_t params, int sun, uint64_t ticks)
 
 } // namespace
 
-// The piece's place in kSuns, or -1.
+// Index in kSuns, or -1.
 static int Find(const uint8_t* normals, size_t count)
 {
     uint32_t h = 0x811C9DC5;
@@ -530,7 +528,7 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     LARGE_INTEGER start, end, hz;
     QueryPerformanceCounter(&start);
     QueryPerformanceFrequency(&hz);
-    // Stale is only asked about parts that did not move.
+    // Stale only runs for parts that did not move.
     Changed(GetTickCount64());
     uint64_t own[2];
     std::memcpy(own, mesh + 0x20, sizeof own);

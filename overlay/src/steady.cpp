@@ -29,7 +29,7 @@ struct Model {
 std::mutex g_lock;
 Model g_models[96];
 
-// Moves target and glow, what the lights add to the model, on from where they were for the model at this place.
+// Eases target and glow from their last values for the model at this place.
 void Glide(const float* at, float* target, float* glow, double now)
 {
     // Parts of one character share its place; a character takes less than this in one frame.
@@ -147,7 +147,7 @@ void Apply(toon::Lights& b, const inklog::SceneLight* lights, size_t count, cons
         world[1] -= (0.12f - flat) * 0.77f;
         Normalize(world);
     }
-    // Lamps can outrank the main light, so the client drops it as soon as three of them reach the model.
+    // Three lamps in range push the main light out of the client's slots.
     const auto weight = [main](int s) { return kFill + kKey * (main < 0 ? kBlendShare : s == 0 ? 1.0f : 0.0f); };
     float glow[3], before[3];
     for (int c = 0; c < 3; c++) {

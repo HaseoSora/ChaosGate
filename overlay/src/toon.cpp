@@ -386,8 +386,7 @@ namespace {
 
 // Where client 0.1.825a keeps the text; anywhere else costs a scan of the read-only data.
 constexpr uint32_t kTextRva = 0x376A00B;
-// Every camera of the client goes through the look-at. sameCall is the last but one of the compares that let the client keep
-// a finished part; both arguments are draw records + 0xA0, and the matrices, equal by then, are at + 0x168.
+// sameCall compares two draw records + 0xA0; their matrices are at + 0x168.
 struct Places {
     uint32_t light, lightCall, lightMany, lightManyCall, converted, build, same, sameCall, bake, look;
 };
