@@ -105,7 +105,7 @@ public sealed class GameInstall
             }
 
             ConnectionEndpoint = ReadXmlText(ConnectionPath, "/connection/public/server_address");
-            Backend = ReadXmlText(SettingsPath, "/settings/backend");
+            Backend = ReadBackend(SettingsPath);
 
             if (Client.Length == 0 || !File.Exists(Client))
             {
@@ -148,6 +148,20 @@ public sealed class GameInstall
 
     private static string Str(JsonElement e, string name) =>
         e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
+    // The game's settings only name the renderer here; an unreadable file counts as Auto.
+    private static string ReadBackend(string path)
+    {
+        try
+        {
+            return ReadXmlText(path, "/settings/backend");
+        }
+        catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
+        {
+            Program.Log("settings.xml could not be read, renderer taken as Auto: " + ex.GetType().Name);
+            return "";
+        }
+    }
 
     private static string ReadXmlText(string path, string xpath)
     {
