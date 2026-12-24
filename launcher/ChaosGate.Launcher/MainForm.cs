@@ -1261,7 +1261,13 @@ public sealed class MainForm : Form
         var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists && !LoginStore.IsCreateName(LoginStore.LoadUsername());
         var dx12 = overlay && install.IsDx12;
         // Before the facts, so they show the prefix as the game will see it.
-        var wine = overlay && !dx12 && WineMode.OnLinux ? await Task.Run(() => WineMode.Prepare(install.Client)) : (WineMode.Result?)null;
+        WineMode.Result? wine = null;
+        if (overlay && !dx12 && WineMode.OnLinux)
+        {
+            SetBusy(true, _status);
+            try { wine = await Task.Run(() => WineMode.Prepare(install.Client)); }
+            finally { SetBusy(false, _status); }
+        }
         if (wine is { } w)
             Program.Log("wine: Linux Vulkan setup " + (w.Ok ? w.Text : "failed: " + w.Text));
         var facts = StartDiagnostics.Collect(install);
