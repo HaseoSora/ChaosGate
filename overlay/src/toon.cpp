@@ -84,7 +84,7 @@ void Shares(const Lights& l, float* share)
     const steady::Kind kind = steady::KindOf(l);
     const int key = kind == steady::kMain ? 0 : KeyLight(l);
     for (int i = 0; i < 3; i++)
-        share[i] = kind == steady::kBlend ? 0.6f : float(i == key);
+        share[i] = kind == steady::kBlend ? steady::kBlendShare : float(i == key);
 }
 
 } // namespace
@@ -219,7 +219,7 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     for (int c = 0; c < 3; c++) {
         full[c] = l.ambient[c];
         for (int i = 0; i < 3; i++)
-            full[c] += (0.15f + 0.35f * share[i]) * l.colour[i][c];
+            full[c] += (steady::kFill + steady::kKey * share[i]) * l.colour[i][c];
         most = std::max(most, full[c]);
     }
     // A light brighter than white keeps some of its colour.

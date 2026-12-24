@@ -29,7 +29,7 @@ struct Model {
 std::mutex g_lock;
 Model g_models[96];
 
-// Moves target and glow, the sum of the lights that may flicker, on from where they were for the model at this place.
+// Moves target and glow, what the lights add to the model, on from where they were for the model at this place.
 void Glide(const float* at, float* target, float* glow, double now)
 {
     // Parts of one character share its place; a character takes less than this in one frame.
@@ -147,19 +147,23 @@ void Apply(toon::Lights& b, const inklog::SceneLight* lights, size_t count, cons
         world[1] -= (0.12f - flat) * 0.77f;
         Normalize(world);
     }
-    const int from = main >= 0 ? 1 : 0;
+    // Lamps can outrank the main light, so the client drops it as soon as three of them reach the model.
+    const auto weight = [main](int s) { return kFill + kKey * (main < 0 ? kBlendShare : s == 0 ? 1.0f : 0.0f); };
     float glow[3], before[3];
     for (int c = 0; c < 3; c++) {
         glow[c] = 0.0f;
-        for (int s = from; s < 3; s++)
-            glow[c] += b.colour[s][c];
+        for (int s = 0; s < 3; s++)
+            glow[c] += weight(s) * b.colour[s][c];
         before[c] = glow[c];
     }
     Glide(m + 12, world, glow, seconds);
     for (int c = 0; c < 3; c++) {
-        const float scale = before[c] > 1e-3f ? std::clamp(glow[c] / before[c], 0.0f, 4.0f) : 1.0f;
-        for (int s = from; s < 3; s++)
-            b.colour[s][c] *= scale;
+        if (glow[c] >= before[c]) {
+            b.colour[0][c] += (glow[c] - before[c]) / weight(0);
+            continue;
+        }
+        for (int s = 0; s < 3; s++)
+            b.colour[s][c] *= glow[c] / before[c];
     }
     toModel(world, b.dir[0]);
     for (int c = 0; c < 3; c++) {

@@ -16,4 +16,7 @@ void Apply(toon::Lights& block, const inklog::SceneLight* lights, size_t count, 
 enum Kind { kNone, kMain, kBlend };
 Kind KindOf(const toon::Lights& block);
 
+// A light adds kFill + kKey * share of its colour to a model. The main light has share 1 and the lights beside it 0.
+constexpr float kFill = 0.15f, kKey = 0.35f, kBlendShare = 0.6f;
+
 } // namespace cg::steady
