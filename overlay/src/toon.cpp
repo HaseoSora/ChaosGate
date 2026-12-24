@@ -432,21 +432,28 @@ void Shade(const Context& c, float* colour, size_t count)
            colour, count, t_head ? HeadStyle(style).side : style.side);
 }
 
+void Lit(const Context& c, float* colour, size_t count)
+{
+    if (*c.lights)
+        Shade(c, colour, count);
+    else if (c.begin + count <= c.normals->size)
+        scenery::Part(c.mesh, reinterpret_cast<const float*>(c.normals->data) + c.begin * 3, colour, count,
+                      uint32_t(reinterpret_cast<const uint64_t*>(c.lights)[4]));
+}
+
 void Light(const Context* c, Output* out)
 {
     const Context context = *c;
     const Output o = *out;
     g_light(c, out);
-    if (*context.lights)
-        Shade(context, o.data + o.start * 4, *o.size - o.start);
+    Lit(context, o.data + o.start * 4, *o.size - o.start);
 }
 
 void* LightMany(Vec* out, const Context* c)
 {
     const Context context = *c;
     void* r = g_lightMany(out, c);
-    if (*context.lights)
-        Shade(context, reinterpret_cast<float*>(out->data), out->size);
+    Lit(context, reinterpret_cast<float*>(out->data), out->size);
     return r;
 }
 
@@ -506,8 +513,6 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
 {
     if (!r->vertices.size)
         return;
-    if (!lights)
-        scenery::Part(r->vertices.data, r->vertices.size, params);
     if (!Wanted(lights, params))
         return;
     LARGE_INTEGER start, end;
