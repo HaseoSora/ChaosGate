@@ -11,9 +11,8 @@ struct Style {
     float shade;  // how blue the shaded side is
     float lift;   // how much brighter dark places are
     float warm;   // how warm the lit side is
-    float sun;    // how much the direction of a surface counts
-    float indoors;  // the same in dungeons, which keep their brightness
-    float flames;   // light of flames and spells
+    float direction;  // how much the direction of a surface counts
+    float flames;     // light of flames and spells
 };
 
 constexpr uint8_t kNoSun = 72;

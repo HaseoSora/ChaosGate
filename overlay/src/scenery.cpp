@@ -28,8 +28,8 @@ constexpr Sun kSuns[] = {
 
 // Everything that does not depend on the vertex, by its brightest channel or by the cosine to the sun.
 struct Table {
-    float lift[256], painted[256], indoors[256], facing[256], high[256];
-    float cold[3], coldIndoors[3], warm[3], sun, gain, inside, flames;
+    float lift[256], painted[256], indoors[256], facing[256];
+    float cold[3], coldIndoors[3], warm[3], direction, glow, flames;
 };
 
 std::atomic<bool> g_ready{false}, g_on{false};
@@ -131,59 +131,59 @@ float Smooth(float from, float to, float v)
 
 void Fill(const Style& style, Table& t)
 {
-    constexpr float kCold[3] = {0.70f, 0.80f, 1.06f}, kWarm[3] = {1.20f, 1.06f, 0.76f};
+    constexpr float kCold[3] = {0.62f, 0.76f, 1.12f}, kWarm[3] = {1.20f, 1.06f, 0.76f};
     // Blue-grey of the same brightness as white: rooms keep their mood.
-    constexpr float kIndoors[3] = {0.918f, 0.998f, 1.236f};
+    constexpr float kIndoors[3] = {0.78f, 0.98f, 1.50f};
     const float shade = std::clamp(style.shade, 0.0f, 1.0f), lift = std::clamp(style.lift, 0.0f, 1.0f) * 0.55f,
                 warm = std::clamp(style.warm, 0.0f, 1.0f);
     for (int i = 0; i < 256; i++) {
         const float light = float(i) / 128.0f, side = float(i) / 127.5f - 1.0f;
         t.indoors[i] = Smooth(0.1f, 0.95f, light);
         t.lift[i] = 1.0f + (std::min(std::pow(std::clamp(light, 0.02f, 1.0f), -lift), 3.0f) - 1.0f) * (1.0f - t.indoors[i]);
-        t.painted[i] = Smooth(0.35f, 0.8f, light);
-        t.facing[i] = Smooth(-0.02f, 0.22f, side);
-        t.high[i] = Smooth(0.55f, 0.9f, side);
+        t.painted[i] = Smooth(0.35f, 0.9f, light);
+        t.facing[i] = Smooth(-0.02f, 0.30f, side);
     }
     for (int c = 0; c < 3; c++) {
         t.cold[c] = 1.0f + (kCold[c] - 1.0f) * shade;
         t.coldIndoors[c] = 1.0f + (kIndoors[c] - 1.0f) * shade;
         t.warm[c] = 1.0f + (kWarm[c] - 1.0f) * warm;
     }
-    t.sun = std::clamp(style.sun, 0.0f, 1.0f);
-    t.inside = std::clamp(style.indoors, 0.0f, 1.0f);
+    t.direction = std::clamp(style.direction, 0.0f, 1.0f);
+    t.glow = 0.30f * std::clamp(style.lift, 0.0f, 1.0f);
     t.flames = std::clamp(style.flames, 0.0f, 1.0f);
-    t.gain = 0.12f * warm * t.sun;
 }
 
 // The light on one part, in the part's own space.
 struct Rays {
     bool sun, indoors;
     float dir[3];
+    float level;  // the cosine of flat ground, a little less
 };
 
 void Shade(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
 {
-    const float strength = r.indoors ? t.inside : t.sun;
-    const bool turned = r.sun && strength > 0.0f;
-    const float* shade = r.indoors ? t.coldIndoors : t.cold;
+    const float* cold = r.indoors ? t.coldIndoors : t.cold;
+    // Outdoors flat ground is the middle: brightening it would burn out snow and sand.
+    const float more = 0.16f * t.direction / (1.0f - r.level), less = 0.50f * t.direction / (1.0f + r.level);
     for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
         const int light = int(std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f));
         float lit = t.indoors[light], up = t.lift[light];
-        const float* cold = t.coldIndoors;
-        if (turned) {
+        if (r.sun) {
             const float n = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2];
-            const float s = normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2];
-            cold = shade;
+            const float s = std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
+            const bool turned = n >= 0.25f;
             if (!r.indoors) {
                 // A piece without surface directions counts as facing the sun.
-                const int k = n < 0.25f ? 200 : int(std::clamp((s + 1.0f) * 127.5f, 0.0f, 255.0f));
-                lit = t.painted[light] * (1.0f - strength * (1.0f - t.facing[k]));
-                up *= 1.0f + t.gain * t.high[k] * lit;
-            } else if (n >= 0.25f) {
+                const float facing = turned ? t.facing[int((s + 1.0f) * 127.5f)] : 1.0f;
+                lit = t.painted[light] * (1.0f - t.direction * (1.0f - facing));
+                if (turned)
+                    up *= 1.0f + (s - r.level) * (s > r.level ? more : less);
+                up *= 1.0f + t.glow * (1.0f - lit);
+            } else if (turned) {
                 // As much brighter on one side as darker on the other.
-                const float k = std::clamp(s, -1.0f, 1.0f) * strength;
-                up *= 1.0f + 0.35f * k;
-                lit = std::clamp(lit + 0.35f * k, 0.0f, 1.0f);
+                const float k = 0.35f * s * t.direction;
+                up *= 1.0f + k;
+                lit = std::clamp(lit + k, 0.0f, 1.0f);
             }
         }
         for (int c = 0; c < 3; c++)
@@ -356,6 +356,7 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     if (placed && area::Sun(sun)) {
         // The light on the characters, turned into the part's space.
         r.sun = true;
+        r.level = 0.8f * std::max(sun[2], 0.0f);
         for (int a = 0; a < 3; a++) {
             const float* axis = spot.world + a * 3;
             const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
@@ -369,6 +370,7 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
         r.dir[0] = 0.743f * std::cos(at);
         r.dir[1] = 0.743f * std::sin(at);
         r.dir[2] = 0.669f;
+        r.level = 0.8f * r.dir[2];
         from = painted * 5;
     }
     Shade(t, r, normals, colour, count);
@@ -466,7 +468,7 @@ extern "C" int CgToonScenery(const cg::scenery::Style* style, uint32_t size)
     Fill(*style, g_tables[next]);
     g_table.store(next, std::memory_order_release);
     g_on = style->on != 0;
-    cg::inklog::Line("settings: scenery %u, sun %.2f, brighter %.2f, blue %.2f, warm %.2f, dungeon %.2f, flames %.2f", style->on, style->sun, style->lift,
-                     style->shade, style->warm, style->indoors, style->flames);
+    cg::inklog::Line("settings: scenery %u, direction %.2f, brighter %.2f, blue %.2f, warm %.2f, flames %.2f", style->on, style->direction,
+                     style->lift, style->shade, style->warm, style->flames);
     return 1;
 }
