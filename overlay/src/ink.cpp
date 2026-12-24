@@ -159,7 +159,7 @@ void EditShader()
     if (done.exchange(true))
         return;
     const std::wstring ini = HomeDir() + L"\\overlay.ini";
-    if (GetPrivateProfileIntW(L"ink", L"enabled", 0, ini.c_str()) != 1)
+    if (GetPrivateProfileIntW(L"celshading", L"enabled", 0, ini.c_str()) != 1)
         return;
     // Ultrawide's present patch matches the hash of the untouched shader.
     if (ultrawide::Enabled()) {

@@ -748,6 +748,9 @@ bool Hook(uint64_t image, std::string& why)
     return true;
 }
 
+enum State { kNotAsked, kReady, kUltrawide, kNoMatch };
+std::atomic<int> g_state{kNotAsked};
+
 } // namespace
 
 void Install()
@@ -756,17 +759,19 @@ void Install()
     if (done.exchange(true))
         return;
     const std::wstring ini = HomeDir() + L"\\overlay.ini";
-    if (GetPrivateProfileIntW(L"toon", L"enabled", 0, ini.c_str()) != 1)
+    if (GetPrivateProfileIntW(L"celshading", L"enabled", 0, ini.c_str()) != 1)
         return;
     // Ultrawide's world patch matches the hash of the untouched shader.
     if (ultrawide::Enabled()) {
         Log("toon: off, Fragment Ultrawide is on");
+        g_state = kUltrawide;
         return;
     }
     char *data = nullptr, *image = nullptr, *text = nullptr;
     size_t size = 0, length = 0;
     if (!ink::ReadOnlyData(data, size, image)) {
         Log("toon: off, the client has no .rdata");
+        g_state = kNoMatch;
         return;
     }
     const size_t hint = size_t(image + kTextRva - data);
@@ -776,23 +781,27 @@ void Install()
         text = Find(data, size, length);
     if (!text) {
         Log("toon: off, the scene shader was not found");
+        g_state = kNoMatch;
         return;
     }
     std::string copy(text, length), why;
     if (!Rewrite(copy.data(), length, why) || !Hook(uint64_t(image), why)) {
         Log("toon: off, %s", why.c_str());
+        g_state = kNoMatch;
         return;
     }
     DWORD old = 0;
     if (!VirtualProtect(text, length, PAGE_READWRITE, &old)) {
         // The hooks stay idle: g_on is never set without the shader.
         Log("toon: off, the shader text could not be written (%lu)", GetLastError());
+        g_state = kNoMatch;
         return;
     }
     std::memcpy(text, copy.data(), length);
     VirtualProtect(text, length, old, &old);
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
     g_ready = true;
+    g_state = kReady;
     scenery::SetReady();
     shadow::Install(uint64_t(image));
 }
@@ -802,6 +811,9 @@ void Install()
 } // namespace cg::toon
 
 #ifndef CG_INK_STANDALONE
+// Why the last game start did or did not add the shaders; see State.
+extern "C" int CgToonState() { return cg::toon::g_state; }
+
 // Returns 0 when cel shading is not in this session or the plugin was built for another Style.
 extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
 {
