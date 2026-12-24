@@ -65,6 +65,22 @@ public static class Plugins
     public sealed record Hold(string Badge, string Text);
 
     /// <summary>Enabled plugins by display name, with the error or hold the framework last recorded for each.</summary>
+    /// <summary>The Plugins row: a count that names a single problem, and a tooltip with the problems first, then the other names.</summary>
+    public static (string Text, string Detail) Summary(IReadOnlyCollection<Status> enabled)
+    {
+        var problems = enabled.Where(p => p.Error != null).Concat(enabled.Where(p => p.Error == null && p.Hold != null)).ToList();
+        var text = $"{enabled.Count} enabled";
+        if (problems.Count == 1)
+            text += $", {problems[0].Name} ({(problems[0].Error != null ? "error" : problems[0].Hold!.Badge.ToLowerInvariant())})";
+        else if (problems.Count > 1)
+            text += $", {problems.Count} with problems";
+        var lines = problems.Select(p => $"{p.Name}: {p.Error ?? p.Hold!.Text}").ToList();
+        var fine = string.Join(", ", enabled.Except(problems).Select(p => p.Name));
+        if (fine.Length > 0)
+            lines.Add(fine);
+        return (text, string.Join("\n", lines));
+    }
+
     public static List<Status> EnabledStatus()
     {
         var errors = ReadErrors();

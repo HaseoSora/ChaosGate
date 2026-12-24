@@ -1132,13 +1132,11 @@ public sealed class MainForm : Form
         }
         // Errors and holds are the ones the framework recorded in the last game session; a pause ends with the block.
         enabled = enabled.Select(p => p.Hold?.Badge == "PAUSED" ? p with { Hold = null } : p).ToList();
-        var failed = enabled.Where(p => p.Error != null).ToList();
-        var held = enabled.Where(p => p.Error == null && p.Hold != null).ToList();
-        var text = string.Join(", ", enabled.Select(p =>
-            p.Error != null ? p.Name + " (error)" : p.Hold != null ? $"{p.Name} ({p.Hold.Badge.ToLowerInvariant()})" : p.Name));
-        var level = failed.Count == enabled.Count ? Level.Bad : failed.Count + held.Count > 0 ? Level.Warn : Level.Good;
-        var problems = failed.Select(p => $"{p.Name}: {p.Error}").Concat(held.Select(p => $"{p.Name}: {p.Hold!.Text}")).ToList();
-        _pluginsRow.Set(text, level, problems.Count == 0 ? null : string.Join("\n", problems));
+        var failed = enabled.Count(p => p.Error != null);
+        var held = enabled.Count(p => p.Error == null && p.Hold != null);
+        var level = failed == enabled.Count ? Level.Bad : failed + held > 0 ? Level.Warn : Level.Good;
+        var (text, detail) = Plugins.Summary(enabled);
+        _pluginsRow.Set(text, level, detail);
     }
 
     private void UpdateLoginLine()
