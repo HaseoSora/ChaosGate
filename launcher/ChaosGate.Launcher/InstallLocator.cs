@@ -185,6 +185,13 @@ public static class InstallLocator
         return found;
     }
 
+    /// <summary>Whether a shortcut file is named after the game, by its old or new name.</summary>
+    public static bool IsGameShortcut(string path)
+    {
+        var name = Path.GetFileName(path);
+        return name.Contains("epitaph", StringComparison.OrdinalIgnoreCase) || name.Contains("fragment", StringComparison.OrdinalIgnoreCase);
+    }
+
     // Desktop and Start menu shortcuts made by the official installer point at the install folder.
     private static IEnumerable<string> FromShortcuts()
     {
@@ -209,7 +216,7 @@ public static class InstallLocator
                 IEnumerable<string> links;
                 try { links = Directory.EnumerateFiles(root, "*.lnk", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 3 }).ToList(); }
                 catch (Exception) { continue; }
-                foreach (var link in links.Where(l => Path.GetFileName(l).Contains("fragment", StringComparison.OrdinalIgnoreCase)))
+                foreach (var link in links.Where(IsGameShortcut))
                 {
                     dynamic? shortcut = null;
                     try
