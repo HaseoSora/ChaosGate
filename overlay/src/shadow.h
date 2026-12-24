@@ -17,10 +17,13 @@ extern const std::string_view kDarken;
 struct Style {
     uint32_t on;
     float dark, soft;
-    float tint;  // how blue the shadow is
+    float tint;  // how much colour the shadow has
 };
 
-// The settings as one whole number a float holds exactly; 0 when off.
-float Pack(const Style& style);
+bool On();
+
+// The settings as one whole number a float holds exactly; 0 when off. The colour follows the hue of the area's ambient light,
+// and stays blue without one.
+float Pack(const Style& style, const float* ambient = nullptr);
 
 } // namespace cg::shadow

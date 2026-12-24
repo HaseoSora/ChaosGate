@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 
 #ifndef CG_INK_STANDALONE
 #include <windows.h>
 
+#include <mutex>
+
+#include "area.h"
 #include "codewrite.h"
 #include "inklog.h"
 #include "log.h"
@@ -20,23 +24,30 @@ const std::string_view kDarken = R"(
 fn mask(uv: vec2<f32>) -> f32 { return textureSampleLevel(opacity, smoothing, uv, 0.).r; }
 @fragment fn darken(quad: Quad) -> @location(0) vec4<f32> {
     let s = u32(max(inputs.weights.z, 0.));
-    let soft = f32((s >> 7u) & 127u) / 127.;
+    let soft = f32((s >> 6u) & 31u) / 31.;
     let d = (0.75 + soft * 2.) / vec2<f32>(textureDimensions(opacity));
     let m = (mask(quad.uv + d) + mask(quad.uv - d) + mask(quad.uv + vec2<f32>(d.x, -d.y)) + mask(quad.uv + vec2<f32>(-d.x, d.y))) * 0.25;
     let edge = fwidth(m) * 0.7;
     if (s == 0u) { return vec4<f32>(0.,0.,0., clamp(mask(quad.uv) * inputs.weights.y, 0.,1.)); }
     let w = clamp(soft * 0.4 + edge, 0.01, 0.4);
-    let a = smoothstep(0.42 - w, 0.42 + w, m) * f32(s & 127u) / 127.;
-    return vec4<f32>(vec3<f32>(0.10, 0.14, 0.36) * f32((s >> 14u) & 127u) / 127., a);
+    let a = smoothstep(0.42 - w, 0.42 + w, m) * f32(s & 63u) / 63.;
+    return vec4<f32>(vec3<f32>(vec3<u32>(s >> 11u, s >> 15u, s >> 19u) & vec3<u32>(15u)) / 30., a);
 }
 )";
 
-float Pack(const Style& style)
+float Pack(const Style& style, const float* ambient)
 {
     if (!style.on)
         return 0.0f;
-    const auto bits = [](float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 127.0f + 0.5f); };
-    return float(bits(style.dark) | bits(style.soft) << 7 | bits(style.tint) << 14 | 1u << 21);
+    const auto bits = [](float v, float most) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * most + 0.5f); };
+    uint32_t n = bits(style.dark, 63.0f) | bits(style.soft, 31.0f) << 6 | 1u << 23;
+    constexpr float kBlue[3] = {0.10f, 0.14f, 0.36f};
+    const float grey = ambient ? std::max(0.30f * ambient[0] + 0.59f * ambient[1] + 0.11f * ambient[2], 1e-3f) : 1.0f;
+    for (int c = 0; c < 3; c++) {
+        const float hue = ambient ? std::pow(std::clamp(ambient[c] / grey, 0.6f, 1.6f), 0.7f) : 1.0f;
+        n |= bits(kBlue[c] * hue * std::clamp(style.tint, 0.0f, 1.0f) * 2.0f, 15.0f) << (11 + 4 * c);
+    }
+    return float(n);
 }
 
 #ifndef CG_INK_STANDALONE
@@ -70,6 +81,28 @@ using Pass = void* (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_
 Pass g_pass;
 uint64_t g_number;
 std::atomic<bool> g_ready{false}, g_on{false};
+std::mutex g_lock;
+Style g_style{};
+float g_live = 0.0f;
+
+// Puts the number for the settings and the area's light into the client's code. Caller holds g_lock.
+bool Apply()
+{
+    area::Light light;
+    const float next = Pack(g_style, area::Main(light) ? light.ambient : nullptr), none = 0.0f;
+    if (next == g_live)
+        return true;
+    const auto bytes = [](const float& v) { return reinterpret_cast<const uint8_t*>(&v); };
+    if (g_live != 0.0f) {
+        if (codewrite::Swap(g_number, 4, bytes(g_live), bytes(none), 1) != codewrite::kDone)
+            return false;
+        g_live = 0.0f;
+    }
+    if (next != 0.0f && codewrite::Swap(g_number, 4, bytes(none), bytes(next), 0) == codewrite::kDone)
+        g_live = next;
+    g_on = g_live != 0.0f;
+    return g_live == next;
+}
 
 // One line a minute: what the client asked for.
 void Report(const Shadows& s)
@@ -96,6 +129,8 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
         inklog::Shadow(s->groupCount, s->groups[0].opacity, s->alpha, s->width, s->height);
     if (!g_on.load(std::memory_order_relaxed))
         return g_pass(a, b, c, d, e, f, g, h, i, j, s);
+    if (const std::unique_lock held(g_lock, std::try_to_lock); held)
+        Apply();
     // One centred tap, and the strongest group at full, so the cut sits at the same place for every shadow.
     uint8_t opacity[kMost], most = 1;
     for (uint64_t n = 0; n < s->groupCount; n++)
@@ -116,6 +151,8 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
 }
 
 } // namespace
+
+bool On() { return g_on.load(std::memory_order_relaxed); }
 
 void Install(uint64_t image)
 {
@@ -162,7 +199,7 @@ void Install(uint64_t image)
 } // namespace cg::shadow
 
 #ifndef CG_INK_STANDALONE
-// Returns 0 when drawn shadows are not in this session or the plugin was built for another Style. One caller at a time.
+// Returns 0 when drawn shadows are not in this session or the plugin was built for another Style.
 extern "C" int CgToonShadow(const cg::shadow::Style* style, uint32_t size)
 {
     using namespace cg;
@@ -170,19 +207,8 @@ extern "C" int CgToonShadow(const cg::shadow::Style* style, uint32_t size)
     if (!g_ready || !style || size != sizeof(Style))
         return 0;
     inklog::Line("settings: ground shadows %u, dark %.2f, soft %.2f, colour %.2f", style->on, style->dark, style->soft, style->tint);
-    static float live = 0.0f;
-    const float next = Pack(*style), none = 0.0f;
-    if (next == live)
-        return 1;
-    const auto bytes = [](const float& v) { return reinterpret_cast<const uint8_t*>(&v); };
-    if (live != 0.0f) {
-        if (codewrite::Swap(g_number, 4, bytes(live), bytes(none), 1) != codewrite::kDone)
-            return 0;
-        live = 0.0f;
-    }
-    if (next != 0.0f && codewrite::Swap(g_number, 4, bytes(none), bytes(next), 0) == codewrite::kDone)
-        live = next;
-    g_on = live != 0.0f;
-    return live == next;
+    std::lock_guard<std::mutex> lk(g_lock);
+    g_style = *style;
+    return Apply();
 }
 #endif

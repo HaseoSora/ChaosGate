@@ -464,13 +464,13 @@ void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag
 {
     void* r = g_build(out, set, matrix, flag);
     const bool cel = g_on.load(std::memory_order_relaxed), map = scenery::On();
-    if (!(cel || map) || set->tag == -1 || !set->count)
+    if (!(cel || map || shadow::On()) || set->tag == -1 || !set->count)
         return r;
     LARGE_INTEGER now, hz;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&hz);
     const double seconds = double(now.QuadPart) / double(hz.QuadPart);
-    if (map)
+    if (map || shadow::On())
         area::Seen(set->lights, set->count, set->ambient, seconds);
     if (cel)
         steady::Apply(*out, set->lights, set->count, matrix, seconds);
