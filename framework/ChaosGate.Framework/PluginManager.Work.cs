@@ -479,11 +479,12 @@ internal static partial class PluginManager
             var wasLoaded = e.Loaded;
             var from = e.NameConflict ? null : e.Installed?.Version;
             Unload(e);
-            // The new version asks again in Initialize if it still swaps textures or wants ultrawide, Smooth Fields or HUD layout. Key requests stay,
+            // The new version asks again in Initialize if it still swaps textures or wants ultrawide, Smooth Fields, HUD layout or cel shading. Key requests stay,
             // so the overlay keeps preparing the texture across the update's restart.
             if ((State.TextureSwap.RemoveAll(n => n.Equals(j.Name, StringComparison.OrdinalIgnoreCase))
                  | State.Ultrawide.RemoveAll(n => n.Equals(j.Name, StringComparison.OrdinalIgnoreCase))
                  | State.SmoothFields.RemoveAll(n => n.Equals(j.Name, StringComparison.OrdinalIgnoreCase))
+                 | State.CelShading.RemoveAll(n => n.Equals(j.Name, StringComparison.OrdinalIgnoreCase))
                  | State.HudLayout.RemoveAll(n => n.Equals(j.Name, StringComparison.OrdinalIgnoreCase))) > 0)
                 SaveState();
             var old = $"{j.Target}.{NewTag()}.old";

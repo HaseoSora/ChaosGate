@@ -1,0 +1,834 @@
+#include "toon.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <iterator>
+#include <string_view>
+#include <utility>
+
+#include "ink.h"
+#include "steady.h"
+
+#ifndef CG_INK_STANDALONE
+#include <windows.h>
+
+#include "area.h"
+#include "codewrite.h"
+#include "log.h"
+#include "place.h"
+#include "scenery.h"
+#include "shadow.h"
+#include "ultrawide.h"
+#endif
+
+namespace cg::toon {
+namespace {
+
+constexpr std::string_view kBegin = "@group(0) @binding(0) var tex: texture_2d<f32>;";
+constexpr std::string_view kLast = "o.depth = floor(i.pos.z * 4294967296.0) / 4294967296.0;";
+constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
+constexpr std::string_view kColour = "let vc = i.colour;";
+constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
+constexpr size_t kMaxText = 0x4000;
+
+// Params bit 29 is free in the client. Marked vertices carry the light angle in colour.r, the view angle in colour.g, the
+// lit colour in region, and the style in pattern_blend, which the client reads only when z > 0. z < 0 is an outline.
+constexpr uint32_t kMarked = 1u << 29;
+constexpr std::string_view kToon = R"(fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
+fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
+let k = i.colour.r;
+let e = abs(i.colour.g);
+let w = fwidth(k) + 0.005;
+let v = fwidth(e) + 0.01;
+if ((i.params & (1u << 29u)) == 0u) { return i.colour; }
+let c = unpack4x8unorm(i.region);
+let s = i.pattern_blend;
+if (s.z < 0.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
+let edge = part(s.y, 14u) * 2.0 - 1.0;
+let soft = part(s.x, 14u) * 0.5 + w;
+let lit = smoothstep(edge - soft, edge + soft, k);
+let far = smoothstep(edge - 0.45 - soft, edge - 0.45 + soft, k);
+let hue = mix(vec3<f32>(1.0), t / max(max(t.r, max(t.g, t.b)), 0.01), f32(u32(s.x) >> 21u) / 7.0);
+let dark = hue * (vec3<f32>(1.0) - part(s.x, 0u) * vec3<f32>(1.0, 1.0, 0.92)) * (1.0 - (1.0 - far) * part(s.x, 7u));
+let rim = lit * (1.0 - smoothstep(0.3 - v, 0.3 + v, e)) * part(s.y, 0u);
+let h = (k + e) / (c.a * 2.0 + 0.01);
+let shine = lit * smoothstep(0.95 - w, 0.95 + w, h) * part(s.y, 7u);
+return vec4<f32>(c.rgb * 128.0 * (mix(dark, vec3<f32>(1.0), lit) + rim + shine), i.colour.a);
+}
+)";
+
+size_t Count(std::string_view text, std::string_view part)
+{
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string_view::npos; at = text.find(part, at + part.size()))
+        n++;
+    return n;
+}
+
+float Bright(const float* c) { return 0.3f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+
+int KeyLight(const Lights& l)
+{
+    int key = 0;
+    for (int i = 1; i < 3; i++)
+        if (Bright(l.colour[i]) > Bright(l.colour[key]))
+            key = i;
+    return key;
+}
+
+// How much each light counts as the one that draws the shadow. Blended lights count the same, or the sum would jump with them.
+void Shares(const Lights& l, float* share)
+{
+    const steady::Kind kind = steady::KindOf(l);
+    const int key = kind == steady::kMain ? 0 : KeyLight(l);
+    for (int i = 0; i < 3; i++)
+        share[i] = kind == steady::kBlend ? 0.6f : float(i == key);
+}
+
+} // namespace
+
+bool Rewrite(char* text, size_t size, std::string& why)
+{
+    const std::string_view source(text, size);
+    if (source.find("/*") != std::string_view::npos) {
+        why = "block comments";
+        return false;
+    }
+    std::string out = ink::Compact(source);
+    if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
+        Count(out, "29u") != 0 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
+        why = "the shader changed";
+        return false;
+    }
+    out.replace(out.find(kColour), kColour.size(), kColourToon);
+    out.insert(out.find(kFragment), kToon);
+    if (out.size() > size) {
+        why = "no room (" + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes)";
+        return false;
+    }
+    out.resize(size, ' ');
+    std::memcpy(text, out.data(), size);
+    return true;
+}
+
+char* Find(char* data, size_t size, size_t& length)
+{
+    const std::string_view all(data, size);
+    for (size_t at = all.find(kBegin); at != std::string_view::npos; at = all.find(kBegin, at + 1)) {
+        const std::string_view text = all.substr(at, kMaxText);
+        const size_t last = text.find(kLast);
+        const size_t end = last == std::string_view::npos ? last : text.find("\n}", last);
+        if (end == std::string_view::npos || text.find('\0') < end)
+            continue;
+        length = end + 2;
+        return data + at;
+    }
+    return nullptr;
+}
+
+namespace {
+
+float Dot(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+void Normalize(float* v)
+{
+    const float length = std::sqrt(Dot(v, v));
+    for (int i = 0; i < 3; i++)
+        v[i] = length > 1e-9f ? v[i] / length : 0.0f;
+}
+
+// The matrix is column major. w, the distance into the screen, grows along (m3, m7, m11); the x and y rows hold a part of
+// it too, because the client's screen centre is not 0.
+struct Camera {
+    float view[3], right[3], up[3];
+};
+Camera Look(const float* m)
+{
+    Camera c = {{-m[3], -m[7], -m[11]}, {m[0], m[4], m[8]}, {-m[1], -m[5], -m[9]}};
+    Normalize(c.view);
+    for (float* axis : {c.right, c.up}) {
+        const float along = Dot(axis, c.view);
+        for (int i = 0; i < 3; i++)
+            axis[i] -= along * c.view[i];
+        Normalize(axis);
+    }
+    return c;
+}
+
+// Brings the key light down toward the horizon, so models keep a shaded side. z is up in the space of the normals. It must
+// not depend on the camera, or the shading slides over the models as the view turns.
+void KeyDirection(const Lights& l, float side, float* light)
+{
+    const bool steady = steady::KindOf(l) != steady::kNone;
+    const int key = steady ? 0 : KeyLight(l);
+    std::memcpy(light, l.dir[key], 12);
+    Normalize(light);
+    // A light from straight above takes its side from the other lights.
+    const float flat = std::sqrt(light[0] * light[0] + light[1] * light[1]);
+    if (flat < 0.1f && !steady) {
+        for (int i = 0; i < 3; i++) {
+            if (i == key)
+                continue;
+            for (int c = 0; c < 2; c++)
+                light[c] += (0.1f - flat) * Bright(l.colour[i]) * l.dir[i][c];
+        }
+    }
+    light[2] *= 1.0f - 0.9f * std::clamp(side, 0.0f, 1.0f);
+    if (Dot(light, light) < 1e-6f)
+        light[2] = 1.0f;
+    Normalize(light);
+}
+
+uint32_t Bits(float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 127.0f + 0.5f); }
+
+// A unit vector's screen part as one whole number a float holds exactly.
+float PackSide(float x, float y)
+{
+    const auto part = [](float v) { return uint32_t(std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 4095.0f + 0.5f); };
+    return float(part(x) | part(y) << 12);
+}
+void UnpackSide(float packed, float& x, float& y)
+{
+    const uint32_t v = uint32_t(packed);
+    x = float(v & 4095u) / 2047.5f - 1.0f;
+    y = float(v >> 12) / 2047.5f - 1.0f;
+}
+
+} // namespace
+
+Draw Describe(const Lights& l, const float* matrix, const Style& style)
+{
+    float share[3], power = 0.0f;
+    Shares(l, share);
+    for (int i = 0; i < 3; i++)
+        power += share[i] * Bright(l.colour[i]);
+    Draw d{};
+    const float y[3] = {matrix[1], matrix[5], matrix[9]}, w[3] = {matrix[3], matrix[7], matrix[11]};
+    d.focal = std::sqrt(Dot(y, y) / std::max(Dot(w, w), 1e-9f));
+    // The highlight needs the length of light + view; both are unit vectors.
+    const Camera camera = Look(matrix);
+    float light[3];
+    KeyDirection(l, style.side, light);
+    const float half = std::sqrt(std::max(0.0f, 2.0f + 2.0f * Dot(light, camera.view)));
+    d.lit = uint32_t(std::clamp(half * 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f) << 24;
+    d.line = 0xFF000000u;
+    const float tint = std::clamp(style.tint, 0.0f, 1.0f);
+    float full[3], most = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        full[c] = l.ambient[c];
+        for (int i = 0; i < 3; i++)
+            full[c] += (0.15f + 0.35f * share[i]) * l.colour[i][c];
+        most = std::max(most, full[c]);
+    }
+    // A light brighter than white keeps some of its colour.
+    const float over = std::max(1.0f, most * 0.9f);
+    for (int c = 0; c < 3; c++) {
+        const float v = 0.5f * (std::min(full[c], 1.0f) + std::clamp(full[c] / over, 0.0f, 1.0f));
+        d.lit |= uint32_t(v * 255.0f + 0.5f) << (8 * c);
+        d.line |= uint32_t(v * tint * 255.0f + 0.5f) << (8 * c);
+    }
+    // A weak key light casts a weak shadow.
+    const float cast = std::clamp(0.5f * power / 0.12f, 0.0f, 1.0f);
+    d.shade = float(Bits(style.shadow * cast) | Bits(style.deep * cast) << 7 | Bits(style.soft) << 14 |
+                    uint32_t(std::clamp(style.rich * cast, 0.0f, 1.0f) * 7.0f + 0.5f) << 21);
+    d.shine = float(Bits(style.rim * cast) | Bits(style.highlight * cast) << 7 | Bits(style.edge * 0.5f + 0.5f) << 14);
+    return d;
+}
+
+bool IsHead(size_t vertices, uint32_t bone)
+{
+    static constexpr uint32_t kHeads[] = {
+#include "heads.inc"
+    };
+    return vertices < 0x10000 && bone < 0x100 && std::binary_search(std::begin(kHeads), std::end(kHeads), uint32_t(vertices) << 8 | bone);
+}
+
+Style HeadStyle(Style style)
+{
+    const float face = std::clamp(style.face, 0.0f, 1.0f);
+    style.side *= 1.0f - 0.3f * face;
+    style.edge -= 0.38f * face;
+    style.shadow *= 1.0f - 0.4f * face;
+    style.deep *= 1.0f - face;
+    return style;
+}
+
+void Angles(const Lights& l, const float* m, const float* n, float* colour, size_t count, float side)
+{
+    const Camera c = Look(m);
+    float key[3];
+    KeyDirection(l, side, key);
+    for (size_t i = 0; i < count; i++, n += 3, colour += 4) {
+        colour[0] = Dot(n, key);
+        colour[1] = Dot(n, c.view);
+        colour[2] = PackSide(Dot(n, c.right), Dot(n, c.up));
+    }
+}
+
+void Mark(const Draw& d, uint8_t* vertex, size_t count)
+{
+    for (size_t i = 0; i < count; i++, vertex += 0x44) {
+        uint32_t params;
+        std::memcpy(&params, vertex + 0x28, 4);
+        params |= kMarked;
+        std::memcpy(vertex + 0x28, &params, 4);
+        std::memcpy(vertex + 0x34, &d.lit, 4);
+        std::memcpy(vertex + 0x38, &d.shade, 4);
+        std::memcpy(vertex + 0x3C, &d.shine, 4);
+    }
+}
+
+void Shell(const Draw& d, const Style& style, const uint8_t* vertex, size_t count, const uint32_t* index, size_t indices,
+           float screenWidth, float screenHeight, std::vector<uint8_t>& outVertex, std::vector<uint32_t>& outIndex)
+{
+    // Distances are in the client's units: a character is about 160 tall and the town camera about 1850 away from it.
+    constexpr float kNear = 8.01f, kFull = 1900.0f, kPush = 1.2f, kFacing = 0.5f, kGone = 6000.0f;
+    outVertex.clear();
+    outIndex.clear();
+    float nearest = 1e9f;
+    for (size_t i = 0; i < count; i += 1 + count / 16) {
+        float w;
+        std::memcpy(&w, vertex + i * 0x44 + 12, 4);
+        if (w > 0.0f)
+            nearest = std::min(nearest, w);
+    }
+    if (nearest > kGone)
+        return;
+    if (count < 3 || indices < 3 || style.width <= 0.0f || screenWidth < 1.0f || screenHeight < 1.0f)
+        return;
+    struct In {
+        float clip[4], uv[2], angle[2], side, alpha;
+    };
+    static_assert(sizeof(In) == 0x28);
+    const auto in = [&](size_t i) { return reinterpret_cast<const In*>(vertex + i * 0x44); };
+    // Vertices at one place share a direction, or the line opens where the mesh is split at a hard edge.
+    size_t slots = 16;
+    while (slots < count * 2)
+        slots *= 2;
+    thread_local std::vector<uint32_t> table, group, made;
+    thread_local std::vector<float> side;
+    table.assign(slots, UINT32_MAX);
+    group.resize(count);
+    made.assign(count, UINT32_MAX);
+    side.assign(count * 2, 0.0f);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t key[3];
+        std::memcpy(key, vertex + i * 0x44, 8);
+        std::memcpy(key + 2, vertex + i * 0x44 + 12, 4);
+        size_t at = ((key[0] * 0x9E3779B1u ^ key[1]) * 0x85EBCA77u ^ key[2]) * 0xC2B2AE3Du;
+        at = (at ^ at >> 15) & (slots - 1);
+        while (table[at] != UINT32_MAX &&
+               (in(table[at])->clip[0] != in(i)->clip[0] || in(table[at])->clip[1] != in(i)->clip[1] ||
+                in(table[at])->clip[3] != in(i)->clip[3]))
+            at = (at + 1) & (slots - 1);
+        if (table[at] == UINT32_MAX)
+            table[at] = uint32_t(i);
+        group[i] = table[at];
+        float x, y;
+        UnpackSide(in(i)->side, x, y);
+        side[group[i] * 2] += x;
+        side[group[i] * 2 + 1] += y;
+    }
+    const float wide = style.width * std::max(1.0f, screenHeight / 1080.0f);
+    // How far back the line sits: more for a wide one, or it shows through sloped faces.
+    const float back = 2.0f * wide * 2.0f / screenHeight / std::max(d.focal, 0.1f);
+    // Direction and width once per place.
+    for (size_t i = 0; i < count; i++) {
+        if (group[i] != i)
+            continue;
+        float *x = &side[i * 2], *y = x + 1;
+        const float length = std::max(std::sqrt(*x * *x + *y * *y), 1e-3f);
+        const float w = in(i)->clip[3], pixels = wide * std::clamp(kFull / std::max(w, 1.0f), style.thin, 1.0f);
+        *x *= pixels * 2.0f / screenWidth * w / length;
+        *y *= pixels * 2.0f / screenHeight * w / length;
+    }
+    outVertex.resize(count * 0x44);
+    outIndex.resize(indices);
+    uint32_t vertices = 0;
+    size_t used = 0;
+    for (size_t t = 0; t + 2 < indices; t += 3) {
+        const uint32_t* tri = index + t;
+        if (tri[0] >= count || tri[1] >= count || tri[2] >= count)
+            continue;
+        const In *a = in(tri[0]), *b = in(tri[1]), *c = in(tri[2]);
+        if (a->angle[1] + b->angle[1] + c->angle[1] > 3.0f * kFacing)
+            continue;
+        // Cut vertices sit on the near plane and carry no direction. A fading model gets no line.
+        if (std::min({a->clip[3], b->clip[3], c->clip[3]}) < kNear || std::min({a->alpha, b->alpha, c->alpha}) < 127.0f)
+            continue;
+        for (int j = 0; j < 3; j++) {
+            const uint32_t i = tri[j];
+            if (made[i] == UINT32_MAX) {
+                made[i] = vertices++;
+                uint8_t* v = outVertex.data() + size_t(made[i]) * 0x44;
+                std::memcpy(v, vertex + size_t(i) * 0x44, 0x44);
+                const float* move = &side[size_t(group[i]) * 2];
+                const In* from = in(i);
+                const float clip[3] = {from->clip[0] + move[0], from->clip[1] + move[1],
+                                       from->clip[2] * (1.0f - std::max(kPush / from->clip[3], back * std::clamp(kFull / from->clip[3], style.thin, 1.0f)))};
+                std::memcpy(v, clip, 12);
+                const float line = -1.0f;
+                std::memcpy(v + 0x34, &d.line, 4);
+                std::memcpy(v + 0x40, &line, 4);
+            }
+            outIndex[used++] = uint32_t(count) + made[i];
+        }
+    }
+    outVertex.resize(size_t(vertices) * 0x44);
+    outIndex.resize(used);
+}
+
+#ifndef CG_INK_STANDALONE
+
+namespace {
+
+// Client 0.1.825a.
+constexpr uint32_t kTextRva = 0x376A00B;
+constexpr uint32_t kLight = 0xB57BD0, kLightCall = 0xB2FB48;
+constexpr uint32_t kLightMany = 0xB1B480, kLightManyCall = 0xB2FA61;
+constexpr uint32_t kConverted = 0xB577E8;
+constexpr uint32_t kBuild = 0xFD4A20;
+// The start of the function that picks a model's lights.
+constexpr uint8_t kBuildCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01};
+constexpr size_t kBuildMoved = 6;
+// Every camera of the client goes through this look-at; it starts with the same pushes.
+// The last but one of the compares that let the client keep a finished part; both arguments are draw records + 0xA0, and the
+// matrices, equal by then, are at + 0x168.
+constexpr uint32_t kSame = 0xB0BC60, kSameCall = 0xAFDEC9;
+constexpr uint32_t kLook = 0x186BA0;
+constexpr uint8_t kLookCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0};
+// cmp rdi,-3; mov rbx,[rbp+0F0h]
+constexpr uint8_t kConvertedCode[] = {0x48, 0x83, 0xFF, 0xFD, 0x48, 0x8B, 0x9D, 0xF0, 0x00, 0x00, 0x00};
+// The region repeat, frame copy and water draws read region or the vertex uv themselves.
+constexpr uint32_t kSkip = 1u << 21 | 1u << 22 | 1u << 23;
+
+struct Vec {
+    size_t capacity;
+    uint8_t* data;
+    size_t size;
+};
+// The lighting stage's context. lights points into the converter's argument slots: matrix at -3, params at +4.
+struct Context {
+    const Lights** lights;
+    const Vec* normals;
+    const void* rest[2];
+    const uint8_t* mesh;
+    size_t begin, end;
+};
+struct Output {
+    size_t* size;
+    size_t start;
+    float* data;
+};
+
+std::atomic<bool> g_ready{false}, g_on{false};
+// Written by the plugin, read by the client's threads: a reader takes the newest finished copy.
+Style g_styles[8];
+std::atomic<uint32_t> g_style{0};
+void (*g_light)(const Context*, Output*);
+void* (*g_lightMany)(Vec*, const Context*);
+
+// The converter lights a mesh and returns it on the same thread, so this tells Converted which mesh it has.
+thread_local bool t_head = false;
+thread_local const void* t_mesh = nullptr;
+
+struct LightSet {
+    int64_t tag;
+    const inklog::SceneLight* lights;
+    size_t count;
+};
+void* (*g_build)(Lights*, const LightSet*, const float*, uint64_t);
+void* (*g_look)(float*, const float*, const float*);
+
+bool (*g_same)(const uint8_t*, const uint8_t*);
+
+bool Same(const uint8_t* record, const uint8_t* before)
+{
+    return g_same(record, before) && !scenery::Stale(reinterpret_cast<const float*>(record + 0x168 - 0xA0));
+}
+
+void* LookAt(float* view, const float* eye, const float* target)
+{
+    void* r = g_look(view, eye, target);
+    if (scenery::On())
+        place::Camera(view);
+    return r;
+}
+
+void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag)
+{
+    void* r = g_build(out, set, matrix, flag);
+    const bool cel = g_on.load(std::memory_order_relaxed), map = scenery::On();
+    if (!(cel || map) || set->tag == -1 || !set->count)
+        return r;
+    LARGE_INTEGER now, hz;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&hz);
+    const double seconds = double(now.QuadPart) / double(hz.QuadPart);
+    if (map)
+        area::Seen(set->lights, set->count, seconds);
+    if (cel)
+        steady::Apply(*out, set->lights, set->count, matrix, seconds);
+    if (map)
+        place::Model(out, matrix);
+    if (inklog::On())
+        inklog::Built(out, set->lights, set->count, matrix);
+    return r;
+}
+
+void LogHead(const Lights& l, const Draw& d, const Vec& v)
+{
+    inklog::Head h{};
+    h.vertices = v.size;
+    std::memcpy(&h.distance, v.data + 12, 4);
+    for (int i = 0; i < 3; i++) {
+        h.slots[i] = Bright(l.colour[i]);
+        h.ambient[i] = l.ambient[i];
+    }
+    h.brightest = KeyLight(l);
+    h.sun = steady::KindOf(l) == steady::kMain;
+    h.lit = d.lit & 0xFFFFFF;
+    h.mesh = t_mesh;
+    inklog::Shaded(h, &l);
+}
+
+bool Wanted(const Lights* lights, uint32_t params)
+{
+    return lights && !(params & kSkip) && g_on.load(std::memory_order_relaxed);
+}
+
+// A mesh on one bone has 1 at +0xB8 and the bone at +0xBC.
+bool Head(const Context& c)
+{
+    uint32_t bone[2];
+    std::memcpy(bone, c.mesh + 0xB8, 8);
+    return bone[0] == 1 && IsHead(c.normals->size, bone[1]);
+}
+
+void Shade(const Context& c, float* colour, size_t count)
+{
+    const auto* slot = reinterpret_cast<const uint64_t*>(c.lights);
+    t_head = false;
+    if (!Wanted(*c.lights, uint32_t(slot[4])) || c.begin + count > c.normals->size)
+        return;
+    t_head = Head(c);
+    t_mesh = c.mesh;
+    const Style& style = g_styles[g_style.load(std::memory_order_acquire)];
+    Angles(**c.lights, reinterpret_cast<const float*>(slot[-3]), reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
+           colour, count, t_head ? HeadStyle(style).side : style.side);
+}
+
+// The converter keeps the points on screen, 4 floats each, in a Vec 0x2C0 below its lights argument.
+void Scenery(const Context& c, float* colour, size_t count)
+{
+    const auto* slot = reinterpret_cast<const uint64_t*>(c.lights);
+    const auto* screen = reinterpret_cast<const Vec*>(reinterpret_cast<const uint8_t*>(c.lights) - 0x2C0);
+    const bool whole = screen->size == c.normals->size && screen->data;
+    scenery::Part(c.mesh, reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
+                  whole ? reinterpret_cast<const float*>(screen->data) + c.begin * 4 : nullptr, reinterpret_cast<const float*>(slot[-3]),
+                  colour, count, uint32_t(slot[4]));
+}
+
+void Lit(const Context& c, float* colour, size_t count)
+{
+    if (*c.lights)
+        Shade(c, colour, count);
+    else if (c.begin + count <= c.normals->size)
+        Scenery(c, colour, count);
+}
+
+void Light(const Context* c, Output* out)
+{
+    const Context context = *c;
+    const Output o = *out;
+    g_light(c, out);
+    Lit(context, o.data + o.start * 4, *o.size - o.start);
+}
+
+void* LightMany(Vec* out, const Context* c)
+{
+    const Context context = *c;
+    void* r = g_lightMany(out, c);
+    Lit(context, reinterpret_cast<float*>(out->data), out->size);
+    return r;
+}
+
+// One line a minute: what was shaded and what it cost.
+void Report(const Vec& v, size_t added, bool head, uint64_t ticks)
+{
+    static std::atomic<uint64_t> next{0}, models{0}, lined{0}, heads{0}, spent{0}, most{0};
+    static std::atomic<uint32_t> nearest{UINT32_MAX}, farthest{0};
+    float w;
+    std::memcpy(&w, v.data + 12, 4);
+    const uint32_t at = uint32_t(std::clamp(w, 0.0f, 1e6f));
+    models.fetch_add(1, std::memory_order_relaxed);
+    lined.fetch_add(added != 0, std::memory_order_relaxed);
+    heads.fetch_add(head, std::memory_order_relaxed);
+    spent.fetch_add(ticks, std::memory_order_relaxed);
+    if (ticks > most.load(std::memory_order_relaxed))
+        most.store(ticks, std::memory_order_relaxed);
+    if (at < nearest.load(std::memory_order_relaxed))
+        nearest.store(at, std::memory_order_relaxed);
+    if (at > farthest.load(std::memory_order_relaxed))
+        farthest.store(at, std::memory_order_relaxed);
+    const uint64_t now = GetTickCount64();
+    uint64_t due = next.load(std::memory_order_relaxed);
+    if (now < due || !next.compare_exchange_strong(due, now + 60000) || !due)
+        return;
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    const uint64_t n = models.exchange(0);
+    Log("toon: %llu parts shaded in the last minute, %llu with a line, %llu heads, distance %u to %u, avg %.1f us, max %.1f us", n,
+        lined.exchange(0), heads.exchange(0), nearest.exchange(UINT32_MAX), farthest.exchange(0),
+        double(spent.exchange(0)) * 1e6 / double(hz.QuadPart) / double(std::max<uint64_t>(n, 1)),
+        double(most.exchange(0)) * 1e6 / double(hz.QuadPart));
+}
+
+// The client's lists come from the process heap, and it frees them there.
+bool Append(Vec& list, const void* data, size_t count, size_t size)
+{
+    if (list.size + count > list.capacity) {
+        if (!list.capacity)
+            return false;
+        void* p = HeapReAlloc(GetProcessHeap(), 0, list.data, (list.size + count) * size);
+        if (!p)
+            return false;
+        list.data = static_cast<uint8_t*>(p);
+        list.capacity = list.size + count;
+    }
+    std::memcpy(list.data + list.size * size, data, count * size);
+    list.size += count;
+    return true;
+}
+
+struct Result {
+    Vec vertices, indices;
+};
+
+void Converted(Result* r, const Lights* lights, uint32_t params, const float* matrix)
+{
+    if (!r->vertices.size)
+        return;
+    if (lights && scenery::On())
+        place::Check(lights, matrix);
+    if (!Wanted(lights, params))
+        return;
+    LARGE_INTEGER start, end;
+    QueryPerformanceCounter(&start);
+    Style style = g_styles[g_style.load(std::memory_order_acquire)];
+    const bool head = std::exchange(t_head, false);
+    if (head)
+        style = HeadStyle(style);
+    const Draw draw = Describe(*lights, matrix, style);
+    if (head && inklog::On())
+        LogHead(*lights, draw, r->vertices);
+    Mark(draw, r->vertices.data, r->vertices.size);
+    size_t added = 0;
+    if (style.line) {
+        thread_local std::vector<uint8_t> vertex;
+        thread_local std::vector<uint32_t> index;
+        Shell(draw, style, r->vertices.data, r->vertices.size, reinterpret_cast<const uint32_t*>(r->indices.data), r->indices.size,
+              float(stats.swapWidth.load(std::memory_order_relaxed)), float(stats.swapHeight.load(std::memory_order_relaxed)),
+              vertex, index);
+        // Vertices first: indices without them would point past the end.
+        if (!index.empty() && Append(r->vertices, vertex.data(), vertex.size() / 0x44, 0x44) &&
+            Append(r->indices, index.data(), index.size(), 4))
+            added = vertex.size() / 0x44;
+    }
+    QueryPerformanceCounter(&end);
+    Report(r->vertices, added, head, uint64_t(end.QuadPart - start.QuadPart));
+}
+
+bool Jump(const char* key, uint64_t target, uint64_t& at)
+{
+    uint8_t code[14] = {0xFF, 0x25, 0, 0, 0, 0};
+    std::memcpy(code + 6, &target, 8);
+    at = codewrite::CaveAt(key, sizeof code, 0);
+    return at && codewrite::CaveWrite(key, at, sizeof code, code, sizeof code) == codewrite::kDone;
+}
+
+int32_t Rel(uint64_t to, uint64_t next) { return int32_t(int64_t(to - next)); }
+
+bool Hook(uint64_t image, std::string& why)
+{
+    const auto calls = [&](uint32_t site, uint32_t target) {
+        int32_t rel;
+        std::memcpy(&rel, reinterpret_cast<const void*>(image + site + 1), 4);
+        return *reinterpret_cast<const uint8_t*>(image + site) == 0xE8 && rel == int32_t(target) - int32_t(site + 5);
+    };
+    if (!calls(kLightCall, kLight) || !calls(kLightManyCall, kLightMany) || !calls(kSameCall, kSame) ||
+        std::memcmp(reinterpret_cast<const void*>(image + kBuild), kBuildCode, sizeof kBuildCode) != 0 ||
+        std::memcmp(reinterpret_cast<const void*>(image + kLook), kLookCode, sizeof kLookCode) != 0 ||
+        std::memcmp(reinterpret_cast<const void*>(image + kConverted), kConvertedCode, sizeof kConvertedCode) != 0) {
+        why = "the model code is not the one of 0.1.825a";
+        return false;
+    }
+    uint64_t one = 0, many = 0, build = 0, look = 0, same = 0;
+    if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many) ||
+        !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.look", uint64_t(&LookAt), look) ||
+        !Jump("toon.same", uint64_t(&Same), same)) {
+        why = "no code cave";
+        return false;
+    }
+    // rax holds the converter's result, rsi the lights, [rsp+80h] the params, [rsp+48h] the matrix; the call area below rsp+20h is free here.
+    uint8_t cave[64] = {0x48, 0x89, 0xC1, 0x48, 0x89, 0xF2, 0x44, 0x8B, 0x84, 0x24, 0x80, 0, 0, 0, 0x4C, 0x8B, 0x4C, 0x24, 0x48,
+                        0x48, 0xB8};
+    size_t n = 21;
+    const uint64_t target = uint64_t(&Converted);
+    std::memcpy(cave + n, &target, 8);
+    n += 8;
+    cave[n++] = 0xFF;
+    cave[n++] = 0xD0;
+    std::memcpy(cave + n, kConvertedCode, sizeof kConvertedCode);
+    n += sizeof kConvertedCode;
+    const uint64_t at = codewrite::CaveAt("toon.converted", sizeof cave, 0);
+    if (!at) {
+        why = "no code cave";
+        return false;
+    }
+    cave[n++] = 0xE9;
+    const int32_t back = Rel(image + kConverted + sizeof kConvertedCode, at + n + 4);
+    std::memcpy(cave + n, &back, 4);
+    n += 4;
+    if (codewrite::CaveWrite("toon.converted", at, sizeof cave, cave, uint32_t(n)) != codewrite::kDone) {
+        why = "the code cave could not be written";
+        return false;
+    }
+    // The moved start of a function, then a jump behind it. Both functions begin with the same pushes.
+    const auto start = [&](const char* key, uint32_t function) -> uint64_t {
+        const uint64_t moved = codewrite::CaveAt(key, 16, 0);
+        if (!moved)
+            return 0;
+        uint8_t code[kBuildMoved + 5];
+        std::memcpy(code, kBuildCode, kBuildMoved);
+        code[kBuildMoved] = 0xE9;
+        const int32_t rest = Rel(image + function + kBuildMoved, moved + sizeof code);
+        std::memcpy(code + kBuildMoved + 1, &rest, 4);
+        return codewrite::CaveWrite(key, moved, 16, code, sizeof code) == codewrite::kDone ? moved : 0;
+    };
+    const uint64_t building = start("toon.build.start", kBuild), looking = start("toon.look.start", kLook);
+    if (!building || !looking) {
+        why = "the code cave could not be written";
+        return false;
+    }
+    g_build = reinterpret_cast<decltype(g_build)>(building);
+    g_look = reinterpret_cast<decltype(g_look)>(looking);
+    g_same = reinterpret_cast<decltype(g_same)>(image + kSame);
+    g_light = reinterpret_cast<decltype(g_light)>(image + kLight);
+    g_lightMany = reinterpret_cast<decltype(g_lightMany)>(image + kLightMany);
+    struct Edit {
+        uint64_t at;
+        uint32_t size;
+        uint8_t from[8], to[8];
+    } edits[6] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}, {image + kLook, 5}, {image + kSameCall + 1, 4}};
+    const int32_t rel[2] = {Rel(one, image + kLightCall + 5), Rel(many, image + kLightManyCall + 5)};
+    const int32_t jump = Rel(at, image + kConverted + 5), pick = Rel(build, image + kBuild + 5),
+                  camera = Rel(look, image + kLook + 5), keep = Rel(same, image + kSameCall + 5);
+    for (Edit& e : edits)
+        std::memcpy(e.from, reinterpret_cast<const void*>(e.at), e.size);
+    std::memcpy(edits[0].to, &rel[0], 4);
+    std::memcpy(edits[1].to, &rel[1], 4);
+    edits[2].to[0] = 0xE9;
+    std::memcpy(edits[2].to + 1, &jump, 4);
+    edits[3].to[0] = 0xE9;
+    std::memcpy(edits[3].to + 1, &pick, 4);
+    edits[4].to[0] = 0xE9;
+    std::memcpy(edits[4].to + 1, &camera, 4);
+    std::memcpy(edits[5].to, &keep, 4);
+    for (int i = 0; i < 6; i++) {
+        if (codewrite::Swap(edits[i].at, edits[i].size, edits[i].from, edits[i].to, 0) == codewrite::kDone)
+            continue;
+        while (i-- > 0)
+            codewrite::Swap(edits[i].at, edits[i].size, edits[i].to, edits[i].from, 1);
+        why = "the model code could not be written";
+        return false;
+    }
+    return true;
+}
+
+enum State { kNotAsked, kReady, kUltrawide, kNoMatch };
+std::atomic<int> g_state{kNotAsked};
+
+} // namespace
+
+void Install()
+{
+    static std::atomic<bool> done{false};
+    if (done.exchange(true))
+        return;
+    const std::wstring ini = HomeDir() + L"\\overlay.ini";
+    if (GetPrivateProfileIntW(L"celshading", L"enabled", 0, ini.c_str()) != 1)
+        return;
+    // Ultrawide's world patch matches the hash of the untouched shader.
+    if (ultrawide::Enabled()) {
+        Log("toon: off, Fragment Ultrawide is on");
+        g_state = kUltrawide;
+        return;
+    }
+    char *data = nullptr, *image = nullptr, *text = nullptr;
+    size_t size = 0, length = 0;
+    if (!ink::ReadOnlyData(data, size, image)) {
+        Log("toon: off, the client has no .rdata");
+        g_state = kNoMatch;
+        return;
+    }
+    const size_t hint = size_t(image + kTextRva - data);
+    if (image + kTextRva >= data && hint < size && size - hint > kMaxText)
+        text = Find(data + hint, kMaxText, length);
+    if (!text)
+        text = Find(data, size, length);
+    if (!text) {
+        Log("toon: off, the scene shader was not found");
+        g_state = kNoMatch;
+        return;
+    }
+    std::string copy(text, length), why;
+    if (!Rewrite(copy.data(), length, why) || !Hook(uint64_t(image), why)) {
+        Log("toon: off, %s", why.c_str());
+        g_state = kNoMatch;
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(text, length, PAGE_READWRITE, &old)) {
+        // The hooks stay idle: g_on is never set without the shader.
+        Log("toon: off, the shader text could not be written (%lu)", GetLastError());
+        g_state = kNoMatch;
+        return;
+    }
+    std::memcpy(text, copy.data(), length);
+    VirtualProtect(text, length, old, &old);
+    Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
+    g_ready = true;
+    g_state = kReady;
+    scenery::SetReady();
+    shadow::Install(uint64_t(image));
+}
+
+#endif
+
+} // namespace cg::toon
+
+#ifndef CG_INK_STANDALONE
+// Why the last game start did or did not add the shaders; see State.
+extern "C" int CgToonState() { return cg::toon::g_state; }
+
+// Returns 0 when cel shading is not in this session or the plugin was built for another Style.
+extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
+{
+    using namespace cg::toon;
+    if (!g_ready || !style || size != sizeof(Style))
+        return 0;
+    if (std::memcmp(&g_styles[g_style.load()], style, sizeof(Style)) != 0)
+        cg::scenery::Redo();
+    const uint32_t next = (g_style.load() + 1) % 8;
+    g_styles[next] = *style;
+    g_style.store(next, std::memory_order_release);
+    g_on = style->cel != 0;
+    cg::inklog::Line("settings: cel %u, outline %u, shadow %.2f, second %.2f, soft %.2f, colour %.2f, size %.2f, highlight %.2f, rim %.2f, "
+                     "side light %.2f, face %.2f", style->cel, style->line, style->shadow, style->deep, style->soft, style->rich, style->edge,
+                     style->highlight, style->rim, style->side, style->face);
+    return 1;
+}
+#endif

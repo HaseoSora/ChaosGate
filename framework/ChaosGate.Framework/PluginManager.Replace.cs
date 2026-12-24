@@ -250,6 +250,7 @@ internal static partial class PluginManager
         State.TextureKeys.Remove(s.Name);
         State.Ultrawide.RemoveAll(n => n.Equals(s.Name, StringComparison.OrdinalIgnoreCase));
         State.SmoothFields.RemoveAll(n => n.Equals(s.Name, StringComparison.OrdinalIgnoreCase));
+        State.CelShading.RemoveAll(n => n.Equals(s.Name, StringComparison.OrdinalIgnoreCase));
         State.HudLayout.RemoveAll(n => n.Equals(s.Name, StringComparison.OrdinalIgnoreCase));
         SaveState();
         if (e != null)
