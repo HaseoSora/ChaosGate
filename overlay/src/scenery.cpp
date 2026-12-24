@@ -8,9 +8,12 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
 
+#include "area.h"
 #include "inklog.h"
 #include "log.h"
+#include "place.h"
 
 namespace cg::scenery {
 namespace {
@@ -26,7 +29,7 @@ constexpr Sun kSuns[] = {
 // Everything that does not depend on the vertex, by its brightest channel or by the cosine to the sun.
 struct Table {
     float lift[256], painted[256], indoors[256], facing[256], high[256];
-    float cold[3], coldIndoors[3], warm[3], sun, gain;
+    float cold[3], coldIndoors[3], warm[3], sun, gain, inside, flames;
 };
 
 std::atomic<bool> g_ready{false}, g_on{false};
@@ -90,34 +93,111 @@ void Fill(const Style& style, Table& t)
         t.warm[c] = 1.0f + (kWarm[c] - 1.0f) * warm;
     }
     t.sun = std::clamp(style.sun, 0.0f, 1.0f);
+    t.inside = std::clamp(style.indoors, 0.0f, 1.0f);
+    t.flames = std::clamp(style.flames, 0.0f, 1.0f);
     t.gain = 0.12f * warm * t.sun;
 }
 
-void Shade(const Table& t, uint8_t sun, const float* normals, float* colour, size_t count)
+// The light on one part, in the part's own space.
+struct Rays {
+    bool sun, indoors;
+    float dir[3];
+};
+
+void Shade(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
 {
-    const bool outside = sun != kNoSun && t.sun > 0;
-    // 42 degrees high.
-    const float at = float(sun) * 0.0872665f, dir[3] = {0.743f * std::cos(at), 0.743f * std::sin(at), 0.669f};
+    const float strength = r.indoors ? t.inside : t.sun;
+    const bool turned = r.sun && strength > 0.0f;
+    const float* shade = r.indoors ? t.coldIndoors : t.cold;
     for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
         const int light = int(std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f));
         float lit = t.indoors[light], up = t.lift[light];
         const float* cold = t.coldIndoors;
-        if (outside) {
+        if (turned) {
             const float n = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2];
-            const float s = normals[0] * dir[0] + normals[1] * dir[1] + normals[2] * dir[2];
-            // A piece without surface directions counts as facing the sun.
-            const int k = n < 0.25f ? 200 : int(std::clamp((s + 1.0f) * 127.5f, 0.0f, 255.0f));
-            lit = t.painted[light] * (1.0f - t.sun * (1.0f - t.facing[k]));
-            up *= 1.0f + t.gain * t.high[k] * lit;
-            cold = t.cold;
+            const float s = normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2];
+            cold = shade;
+            if (!r.indoors) {
+                // A piece without surface directions counts as facing the sun.
+                const int k = n < 0.25f ? 200 : int(std::clamp((s + 1.0f) * 127.5f, 0.0f, 255.0f));
+                lit = t.painted[light] * (1.0f - strength * (1.0f - t.facing[k]));
+                up *= 1.0f + t.gain * t.high[k] * lit;
+            } else if (n >= 0.25f) {
+                // As much brighter on one side as darker on the other.
+                const float k = std::clamp(s, -1.0f, 1.0f) * strength;
+                up *= 1.0f + 0.35f * k;
+                lit = std::clamp(lit + 0.35f * k, 0.0f, 1.0f);
+            }
         }
         for (int c = 0; c < 3; c++)
             colour[c] = std::min(colour[c] * up * (cold[c] + (t.warm[c] - cold[c]) * lit), 255.0f);
     }
 }
 
+// Adds the light of flames and spells, falling to nothing at their range as on characters. Works where the camera sees things:
+// distances are the same there, and the converter has the positions on screen already. Returns how many reached the part.
+int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, const float* normals, const float* screen, float* colour, size_t count)
+{
+    thread_local std::vector<float> seen;
+    seen.resize(count * 3);
+    float low[3] = {1e9f, 1e9f, 1e9f}, high[3] = {-1e9f, -1e9f, -1e9f}, axes[9];
+    for (size_t i = 0; i < count; i++) {
+        float* p = &seen[i * 3];
+        place::Unproject(screen + i * 4, p);
+        for (int c = 0; c < 3; c++) {
+            low[c] = std::min(low[c], p[c]);
+            high[c] = std::max(high[c], p[c]);
+        }
+    }
+    for (int a = 0; a < 3; a++) {
+        const float* axis = spot.seen + a * 3;
+        const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+        for (int c = 0; c < 3; c++)
+            axes[a * 3 + c] = axis[c] / std::max(length, 1e-6f);
+    }
+    int reached = 0;
+    for (int l = 0; l < lamps.count; l++) {
+        const area::Lamp& lamp = lamps.lamp[l];
+        float at[3], away = 0.0f;
+        for (int c = 0; c < 3; c++) {
+            at[c] = lamp.at[0] * spot.camera[c] + lamp.at[1] * spot.camera[3 + c] + lamp.at[2] * spot.camera[6 + c] + spot.camera[9 + c];
+            const float out = std::max({low[c] - at[c], at[c] - high[c], 0.0f});
+            away += out * out;
+        }
+        const float range = lamp.range, wide = range * range;
+        if (!(away < wide))
+            continue;
+        reached++;
+        for (size_t i = 0; i < count; i++) {
+            const float *p = &seen[i * 3], *n = normals + i * 3;
+            const float d[3] = {at[0] - p[0], at[1] - p[1], at[2] - p[2]};
+            const float square = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (!(square < wide))
+                continue;
+            const float length = std::max(std::sqrt(square), 1.0f), fade = 1.0f - length / range;
+            const float along = n[0] * (d[0] * axes[0] + d[1] * axes[1] + d[2] * axes[2]) + n[1] * (d[0] * axes[3] + d[1] * axes[4] + d[2] * axes[5]) +
+                                n[2] * (d[0] * axes[6] + d[1] * axes[7] + d[2] * axes[8]);
+            // A little past the edge, or a flame in a wall's plane would not reach it.
+            const float facing = (along / length + 0.2f) / 1.2f;
+            if (!(facing > 0.0f))
+                continue;
+            // The void around rooms is painted black and stays so.
+            const float painted = std::min(std::max({colour[i * 4], colour[i * 4 + 1], colour[i * 4 + 2]}) / 16.0f, 1.0f);
+            const float add = 230.0f * strength * fade * std::sqrt(fade) * std::min(facing, 1.0f) * painted;
+            float* k = colour + i * 4;
+            for (int c = 0; c < 3; c++)
+                k[c] += add * lamp.colour[c];
+            // Dimmed as a whole, or a flame turns yellow where it is brightest.
+            const float most = std::max({k[0], k[1], k[2]});
+            for (int c = 0; most > 255.0f && c < 3; c++)
+                k[c] *= 255.0f / most;
+        }
+    }
+    return reached;
+}
+
 // One line a minute, with the commonest params to tell scenery from effects.
-void Report(size_t count, uint32_t params, uint8_t sun, uint64_t ticks)
+void Report(size_t count, uint32_t params, int sun, uint64_t ticks)
 {
     static std::mutex lock;
     static uint64_t next, parts, vertices, spent;
@@ -157,7 +237,7 @@ void Report(size_t count, uint32_t params, uint8_t sun, uint64_t ticks)
         k.parts = 0;
     }
     Log("scenery: %llu parts, %llu vertices, %.1f ms in all, sun %d, params%s", (unsigned long long)parts, (unsigned long long)vertices,
-        double(spent) * 1e3 / double(hz.QuadPart), sun == kNoSun ? -1 : sun * 5, text.c_str());
+        double(spent) * 1e3 / double(hz.QuadPart), sun, text.c_str());
     parts = vertices = spent = 0;
 }
 
@@ -176,20 +256,16 @@ int SunOf(const uint8_t* normals, size_t count)
     return s != std::end(kSuns) && s->key == h ? s->from : -1;
 }
 
-void Light(const Style& style, uint8_t sun, const float* normals, float* colour, size_t count)
-{
-    Table t;
-    Fill(style, t);
-    Shade(t, sun, normals, colour, count);
-}
+bool On() { return g_on.load(std::memory_order_relaxed); }
 
-void Part(const uint8_t* mesh, const float* normals, float* colour, size_t count, uint32_t params)
+void Part(const uint8_t* mesh, const float* normals, const float* screen, const float* clip, float* colour, size_t count, uint32_t params)
 {
     // Frame copies and water draw the finished picture again. The sky is drawn without fog.
-    if (!g_on.load(std::memory_order_relaxed) || params & (1u << 22 | 1u << 23) || !(params & 1u << 18))
+    if (!On() || params & (1u << 22 | 1u << 23) || !(params & 1u << 18))
         return;
-    LARGE_INTEGER start, end;
+    LARGE_INTEGER start, end, hz;
     QueryPerformanceCounter(&start);
+    QueryPerformanceFrequency(&hz);
     uint64_t own[2];
     std::memcpy(own, mesh + 0x20, sizeof own);
     if (own[0] && own[1] == count && count >= 40) {
@@ -197,12 +273,44 @@ void Part(const uint8_t* mesh, const float* normals, float* colour, size_t count
         if (sun >= 0)
             Vote(sun, count);
     }
-    const uint8_t sun = g_sun.load(std::memory_order_relaxed);
-    Shade(g_tables[g_table.load(std::memory_order_acquire)], sun, normals, colour, count);
+    const Table& t = g_tables[g_table.load(std::memory_order_acquire)];
+    const uint8_t painted = g_sun.load(std::memory_order_relaxed);
+    Rays r{};
+    r.indoors = painted == kNoSun;
+    place::Spot spot;
+    float sun[3];
+    const bool placed = place::Find(clip, spot);
+    int from = -1;
+    if (placed && area::Sun(sun)) {
+        // The light on the characters, turned into the part's space.
+        r.sun = true;
+        for (int a = 0; a < 3; a++) {
+            const float* axis = spot.world + a * 3;
+            const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
+            r.dir[a] = (axis[0] * sun[0] + axis[1] * sun[1] + axis[2] * sun[2]) / std::max(length, 1e-6f);
+        }
+        from = (int(std::lround(std::atan2(sun[1], sun[0]) * 57.29578f)) + 360) % 360;
+    } else if (!r.indoors) {
+        // The direction the map was painted with, 42 degrees high.
+        const float at = float(painted) * 0.0872665f;
+        r.sun = true;
+        r.dir[0] = 0.743f * std::cos(at);
+        r.dir[1] = 0.743f * std::sin(at);
+        r.dir[2] = 0.669f;
+        from = painted * 5;
+    }
+    Shade(t, r, normals, colour, count);
+    int burning = 0, reached = 0;
+    if (placed && screen && t.flames > 0.0f) {
+        const area::Lamps all = area::Flames(double(start.QuadPart) / double(hz.QuadPart));
+        burning = all.count;
+        if (burning)
+            reached = Burn(all, t.flames, spot, normals, screen, colour, count);
+    }
     QueryPerformanceCounter(&end);
     if (inklog::On())
-        inklog::Scenery(count, sun == kNoSun ? -1 : sun * 5);
-    Report(count, params, sun, uint64_t(end.QuadPart - start.QuadPart));
+        inklog::Scenery({count, from, r.indoors, placed, burning, reached, place::Now().age, place::Now().agreed});
+    Report(count, params, from, uint64_t(end.QuadPart - start.QuadPart));
 }
 
 void SetReady() { g_ready = true; }
@@ -219,7 +327,7 @@ extern "C" int CgToonScenery(const cg::scenery::Style* style, uint32_t size)
     Fill(*style, g_tables[next]);
     g_table.store(next, std::memory_order_release);
     g_on = style->on != 0;
-    cg::inklog::Line("settings: scenery %u, sun %.2f, brighter %.2f, blue %.2f, warm %.2f", style->on, style->sun, style->lift, style->shade,
-                     style->warm);
+    cg::inklog::Line("settings: scenery %u, sun %.2f, brighter %.2f, blue %.2f, warm %.2f, dungeon %.2f, flames %.2f", style->on, style->sun, style->lift,
+                     style->shade, style->warm, style->indoors, style->flames);
     return 1;
 }

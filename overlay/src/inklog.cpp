@@ -75,7 +75,7 @@ struct Window {
 Built_ g_last{};
 int g_brightest = 0;
 size_t g_vertices = 0;
-int g_sun = -2;
+int g_sun = -999;
 uint64_t g_sceneryAt = 0, g_shadowAt = 0;
 
 uint64_t g_quiet = 0;
@@ -201,18 +201,23 @@ void Shaded(const Head& h, const void* block)
     g_brightest = h.brightest;
 }
 
-void Scenery(size_t vertices, int sun)
+void Scenery(const MapPart& p)
 {
     const uint64_t now = GetTickCount64();
     std::lock_guard<std::mutex> lk(g_state);
-    g_vertices += vertices;
-    if (sun == g_sun && now - g_sceneryAt < 5000)
+    static size_t parts, lit;
+    g_vertices += p.vertices;
+    parts++;
+    lit += p.reached > 0;
+    const int state = p.sun * 4 + p.indoors * 2 + p.placed;
+    if (state == g_sun ? now - g_sceneryAt < 2000 : now - g_sceneryAt < 200)
         return;
-    Line("scenery: %s, %zu points since the last line", sun < 0 ? "no sun here" : ("sun from " + std::to_string(sun) + " degrees").c_str(),
-         g_vertices);
-    g_sun = sun;
+    Line("scenery: %s, sun from %d degrees (%s), %d flames, %zu of %zu parts lit by them, %zu points, camera %d back, %.0f%% of models agree",
+         p.indoors ? "dungeon" : "outside", p.sun, p.sun < 0 ? "none" : p.placed ? "the area's light" : "painted light", p.burning, lit, parts,
+         g_vertices, p.camera, p.agreed * 100.0f);
+    g_sun = state;
     g_sceneryAt = now;
-    g_vertices = 0;
+    g_vertices = parts = lit = 0;
 }
 
 void Shadow(size_t groups, uint32_t opacity, uint32_t alpha, uint32_t width, uint32_t height)

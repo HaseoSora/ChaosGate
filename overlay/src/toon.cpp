@@ -14,8 +14,10 @@
 #ifndef CG_INK_STANDALONE
 #include <windows.h>
 
+#include "area.h"
 #include "codewrite.h"
 #include "log.h"
+#include "place.h"
 #include "scenery.h"
 #include "shadow.h"
 #include "ultrawide.h"
@@ -391,6 +393,9 @@ constexpr uint32_t kBuild = 0xFD4A20;
 // The start of the function that picks a model's lights.
 constexpr uint8_t kBuildCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01};
 constexpr size_t kBuildMoved = 6;
+// Every camera of the client goes through this look-at; it starts with the same pushes.
+constexpr uint32_t kLook = 0x186BA0;
+constexpr uint8_t kLookCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0};
 // cmp rdi,-3; mov rbx,[rbp+0F0h]
 constexpr uint8_t kConvertedCode[] = {0x48, 0x83, 0xFF, 0xFD, 0x48, 0x8B, 0x9D, 0xF0, 0x00, 0x00, 0x00};
 // The region repeat, frame copy and water draws read region or the vertex uv themselves.
@@ -432,16 +437,32 @@ struct LightSet {
     size_t count;
 };
 void* (*g_build)(Lights*, const LightSet*, const float*, uint64_t);
+void* (*g_look)(float*, const float*, const float*);
+
+void* LookAt(float* view, const float* eye, const float* target)
+{
+    void* r = g_look(view, eye, target);
+    if (scenery::On())
+        place::Camera(view);
+    return r;
+}
 
 void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag)
 {
     void* r = g_build(out, set, matrix, flag);
-    if (!g_on.load(std::memory_order_relaxed) || set->tag == -1 || !set->count)
+    const bool cel = g_on.load(std::memory_order_relaxed), map = scenery::On();
+    if (!(cel || map) || set->tag == -1 || !set->count)
         return r;
     LARGE_INTEGER now, hz;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&hz);
-    steady::Apply(*out, set->lights, set->count, matrix, double(now.QuadPart) / double(hz.QuadPart));
+    const double seconds = double(now.QuadPart) / double(hz.QuadPart);
+    if (map)
+        area::Seen(set->lights, set->count, seconds);
+    if (cel)
+        steady::Apply(*out, set->lights, set->count, matrix, seconds);
+    if (map)
+        place::Model(out, matrix);
     if (inklog::On())
         inklog::Built(out, set->lights, set->count, matrix);
     return r;
@@ -489,13 +510,23 @@ void Shade(const Context& c, float* colour, size_t count)
            colour, count, t_head ? HeadStyle(style).side : style.side);
 }
 
+// The converter keeps the points on screen, 4 floats each, in a Vec 0x2C0 below its lights argument.
+void Scenery(const Context& c, float* colour, size_t count)
+{
+    const auto* slot = reinterpret_cast<const uint64_t*>(c.lights);
+    const auto* screen = reinterpret_cast<const Vec*>(reinterpret_cast<const uint8_t*>(c.lights) - 0x2C0);
+    const bool whole = screen->size == c.normals->size && screen->data;
+    scenery::Part(c.mesh, reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
+                  whole ? reinterpret_cast<const float*>(screen->data) + c.begin * 4 : nullptr, reinterpret_cast<const float*>(slot[-3]),
+                  colour, count, uint32_t(slot[4]));
+}
+
 void Lit(const Context& c, float* colour, size_t count)
 {
     if (*c.lights)
         Shade(c, colour, count);
     else if (c.begin + count <= c.normals->size)
-        scenery::Part(c.mesh, reinterpret_cast<const float*>(c.normals->data) + c.begin * 3, colour, count,
-                      uint32_t(reinterpret_cast<const uint64_t*>(c.lights)[4]));
+        Scenery(c, colour, count);
 }
 
 void Light(const Context* c, Output* out)
@@ -570,6 +601,8 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
 {
     if (!r->vertices.size)
         return;
+    if (lights && scenery::On())
+        place::Check(lights, matrix);
     if (!Wanted(lights, params))
         return;
     LARGE_INTEGER start, end;
@@ -617,13 +650,14 @@ bool Hook(uint64_t image, std::string& why)
     };
     if (!calls(kLightCall, kLight) || !calls(kLightManyCall, kLightMany) ||
         std::memcmp(reinterpret_cast<const void*>(image + kBuild), kBuildCode, sizeof kBuildCode) != 0 ||
+        std::memcmp(reinterpret_cast<const void*>(image + kLook), kLookCode, sizeof kLookCode) != 0 ||
         std::memcmp(reinterpret_cast<const void*>(image + kConverted), kConvertedCode, sizeof kConvertedCode) != 0) {
         why = "the model code is not the one of 0.1.825a";
         return false;
     }
-    uint64_t one = 0, many = 0, build = 0;
+    uint64_t one = 0, many = 0, build = 0, look = 0;
     if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many) ||
-        !Jump("toon.build", uint64_t(&Build), build)) {
+        !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.look", uint64_t(&LookAt), look)) {
         why = "no code cave";
         return false;
     }
@@ -651,31 +685,35 @@ bool Hook(uint64_t image, std::string& why)
         why = "the code cave could not be written";
         return false;
     }
-    // The moved start of the light picker, then a jump behind it.
-    uint8_t start[kBuildMoved + 5];
-    std::memcpy(start, kBuildCode, kBuildMoved);
-    const uint64_t moved = codewrite::CaveAt("toon.build.start", 16, 0);
-    if (!moved) {
-        why = "no code cave";
-        return false;
-    }
-    start[kBuildMoved] = 0xE9;
-    const int32_t rest = Rel(image + kBuild + kBuildMoved, moved + sizeof start);
-    std::memcpy(start + kBuildMoved + 1, &rest, 4);
-    if (codewrite::CaveWrite("toon.build.start", moved, 16, start, sizeof start) != codewrite::kDone) {
+    // The moved start of a function, then a jump behind it. Both functions begin with the same pushes.
+    const auto start = [&](const char* key, uint32_t function) -> uint64_t {
+        const uint64_t moved = codewrite::CaveAt(key, 16, 0);
+        if (!moved)
+            return 0;
+        uint8_t code[kBuildMoved + 5];
+        std::memcpy(code, kBuildCode, kBuildMoved);
+        code[kBuildMoved] = 0xE9;
+        const int32_t rest = Rel(image + function + kBuildMoved, moved + sizeof code);
+        std::memcpy(code + kBuildMoved + 1, &rest, 4);
+        return codewrite::CaveWrite(key, moved, 16, code, sizeof code) == codewrite::kDone ? moved : 0;
+    };
+    const uint64_t building = start("toon.build.start", kBuild), looking = start("toon.look.start", kLook);
+    if (!building || !looking) {
         why = "the code cave could not be written";
         return false;
     }
-    g_build = reinterpret_cast<decltype(g_build)>(moved);
+    g_build = reinterpret_cast<decltype(g_build)>(building);
+    g_look = reinterpret_cast<decltype(g_look)>(looking);
     g_light = reinterpret_cast<decltype(g_light)>(image + kLight);
     g_lightMany = reinterpret_cast<decltype(g_lightMany)>(image + kLightMany);
     struct Edit {
         uint64_t at;
         uint32_t size;
         uint8_t from[8], to[8];
-    } edits[4] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}};
+    } edits[5] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}, {image + kLook, 5}};
     const int32_t rel[2] = {Rel(one, image + kLightCall + 5), Rel(many, image + kLightManyCall + 5)};
-    const int32_t jump = Rel(at, image + kConverted + 5), pick = Rel(build, image + kBuild + 5);
+    const int32_t jump = Rel(at, image + kConverted + 5), pick = Rel(build, image + kBuild + 5),
+                  camera = Rel(look, image + kLook + 5);
     for (Edit& e : edits)
         std::memcpy(e.from, reinterpret_cast<const void*>(e.at), e.size);
     std::memcpy(edits[0].to, &rel[0], 4);
@@ -684,7 +722,9 @@ bool Hook(uint64_t image, std::string& why)
     std::memcpy(edits[2].to + 1, &jump, 4);
     edits[3].to[0] = 0xE9;
     std::memcpy(edits[3].to + 1, &pick, 4);
-    for (int i = 0; i < 4; i++) {
+    edits[4].to[0] = 0xE9;
+    std::memcpy(edits[4].to + 1, &camera, 4);
+    for (int i = 0; i < 5; i++) {
         if (codewrite::Swap(edits[i].at, edits[i].size, edits[i].from, edits[i].to, 0) == codewrite::kDone)
             continue;
         while (i-- > 0)
