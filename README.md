@@ -48,6 +48,12 @@ ChaosGate and the official plugins update from GitHub. Every one of these update
 
 ## Changelog
 
+### 0.8.40
+
+- With Inkwell on, the light in Lia Fail no longer changes when you turn the camera.
+- With Inkwell on, the light on characters fades instead of jumping near groups of lamps.
+- With Inkwell on, a town or field no longer takes the look of a dungeon for a moment while the camera stands still.
+
 ### 0.8.39
 
 - Plugins can add cel shading, drawn shadows and outlines to the game (API level 25). The new Inkwell plugin uses it.
