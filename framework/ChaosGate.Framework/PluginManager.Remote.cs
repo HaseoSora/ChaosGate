@@ -365,8 +365,8 @@ internal static partial class PluginManager
     public static string? SkippedTestingText => SkippedTesting switch
     {
         0 => null,
-        1 => "1 testing update is not part of Update all. Install it from its card, or opt the plugin in to testing versions.",
-        var n => $"{n} testing updates are not part of Update all. Install them from their cards, or opt the plugins in to testing versions.",
+        1 => "Update all skips 1 testing update. Install it from its card, or turn on testing versions for that plugin.",
+        var n => $"Update all skips {n} testing updates. Install them from their cards, or turn on testing versions for those plugins.",
     };
 
     /// <summary>Starts every update Update all may install and returns how many testing updates it left out.</summary>

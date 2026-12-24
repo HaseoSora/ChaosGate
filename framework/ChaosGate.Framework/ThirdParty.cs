@@ -23,7 +23,7 @@ internal static class ThirdParty
     public const int MaxRepos = 10, MaxPlugins = 200, MaxUrl = 400;
     public const string LabelPrefix = "Third-party: ";
     public const string Warning = "Plugins from third-party repositories are not checked by ChaosGate. Their authors are responsible for them.";
-    public const string RemoveNote = "Plugins installed from it stay, without updates.";
+    public const string RemoveNote = "Its plugins stay installed but no longer get updates.";
 
     /// <summary>The stored form of a repository address, or null and the reason.</summary>
     public static string? NormalizeUrl(string input, out string? problem)

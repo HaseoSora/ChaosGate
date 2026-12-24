@@ -751,7 +751,7 @@ internal static unsafe partial class Installer
         if (PluginManager.HoldOf(e) is { } held)
             Ui.TextColored(held.Bad ? T.Bad : T.Warn, held.Text);
         else if (e.Installed != null && !e.InstalledOfficial && !PluginManager.ForThisGame(e.Installed))
-            Ui.TextColored(T.Warn, "Made for another game version. Loads because it is local.");
+            Ui.TextColored(T.Warn, "Made for another game version, so it may not work.");
         if (e.RestartText is { } restart)
             Ui.TextColored(T.Warn, restart);
         if (e.ReloadPaused)
@@ -1307,7 +1307,7 @@ internal static unsafe partial class Installer
         }
         Ui.EndDisabled();
         var autoUpdate = state.AutoUpdate;
-        if (Ui.Checkbox("Install local-folder updates automatically##Auto-install local updates", ref autoUpdate))
+        if (Ui.Checkbox("Install updates from the local plugin folder automatically##Auto-install local updates", ref autoUpdate))
         {
             state.AutoUpdate = autoUpdate;
             PluginManager.SaveState();

@@ -51,7 +51,7 @@ internal static partial class Installer
         Ui.SameLine(0, 6 * Z);
         Widgets.Badge("TESTING", T.Warn);
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("Signed, but less checked than a normal release.");
+            Ui.SetTooltip("An official test version. It is signed, but tested less than a normal release.");
     }
 
     // Released and History come from the signed list, current or cached; nothing is shown for local copies.
@@ -125,7 +125,7 @@ internal static partial class Installer
         if (Ui.Checkbox("Offer testing versions##Testing versions", ref testing))
             PluginManager.SetTesting(testing);
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("Testing versions may have bugs and are chosen per plugin in its Details.");
+            Ui.SetTooltip("Testing versions may have bugs. You turn them on for each plugin under its Details.");
         Ui.EndDisabled();
     }
 
