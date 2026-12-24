@@ -50,11 +50,13 @@ ChaosGate and the official plugins update from GitHub. Every one of these update
 
 ### 0.8.39
 
+- Plugins can add cel shading, drawn shadows and outlines to the game (API level 25). The new Inkwell plugin uses it.
 - Fragment Ultrawide handles more resolutions and HUD scales on Vulkan. By HaseoSora.
 - The Find button also finds the game through shortcuts named Epitaph.
 - Fixed the overlay not loading after you changed the renderer in the official launcher while ChaosGate was open.
 - A damaged game settings file no longer turns off the Play button.
 - On Linux, Play can't be pressed a second time while the game is starting.
+- On Mac and in the Steam Deck's Gaming Mode, menu windows stay inside the game window.
 - Clearer wording in the launcher and the plugin manager.
 
 ### 0.8.38
