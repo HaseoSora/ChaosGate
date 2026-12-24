@@ -1117,7 +1117,8 @@ public sealed class MainForm : Form
         var enabled = Plugins.EnabledStatus();
         if (!_overlayCheck.Checked)
         {
-            _pluginsRow.Set(enabled.Count == 0 ? "None enabled" : $"{enabled.Count} enabled, but the overlay is off", Level.Off);
+            _pluginsRow.Set(enabled.Count == 0 ? "None enabled" : $"{enabled.Count} enabled, but the overlay is off", Level.Off,
+                enabled.Count == 0 ? null : string.Join(", ", enabled.Select(p => p.Name)));
             return;
         }
         if (enabled.Count == 0)
