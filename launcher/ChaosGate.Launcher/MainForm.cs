@@ -48,7 +48,7 @@ public sealed class MainForm : Form
     private readonly GateButton _browseButton = new() { Text = "Browse..." };
     private readonly GateCheck _overlayCheck = new() { Text = "Load overlay and plugins" };
     private readonly GateCheck _autoLoginCheck = new() { Text = "Log in automatically" };
-    private readonly GateCheck _closeCheck = new() { Text = "Close the launcher once the game starts" };
+    private readonly GateCheck _closeCheck = new() { Text = "Close ChaosGate when the game or official launcher starts" };
     private readonly Label _loginValue = new();
     private readonly Label _keyValue = new();
     private readonly GateButton _keyButton = new() { Text = "Change" };
@@ -208,7 +208,7 @@ public sealed class MainForm : Form
                 SetStatus("Moving ChaosGate files. Wait a moment.");
                 return;
             }
-            if (_busy && MessageBox.Show(this, "An update or settings change is still running. Close ChaosGate anyway?", "ChaosGate",
+            if (_busy && MessageBox.Show(this, "ChaosGate is still busy. Close it anyway?", "ChaosGate",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
                 e.Cancel = true;
         };
@@ -814,7 +814,7 @@ public sealed class MainForm : Form
                 _official = new OfficialLaunch(client, update.Values.TryGetValue("sha256", out var sha) ? sha : "", args);
             if (!install.CanLaunchWith(_official))
             {
-                SetBusy(false, install.Problem ?? "The update finished, but the game is not ready to start. Press \"Official launcher\" and let it check the game.");
+                SetBusy(false, install.Problem ?? "The update finished, but ChaosGate can't start the game. Press \"Official launcher\" and start it there.");
                 return false;
             }
             SetBusy(false, string.IsNullOrEmpty(version) ? "Up to date." : $"Up to date ({version}).");
@@ -1154,7 +1154,8 @@ public sealed class MainForm : Form
         }
         else if (user != null)
         {
-            _loginRow.Set(_autoLoginCheck.Checked ? $"{user}, logs in automatically" : $"{user}, automatic login off", _autoLoginCheck.Checked ? Level.Good : Level.Off);
+            _loginRow.Set(!_autoLoginCheck.Checked ? $"{user}, automatic login off" : _overlayCheck.Checked ? $"{user}, logs in automatically" : $"{user}. Automatic login needs the overlay.",
+                _autoLoginCheck.Checked && _overlayCheck.Checked ? Level.Good : Level.Off);
             _loginValue.Text = "Login saved for " + user;
             _loginValue.ForeColor = Fore;
         }
@@ -1340,7 +1341,7 @@ public sealed class MainForm : Form
         {
             Program.Log("launch: " + ex.Message);
             // ERROR_ELEVATION_REQUIRED: the client or the official launcher is marked to run as administrator.
-            var text = ex is System.ComponentModel.Win32Exception { NativeErrorCode: 740 } ? StartDiagnostics.AdminText : ex.Message;
+            var text = ex is System.ComponentModel.Win32Exception { NativeErrorCode: 740 } ? StartDiagnostics.ElevationText : ex.Message;
             SetStatus(text);
             MessageBox.Show(this, text, "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }

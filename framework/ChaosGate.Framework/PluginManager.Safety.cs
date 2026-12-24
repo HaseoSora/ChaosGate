@@ -10,7 +10,7 @@ internal sealed record PluginHold(string Badge, bool Bad, string Text);
 internal static partial class PluginManager
 {
     public const string WaitingText = "Waiting for an update for this game version.";
-    public const string ConflictText = "Turned off because an official plugin now uses this name.";
+    public const string ConflictText = "Not loaded because an official plugin has this name or one very like it.";
 
     private static ListStore? _listStore, _testingStore;
     private static ClientBlock? _overlayOff;

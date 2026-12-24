@@ -18,7 +18,8 @@ public static class StartDiagnostics
     // First Vulkan-Loader release that reads VK_ADD_LAYER_PATH (commit 46abc7dc, tag v1.3.207).
     public static readonly Version AddLayerPathLoader = new(1, 3, 207);
 
-    public const string AdminText = "The overlay can't load because ChaosGate or the game runs as administrator. Turn off 'Run as administrator'.";
+    public const string AdminText = "The overlay can't load because ChaosGate, the game or the official launcher is set to run as administrator. Turn off 'Run as administrator'.";
+    public const string ElevationText = "Windows did not start it because it is set to run as administrator. Turn off 'Run as administrator' for the game and the official launcher.";
     public const string NoVulkanText = "The overlay can't load because Vulkan isn't installed. Update your graphics driver.";
 
     private const string LayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";

@@ -35,7 +35,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 - Plugin manager in game (Insert). You can minimize it to its title bar. It fades while you drag a slider, so you can see the HUD behind it, and it scales with the game window.
 - Official plugins come from a signed list. You can add third-party plugin lists under Settings, Plugins. Their plugins show a THIRD-PARTY badge and update only from their own list.
-- If an official plugin comes out with the same name as a third-party plugin you have, yours is turned off and shows CONFLICT. You can uninstall it or replace it with the official one.
+- If an official plugin has the same name as a third-party plugin you installed, or a very similar one, yours does not load and shows CONFLICT. You can uninstall it or replace it with the official one.
 - The Updates page lists recently updated plugins with the date and what changed.
 - When you uninstall a plugin, you can choose to delete its settings too.
 - Copy and paste work in ChaosGate's text boxes.
@@ -50,8 +50,8 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 - Fragment Ultrawide handles more resolutions and HUD scales on Vulkan. By HaseoSora.
 - The Find button also finds the game through shortcuts named Epitaph.
-- Fixed the wrong overlay loading when you changed the renderer in game and then started from the official launcher.
-- Play now works even if the game's settings file is damaged.
+- Fixed the overlay not loading when you changed the renderer in game and then started from the official launcher.
+- A damaged game settings file no longer turns off the Play button.
 - On Linux, Play can't be pressed a second time while the game is starting.
 - Clearer wording in the launcher and the plugin manager.
 
