@@ -54,6 +54,16 @@ public sealed class GameInstall
         Backend.Length == 0 || Backend.Equals("auto", StringComparison.OrdinalIgnoreCase)
                             || Backend.Equals("vulkan", StringComparison.OrdinalIgnoreCase) || IsDx12;
 
+    // The names the game's settings use.
+    public string BackendName => Backend.ToLowerInvariant() switch
+    {
+        "" or "auto" => "Automatic",
+        "dx12" => "DirectX 12",
+        "vulkan" => "Vulkan",
+        "opengl" => "OpenGL",
+        _ => Backend,
+    };
+
     // DX12 has no layer mechanism: the overlay is loaded into the running client instead (test mode).
     public bool IsDx12 => Backend.Equals("dx12", StringComparison.OrdinalIgnoreCase);
 
@@ -118,7 +128,7 @@ public sealed class GameInstall
             if (!IsPackaged(Client))
             {
                 State = ClientState.Unknown;
-                Problem = "This install uses the old folder layout. Select Data\\Epitaph.exe in the official launcher's settings.";
+                Problem = "This install uses the old folder layout, which ChaosGate can't start. Use the official launcher.";
                 return;
             }
 

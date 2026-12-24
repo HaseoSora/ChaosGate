@@ -976,7 +976,7 @@ public sealed class MainForm : Form
                 _clientRow.Set($"{i.ClientVersion}. Press Play to check for updates.", Level.Warn);
                 break;
             case ClientState.UpdatePending:
-                _clientRow.Set("The last update was interrupted. Press Play to finish it.", Level.Warn);
+                _clientRow.Set("The last update was interrupted. Press Play to update again.", Level.Warn);
                 break;
             default:
                 _clientRow.Set(i.Problem ?? "Not found", Level.Bad);
@@ -986,15 +986,14 @@ public sealed class MainForm : Form
         UpdateServerLine();
         ProbeServerIfDue();
 
-        var backend = i.Backend.Length == 0 ? "auto" : i.Backend;
         if (i.State == ClientState.Missing)
             _rendererRow.Set("-", Level.Off);
         else if (i.IsDx12)
-            _rendererRow.Set("DX12", Level.Good, "The overlay loads after the game window opens.");
+            _rendererRow.Set(i.BackendName, Level.Good, "The overlay loads after the game window opens.");
         else if (i.BackendSupportsOverlay)
-            _rendererRow.Set(backend, Level.Good);
+            _rendererRow.Set(i.BackendName, Level.Good);
         else
-            _rendererRow.Set($"{backend}. The overlay needs Auto, Vulkan or DX12.", Level.Warn);
+            _rendererRow.Set($"{i.BackendName}. The overlay needs Automatic, Vulkan or DirectX 12.", Level.Warn);
 
         _rootBox.Text = i.Root;
         UpdateOverlayLine();
