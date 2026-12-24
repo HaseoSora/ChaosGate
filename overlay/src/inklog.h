@@ -39,7 +39,7 @@ void Shaded(const Head& head, const void* block);
 struct MapPart {
     size_t vertices;
     int sun;
-    bool indoors, placed;
+    bool field, indoors, placed;
     int burning, reached, camera;
     float agreed, off;
 };

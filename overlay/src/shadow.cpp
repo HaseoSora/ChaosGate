@@ -41,7 +41,9 @@ fn hidden(depth: f32) -> f32 {
     if (inputs.weights.z <= 0. || fog == 0u) { return 0.; }
     let end = 800. * pow(1.24, f32(fog & 15u));
     let start = end * f32(fog >> 4u) / 16.;
-    return clamp((0.5 / (depth + 4.766e-7) - start) / (end - start), 0., 1.);
+    // Many areas never get fully foggy.
+    let most = 1. - array<f32, 4>(0., 0.12, 0.27, 0.7)[(u32(inputs.weights.z) >> 22u) & 3u];
+    return clamp((0.5 / (depth + 4.766e-7) - start) / (end - start), 0., most);
 }
 @fragment fn count(face: Face) -> @location(0) f32 {
     let uv = face.screen.xy / inputs.dimensions.xy;
@@ -78,7 +80,7 @@ fn strongest(uv: vec2<f32>) -> f32 {
     let step = fwidth(quad.uv) * texels;
     let s = u32(max(inputs.weights.z, 0.));
     if (s == 0u) { return vec4<f32>(0.,0.,0., clamp(mask(quad.uv) * inputs.weights.y, 0.,1.)); }
-    let soft = f32((s >> 6u) & 31u) / 31.;
+    let soft = f32((s >> 6u) & 15u) / 15.;
     let reach = 0.75 + soft * 6.;
     let d = reach / texels;
     let e = d * vec2<f32>(1., -1.);
@@ -93,23 +95,23 @@ fn strongest(uv: vec2<f32>) -> f32 {
     let edge = 0.35 * max(step.x, step.y) / reach;
     let w = clamp(soft * 0.4 + edge, 0.01, 0.4);
     let a = smoothstep(0.42 - w, 0.42 + w, m) * top * f32(s & 63u) / 63.;
-    return vec4<f32>(vec3<f32>(vec3<u32>(s >> 11u, s >> 15u, s >> 19u) & vec3<u32>(15u)) / 30., a);
+    return vec4<f32>(vec3<f32>(vec3<u32>(s >> 10u, s >> 14u, s >> 18u) & vec3<u32>(15u)) / 30., a);
 }
 )";
 
-float Pack(const Style& style, const float* ambient)
+float Pack(const Style& style, const float* ambient, uint32_t floor)
 {
     if (!style.on)
         return 0.0f;
     const auto bits = [](float v, float most) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * most + 0.5f); };
-    uint32_t n = bits(style.dark, 63.0f) | bits(style.soft, 31.0f) << 6 | 1u << 23;
+    uint32_t n = bits(style.dark, 63.0f) | bits(style.soft, 15.0f) << 6 | (floor & 3) << 22;
     constexpr float kBlue[3] = {0.10f, 0.14f, 0.36f};
     const float grey = ambient ? std::max(0.30f * ambient[0] + 0.59f * ambient[1] + 0.11f * ambient[2], 1e-3f) : 1.0f;
     for (int c = 0; c < 3; c++) {
         const float hue = ambient ? std::pow(std::clamp(ambient[c] / grey, 0.6f, 1.6f), 0.7f) : 1.0f;
-        n |= bits(kBlue[c] * hue * std::clamp(style.tint, 0.0f, 1.0f) * 2.0f, 15.0f) << (11 + 4 * c);
+        n |= bits(kBlue[c] * hue * std::clamp(style.tint, 0.0f, 1.0f) * 2.0f, 15.0f) << (10 + 4 * c);
     }
-    return float(n);
+    return float(std::max(n, 1u));
 }
 
 uint8_t FogCode(float slope, float base)
@@ -121,6 +123,12 @@ uint8_t FogCode(float slope, float base)
         return end > 0.0f && end <= 800.0f ? 1 : 0;
     const int far_ = std::clamp(int(std::lround(std::log(end / 800.0f) / std::log(1.24f))), 1, 15);
     return uint8_t(far_ | std::clamp(int(start / end * 16.0f + 0.5f), 0, 15) << 4);
+}
+
+uint32_t FogFloor(float least)
+{
+    const float clear = least / 255.0f;
+    return clear < 0.06f ? 0 : clear < 0.195f ? 1 : clear < 0.485f ? 2 : 3;
 }
 
 #ifndef CG_INK_STANDALONE
@@ -164,7 +172,7 @@ Pass g_pass;
 uint64_t g_number;
 std::atomic<bool> g_ready{false}, g_on{false};
 std::mutex g_lock;
-std::atomic<uint8_t> g_fog{0};
+std::atomic<uint8_t> g_fog{0}, g_floor{0};
 Style g_style{};
 float g_live = 0.0f;
 
@@ -172,7 +180,7 @@ float g_live = 0.0f;
 bool Apply()
 {
     area::Light light;
-    const float next = Pack(g_style, area::Main(light) ? light.ambient : nullptr), none = 0.0f;
+    const float next = Pack(g_style, area::Main(light) ? light.ambient : nullptr, g_floor.load(std::memory_order_relaxed)), none = 0.0f;
     if (next == g_live)
         return true;
     const auto bytes = [](const float& v) { return reinterpret_cast<const uint8_t*>(&v); };
@@ -209,7 +217,7 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
         return g_pass(a, b, c, d, e, f, g, h, i, j, s);
     Report(*s);
     if (inklog::On())
-        inklog::Shadow(s->groupCount, s->groups[0].opacity, g_fog, s->width, s->height);
+        inklog::Shadow(s->groupCount, s->groups[0].opacity, g_fog | g_floor << 8, s->width, s->height);
     // The number in the code and the size of the mask belong together until the pass is done.
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_on.load(std::memory_order_relaxed))
@@ -252,6 +260,9 @@ void Fog(const float* line)
     const uint8_t code = line ? FogCode(line[0], line[1]) : 0;
     if (g_fog.load(std::memory_order_relaxed) != code)
         g_fog.store(code, std::memory_order_relaxed);
+    const uint8_t floor = code ? uint8_t(FogFloor(line[2])) : 0;
+    if (g_floor.load(std::memory_order_relaxed) != floor)
+        g_floor.store(floor, std::memory_order_relaxed);
 }
 
 void Install(uint64_t image)

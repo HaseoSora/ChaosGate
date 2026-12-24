@@ -210,7 +210,7 @@ void Scenery(const MapPart& p)
     g_vertices += p.vertices;
     parts++;
     lit += p.reached > 0;
-    const int state = p.sun * 4 + p.indoors * 2 + p.placed;
+    const int state = p.sun * 8 + p.field * 4 + p.indoors * 2 + p.placed;
     if (state == g_sun ? now - g_sceneryAt < 2000 : now - g_sceneryAt < 200)
         return;
     char camera[24];
@@ -219,7 +219,7 @@ void Scenery(const MapPart& p)
     else
         std::snprintf(camera, sizeof camera, p.camera < 0 ? "not known" : "%d back", p.camera);
     Line("scenery: %s, sun from %d degrees (%s), %d flames, %zu of %zu parts lit by them, %zu points, camera %s, %.0f%% of models agree, nearest off by %.4f",
-         p.indoors ? "dungeon" : "outside", p.sun, p.sun < 0 ? "none" : p.placed ? "the area's light" : "painted light", p.burning, lit, parts,
+         p.field ? "field" : p.indoors ? "dungeon" : "outside", p.sun, p.sun < 0 ? "none" : p.placed ? "the area's light" : "painted light", p.burning, lit, parts,
          g_vertices, camera, p.agreed * 100.0f, p.off);
     g_sun = state;
     g_sceneryAt = now;
@@ -234,7 +234,7 @@ void Shadow(size_t groups, uint32_t opacity, uint32_t fog, uint32_t width, uint3
     passes++;
     if (now - g_shadowAt < 1000)
         return;
-    Line("ground shadows: %zu groups, opacity %u, fog %02X, mask %ux%u, %u passes in %llu ms", groups, opacity, fog, width, height, passes,
+    Line("ground shadows: %zu groups, opacity %u, fog %03X, mask %ux%u, %u passes in %llu ms", groups, opacity, fog, width, height, passes,
          (unsigned long long)(now - g_shadowAt));
     passes = 0;
     g_shadowAt = now;

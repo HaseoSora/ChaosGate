@@ -13,10 +13,12 @@ void Install(uint64_t image);
 // The new shaders. A settings number of 0 gives the client's own result.
 extern const std::string_view kCount, kSelect, kDarken;
 
-// The client's fog of a map part: 255 is clear air, line[0] * distance + line[1]. Null without fog.
+// The client's fog of a map part: 255 is clear air, line[0] * distance + line[1], never below line[2]. Null without fog.
 void Fog(const float* line);
 // Where fog starts and ends in 8 bits, 0 for none: end = 800 * 1.24^(low 4 bits), start = end * high 4 bits / 16.
 uint8_t FogCode(float slope, float base);
+// How clear the thickest fog still is, in 2 bits: 0, 0.12, 0.27 or 0.7.
+uint32_t FogFloor(float least);
 
 // Set by the plugin (CgToonShadow); all 0 to 1.
 struct Style {
@@ -29,6 +31,6 @@ bool On();
 
 // The settings as one whole number a float holds exactly; 0 when off. The colour follows the hue of the area's ambient light,
 // and stays blue without one.
-float Pack(const Style& style, const float* ambient = nullptr);
+float Pack(const Style& style, const float* ambient = nullptr, uint32_t floor = 0);
 
 } // namespace cg::shadow

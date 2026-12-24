@@ -396,8 +396,10 @@ constexpr size_t kBuildMoved = 6;
 // Every camera of the client goes through this look-at; it starts with the same pushes.
 // The last but one of the compares that let the client keep a finished part; both arguments are draw records + 0xA0, and the
 // matrices, equal by then, are at + 0x168.
-constexpr uint32_t kSame = 0xB0BC60, kSameCall = 0xAFDEC9;
+constexpr uint32_t kSame = 0xB0BC60, kSameCall = 0xAFDEC9, kBake = 0xB1410;
 constexpr uint32_t kLook = 0x186BA0;
+constexpr uint8_t kBakeCode[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC8, 0};
+constexpr size_t kBakeMoved = 5;
 constexpr uint8_t kLookCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0};
 // cmp rdi,-3; mov rbx,[rbp+0F0h]
 constexpr uint8_t kConvertedCode[] = {0x48, 0x83, 0xFF, 0xFD, 0x48, 0x8B, 0x9D, 0xF0, 0x00, 0x00, 0x00};
@@ -654,6 +656,15 @@ bool Jump(const char* key, uint64_t target, uint64_t& at)
     return at && codewrite::CaveWrite(key, at, sizeof code, code, sizeof code) == codewrite::kDone;
 }
 
+// The client lights each piece of a field once while the field loads. Nothing else calls this.
+using Bake = void* (*)(void*, void*, void*, uint64_t, void*, uint64_t);
+Bake g_bake;
+void* Baked(void* a, void* b, void* c, uint64_t d, void* e, uint64_t f)
+{
+    scenery::FieldLoaded();
+    return g_bake(a, b, c, d, e, f);
+}
+
 int32_t Rel(uint64_t to, uint64_t next) { return int32_t(int64_t(to - next)); }
 
 bool Hook(uint64_t image, std::string& why)
@@ -666,14 +677,15 @@ bool Hook(uint64_t image, std::string& why)
     if (!calls(kLightCall, kLight) || !calls(kLightManyCall, kLightMany) || !calls(kSameCall, kSame) ||
         std::memcmp(reinterpret_cast<const void*>(image + kBuild), kBuildCode, sizeof kBuildCode) != 0 ||
         std::memcmp(reinterpret_cast<const void*>(image + kLook), kLookCode, sizeof kLookCode) != 0 ||
+        std::memcmp(reinterpret_cast<const void*>(image + kBake), kBakeCode, sizeof kBakeCode) != 0 ||
         std::memcmp(reinterpret_cast<const void*>(image + kConverted), kConvertedCode, sizeof kConvertedCode) != 0) {
         why = "the model code is not the one of 0.1.825a";
         return false;
     }
-    uint64_t one = 0, many = 0, build = 0, look = 0, same = 0;
+    uint64_t one = 0, many = 0, build = 0, look = 0, same = 0, bake = 0;
     if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many) ||
         !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.look", uint64_t(&LookAt), look) ||
-        !Jump("toon.same", uint64_t(&Same), same)) {
+        !Jump("toon.same", uint64_t(&Same), same) || !Jump("toon.bake", uint64_t(&Baked), bake)) {
         why = "no code cave";
         return false;
     }
@@ -701,36 +713,39 @@ bool Hook(uint64_t image, std::string& why)
         why = "the code cave could not be written";
         return false;
     }
-    // The moved start of a function, then a jump behind it. Both functions begin with the same pushes.
-    const auto start = [&](const char* key, uint32_t function) -> uint64_t {
+    // The moved start of a function, then a jump behind it.
+    const auto start = [&](const char* key, uint32_t function, size_t size) -> uint64_t {
         const uint64_t moved = codewrite::CaveAt(key, 16, 0);
         if (!moved)
             return 0;
         uint8_t code[kBuildMoved + 5];
-        std::memcpy(code, kBuildCode, kBuildMoved);
-        code[kBuildMoved] = 0xE9;
-        const int32_t rest = Rel(image + function + kBuildMoved, moved + sizeof code);
-        std::memcpy(code + kBuildMoved + 1, &rest, 4);
-        return codewrite::CaveWrite(key, moved, 16, code, sizeof code) == codewrite::kDone ? moved : 0;
+        static_assert(kBakeMoved <= kBuildMoved);
+        std::memcpy(code, reinterpret_cast<const void*>(image + function), size);
+        code[size] = 0xE9;
+        const int32_t rest = Rel(image + function + size, moved + size + 5);
+        std::memcpy(code + size + 1, &rest, 4);
+        return codewrite::CaveWrite(key, moved, 16, code, uint32_t(size + 5)) == codewrite::kDone ? moved : 0;
     };
-    const uint64_t building = start("toon.build.start", kBuild), looking = start("toon.look.start", kLook);
-    if (!building || !looking) {
+    const uint64_t building = start("toon.build.start", kBuild, kBuildMoved), looking = start("toon.look.start", kLook, kBuildMoved),
+                   baking = start("toon.bake.start", kBake, kBakeMoved);
+    if (!building || !looking || !baking) {
         why = "the code cave could not be written";
         return false;
     }
     g_build = reinterpret_cast<decltype(g_build)>(building);
     g_look = reinterpret_cast<decltype(g_look)>(looking);
     g_same = reinterpret_cast<decltype(g_same)>(image + kSame);
+    g_bake = reinterpret_cast<Bake>(baking);
     g_light = reinterpret_cast<decltype(g_light)>(image + kLight);
     g_lightMany = reinterpret_cast<decltype(g_lightMany)>(image + kLightMany);
     struct Edit {
         uint64_t at;
         uint32_t size;
         uint8_t from[8], to[8];
-    } edits[6] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}, {image + kLook, 5}, {image + kSameCall + 1, 4}};
+    } edits[7] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}, {image + kLook, 5}, {image + kSameCall + 1, 4}, {image + kBake, 5}};
     const int32_t rel[2] = {Rel(one, image + kLightCall + 5), Rel(many, image + kLightManyCall + 5)};
     const int32_t jump = Rel(at, image + kConverted + 5), pick = Rel(build, image + kBuild + 5),
-                  camera = Rel(look, image + kLook + 5), keep = Rel(same, image + kSameCall + 5);
+                  camera = Rel(look, image + kLook + 5), keep = Rel(same, image + kSameCall + 5), field = Rel(bake, image + kBake + 5);
     for (Edit& e : edits)
         std::memcpy(e.from, reinterpret_cast<const void*>(e.at), e.size);
     std::memcpy(edits[0].to, &rel[0], 4);
@@ -742,7 +757,9 @@ bool Hook(uint64_t image, std::string& why)
     edits[4].to[0] = 0xE9;
     std::memcpy(edits[4].to + 1, &camera, 4);
     std::memcpy(edits[5].to, &keep, 4);
-    for (int i = 0; i < 6; i++) {
+    edits[6].to[0] = 0xE9;
+    std::memcpy(edits[6].to + 1, &field, 4);
+    for (int i = 0; i < 7; i++) {
         if (codewrite::Swap(edits[i].at, edits[i].size, edits[i].from, edits[i].to, 0) == codewrite::kDone)
             continue;
         while (i-- > 0)

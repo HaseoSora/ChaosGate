@@ -102,6 +102,9 @@ void Keep(const float* clip, const float* at, float radius, bool reached, double
         k.reached = now;
 }
 
+// When the client last lit a new field, 0 once a known piece of it is drawn: the old area still votes while it loads.
+std::atomic<uint64_t> g_entering{0};
+
 // Maps borrow props from other maps, so the pieces on screen vote by size and one sun lights the whole map.
 void Vote(int sun, size_t count)
 {
@@ -109,6 +112,11 @@ void Vote(int sun, size_t count)
     static std::atomic<uint32_t> votes[kField + 1];
     static std::atomic<uint64_t> next{0};
     static std::atomic<int> before{-1};
+    if (const uint64_t since = g_entering.load(std::memory_order_relaxed)) {
+        if (sun != kField && GetTickCount64() - since < 20000)
+            return;
+        g_entering = 0;
+    }
     votes[sun].fetch_add(uint32_t(count), std::memory_order_relaxed);
     const uint64_t now = GetTickCount64();
     uint64_t due = next.load(std::memory_order_relaxed);
@@ -456,6 +464,12 @@ int SunOf(const uint8_t* normals, size_t count)
 
 bool On() { return g_on.load(std::memory_order_relaxed); }
 
+void FieldLoaded()
+{
+    g_entering = GetTickCount64();
+    g_sun.store(kField, std::memory_order_relaxed);
+}
+
 void Part(const uint8_t* mesh, const float* normals, const float* screen, const float* clip, float* colour, size_t count, uint32_t params)
 {
     // Frame copies and water draw the finished picture again. The sky is drawn without fog.
@@ -523,7 +537,7 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     QueryPerformanceCounter(&end);
     const place::State camera = place::Now();
     if (inklog::On())
-        inklog::Scenery({count, from, r.indoors, placed, burning, reached, camera.age, camera.agreed, camera.off});
+        inklog::Scenery({count, from, painted == kField, r.indoors, placed, burning, reached, camera.age, camera.agreed, camera.off});
     Report(count, params, from, uint64_t(end.QuadPart - start.QuadPart));
 }
 
