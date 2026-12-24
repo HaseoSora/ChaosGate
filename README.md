@@ -44,7 +44,7 @@ ChaosGate and the official plugins update from GitHub. Every one of these update
 - HD texture packs, including packs with BC1 and BC3 textures. Textures the game has already loaded can often change without a restart; ChaosGate says when one is needed.
 - CRT plugin over the whole picture: Basic scanlines, CRT Lottes Fast, CRT Royale, Mega Bezel and your own RetroArch presets. Mega Bezel has sliders and is very demanding: it can crash the game on a weaker PC and takes several seconds to load. Plugin windows stay sharp unless you turn on "Filter plugin windows too". ChaosGate's own windows stay sharp, except while a plugin has a pop-up open.
 - ItemIcons shows armour slot and weight (light, medium, heavy) on armour icons.
-- For plugin makers: plugin API up to level 24. See [docs/PLUGINS.md](docs/PLUGINS.md).
+- For plugin makers: plugin API up to level 25. See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Changelog
 
