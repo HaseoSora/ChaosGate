@@ -37,6 +37,14 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 ## Changelog
 
+### 0.8.39
+
+- Fragment Ultrawide handles more resolutions and HUD scales on Vulkan. By HaseoSora.
+- Find also follows shortcuts named Epitaph.
+- The overlay loads with the right renderer after you change it in game and start through the official launcher.
+- Play works when the game's settings file is damaged.
+- On Linux, Play can't be pressed a second time while the game is starting.
+
 ### 0.8.38
 
 - Menu windows can leave the game window on DX12 too.
