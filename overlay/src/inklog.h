@@ -21,13 +21,13 @@ struct SceneLight {
 static_assert(sizeof(SceneLight) == 0x3C);
 
 // The lights a model was given: block is the 0x54 bytes the converter gets.
-void Built(const void* block, const SceneLight* lights, size_t count, const float* at);
+void Built(const void* block, const SceneLight* lights, size_t count, const float* matrix);
 
 // A character's head was shaded. brightest: which light slot is the brightest now.
 struct Head {
     const void* mesh;
     size_t vertices;
-    float distance, key[3], slots[3], ambient[3];
+    float distance, slots[3], ambient[3];
     int brightest;
     bool sun;
     uint32_t lit;

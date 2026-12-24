@@ -36,6 +36,33 @@ std::atomic<uint32_t> g_table{0};
 // Pieces the game adds itself take the light of the map they stand in.
 std::atomic<uint8_t> g_sun{kNoSun};
 
+// Maps borrow props from other maps, so the pieces on screen vote by size and one sun lights the whole map.
+void Vote(int sun, size_t count)
+{
+    constexpr uint64_t kWindow = 250;
+    static std::atomic<uint32_t> votes[kNoSun + 1];
+    static std::atomic<uint64_t> next{0};
+    static std::atomic<int> before{-1};
+    votes[sun].fetch_add(uint32_t(count), std::memory_order_relaxed);
+    const uint64_t now = GetTickCount64();
+    uint64_t due = next.load(std::memory_order_relaxed);
+    if (now < due || !next.compare_exchange_strong(due, now + kWindow))
+        return;
+    int best = -1;
+    uint32_t most = 0;
+    for (int i = 0; i <= kNoSun; i++) {
+        // Dungeon props are common in towns, town pieces are rare in dungeons.
+        const uint32_t v = votes[i].exchange(0, std::memory_order_relaxed) * (i == kNoSun ? 1 : 4);
+        if (v > most) {
+            most = v;
+            best = i;
+        }
+    }
+    // Twice in a row, so a look at one corner does not turn the light.
+    if (best >= 0 && before.exchange(best, std::memory_order_relaxed) == best)
+        g_sun.store(uint8_t(best), std::memory_order_relaxed);
+}
+
 float Smooth(float from, float to, float v)
 {
     const float t = std::clamp((v - from) / (to - from), 0.0f, 1.0f);
@@ -168,7 +195,7 @@ void Part(const uint8_t* mesh, const float* normals, float* colour, size_t count
     if (own[0] && own[1] == count && count >= 40) {
         const int sun = SunOf(reinterpret_cast<const uint8_t*>(own[0]), count);
         if (sun >= 0)
-            g_sun.store(uint8_t(sun), std::memory_order_relaxed);
+            Vote(sun, count);
     }
     const uint8_t sun = g_sun.load(std::memory_order_relaxed);
     Shade(g_tables[g_table.load(std::memory_order_acquire)], sun, normals, colour, count);

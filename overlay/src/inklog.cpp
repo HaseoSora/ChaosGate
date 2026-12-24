@@ -59,20 +59,21 @@ struct Built_ {
     uint8_t block[0x54];
     SceneLight lights[6];
     size_t count;
-    float at[3];
+    float at[3], dir[3];
 };
-Built_ g_built[64];
+Built_ g_built[512];
 size_t g_next = 0;
 
 // What the nearest character went through since the last line.
 struct Window {
     uint64_t start = 0;
     Head head{};
-    uint8_t block[0x54]{};
+    Built_ built{};
     float low[3], high[3], turned = 0;
     int frames = 0, swaps = 0;
 } g_window;
-Head g_last{};
+Built_ g_last{};
+int g_brightest = 0;
 size_t g_vertices = 0;
 int g_sun = -2;
 uint64_t g_sceneryAt = 0, g_shadowAt = 0;
@@ -93,21 +94,17 @@ void Close(const Window& w)
         Line("JUMP: the shading turned %.0f degrees in one frame", w.turned);
     Line("character %.0f away, mesh %p (%zu points), %d frames: light from %s (%.2f %.2f %.2f), turned %.0f deg, brightest swapped %d times, "
          "slots %.2f-%.2f %.2f-%.2f %.2f-%.2f, ambient %.2f %.2f %.2f, lit %06X",
-         h.distance, h.mesh, h.vertices, w.frames, h.sun ? "main light" : "blend", h.key[0], h.key[1], h.key[2], w.turned, w.swaps,
+         h.distance, h.mesh, h.vertices, w.frames, h.sun ? "main light" : "blend", w.built.dir[0], w.built.dir[1], w.built.dir[2], w.turned, w.swaps,
          w.low[0], w.high[0], w.low[1], w.high[1], w.low[2], w.high[2], h.ambient[0], h.ambient[1], h.ambient[2],
          (h.lit & 0xFF) << 16 | (h.lit & 0xFF00) | (h.lit >> 16 & 0xFF));
-    for (const Built_& b : g_built) {
-        if (!b.count || std::memcmp(b.block, w.block, sizeof b.block) != 0)
-            continue;
-        for (size_t i = 0; i < std::min(b.count, std::size(b.lights)); i++) {
-            const SceneLight& l = b.lights[i];
-            const float d[3] = {l.at[0] - b.at[0], l.at[1] - b.at[1], l.at[2] - b.at[2]};
-            Line("  light %zu of %zu: kind %u, priority %d, strength %.3f, colour %.2f %.2f %.2f, direction %.2f %.2f %.2f, %.0f away, "
+    const Built_& b = w.built;
+    for (size_t i = 0; i < std::min(b.count, std::size(b.lights)); i++) {
+        const SceneLight& l = b.lights[i];
+        const float d[3] = {l.at[0] - b.at[0], l.at[1] - b.at[1], l.at[2] - b.at[2]};
+        Line("  light %zu of %zu: kind %u, priority %d, strength %.3f, colour %.2f %.2f %.2f, direction %.2f %.2f %.2f, %.0f away, "
                  "reach %.0f to %.0f, near %.0f, range %.0f", i + 1, b.count, l.kind, l.priority, l.intensity, l.colour[0], l.colour[1],
                  l.colour[2], l.dir[0], l.dir[1], l.dir[2], std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), l.inner, l.outer,
                  l.nearest, l.range);
-        }
-        break;
     }
 }
 
@@ -136,14 +133,24 @@ void Line(const char* fmt, ...)
     }
 }
 
-void Built(const void* block, const SceneLight* lights, size_t count, const float* at)
+void Built(const void* block, const SceneLight* lights, size_t count, const float* m)
 {
     std::lock_guard<std::mutex> lk(g_state);
     Built_& b = g_built[g_next++ % std::size(g_built)];
     std::memcpy(b.block, block, sizeof b.block);
     b.count = count;
     std::memcpy(b.lights, lights, std::min(count, std::size(b.lights)) * sizeof(SceneLight));
-    std::memcpy(b.at, at, sizeof b.at);
+    std::memcpy(b.at, m + 12, sizeof b.at);
+    float dir[3];
+    std::memcpy(dir, block, sizeof dir);
+    float length = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        b.dir[c] = m[c] * dir[0] + m[4 + c] * dir[1] + m[8 + c] * dir[2];
+        length += b.dir[c] * b.dir[c];
+    }
+    length = std::max(std::sqrt(length), 1e-6f);
+    for (float& c : b.dir)
+        c /= length;
 }
 
 void Shaded(const Head& h, const void* block)
@@ -155,27 +162,43 @@ void Shaded(const Head& h, const void* block)
         Close(w);
         w.frames = 0;
     }
-    // A nearer character takes over the line.
-    if (w.frames && h.mesh != w.head.mesh && h.distance >= w.head.distance)
+    const Built_* found = nullptr;
+    for (size_t i = 1; i <= std::size(g_built) && !found; i++) {
+        const Built_& b = g_built[(g_next - i) % std::size(g_built)];
+        if (b.count && std::memcmp(b.block, block, sizeof b.block) == 0)
+            found = &b;
+    }
+    if (!found)
         return;
-    if (!w.frames || h.mesh != w.head.mesh) {
+    // Characters can share a mesh, so the place tells them apart.
+    const auto same = [&](const Built_& o) {
+        float d = 0.0f;
+        for (int c = 0; c < 3; c++)
+            d += (o.at[c] - found->at[c]) * (o.at[c] - found->at[c]);
+        return d < 80.0f * 80.0f;
+    };
+    // A nearer character takes over the line.
+    if (w.frames && !same(w.built) && h.distance >= w.head.distance)
+        return;
+    if (!w.frames || !same(w.built)) {
         w = {};
         w.start = now;
         for (int i = 0; i < 3; i++)
             w.low[i] = w.high[i] = h.slots[i];
     }
-    if (g_last.mesh == h.mesh) {
-        const float c = g_last.key[0] * h.key[0] + g_last.key[1] * h.key[1] + g_last.key[2] * h.key[2];
+    if (g_last.count && same(g_last)) {
+        const float c = g_last.dir[0] * found->dir[0] + g_last.dir[1] * found->dir[1] + g_last.dir[2] * found->dir[2];
         w.turned = std::max(w.turned, std::acos(std::clamp(c, -1.0f, 1.0f)) * 57.29578f);
-        w.swaps += g_last.brightest != h.brightest;
+        w.swaps += g_brightest != h.brightest;
     }
     for (int i = 0; i < 3; i++) {
         w.low[i] = std::min(w.low[i], h.slots[i]);
         w.high[i] = std::max(w.high[i], h.slots[i]);
     }
     w.frames++;
-    w.head = g_last = h;
-    std::memcpy(w.block, block, sizeof w.block);
+    w.head = h;
+    w.built = g_last = *found;
+    g_brightest = h.brightest;
 }
 
 void Scenery(size_t vertices, int sun)

@@ -443,16 +443,15 @@ void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag
     QueryPerformanceFrequency(&hz);
     steady::Apply(*out, set->lights, set->count, matrix, double(now.QuadPart) / double(hz.QuadPart));
     if (inklog::On())
-        inklog::Built(out, set->lights, set->count, matrix + 12);
+        inklog::Built(out, set->lights, set->count, matrix);
     return r;
 }
 
-void LogHead(const Lights& l, const Draw& d, const Style& style, const Vec& v)
+void LogHead(const Lights& l, const Draw& d, const Vec& v)
 {
     inklog::Head h{};
     h.vertices = v.size;
     std::memcpy(&h.distance, v.data + 12, 4);
-    KeyDirection(l, style.side, h.key);
     for (int i = 0; i < 3; i++) {
         h.slots[i] = Bright(l.colour[i]);
         h.ambient[i] = l.ambient[i];
@@ -581,7 +580,7 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
         style = HeadStyle(style);
     const Draw draw = Describe(*lights, matrix, style);
     if (head && inklog::On())
-        LogHead(*lights, draw, style, r->vertices);
+        LogHead(*lights, draw, r->vertices);
     Mark(draw, r->vertices.data, r->vertices.size);
     size_t added = 0;
     if (style.line) {
