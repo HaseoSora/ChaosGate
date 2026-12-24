@@ -39,6 +39,63 @@ std::atomic<uint32_t> g_table{0};
 // Pieces the game adds itself take the light of the map they stand in.
 std::atomic<uint8_t> g_sun{kNoSun};
 
+// Until when every part is made again, in milliseconds.
+std::atomic<uint64_t> g_redo{0};
+
+double Seconds()
+{
+    static const double tick = [] {
+        LARGE_INTEGER hz;
+        QueryPerformanceFrequency(&hz);
+        return 1.0 / double(hz.QuadPart);
+    }();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return double(now.QuadPart) * tick;
+}
+
+// Where a part made while something burned stands, by the matrix that drew it. Parts can share a matrix, so a ball grows
+// over all of them. A radius below 0 is a part that takes no light.
+struct Kept {
+    uint64_t key;
+    float at[3], radius;
+    double reached;
+};
+constexpr size_t kKept = 8192, kLocks = 16;
+Kept g_kept[kKept];
+std::mutex g_keptLock[kLocks];
+std::atomic<double> g_burned{-10.0};
+
+uint64_t KeyOf(const float* clip)
+{
+    uint64_t v[8], h = 0x9E3779B97F4A7C15;
+    std::memcpy(v, clip, sizeof v);
+    for (uint64_t x : v) {
+        h = (h ^ x) * 0xFF51AFD7ED558CCD;
+        h ^= h >> 32;
+    }
+    return h | 1;
+}
+
+void Keep(const float* clip, const float* at, float radius, bool reached, double now)
+{
+    const uint64_t key = KeyOf(clip);
+    const size_t slot = (key >> 8) % kKept;
+    std::lock_guard<std::mutex> lk(g_keptLock[slot % kLocks]);
+    Kept& k = g_kept[slot];
+    if (k.key != key) {
+        k = {key, {at[0], at[1], at[2]}, radius, -10.0};
+    } else if (radius >= 0.0f) {
+        const float d[3] = {at[0] - k.at[0], at[1] - k.at[1], at[2] - k.at[2]};
+        if (k.radius < 0.0f)
+            k = {key, {at[0], at[1], at[2]}, radius, k.reached};
+        else
+            k.radius = std::max(k.radius, std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) + radius);
+    }
+    if (reached)
+        k.reached = now;
+}
+
 // Maps borrow props from other maps, so the pieces on screen vote by size and one sun lights the whole map.
 void Vote(int sun, size_t count)
 {
@@ -136,7 +193,7 @@ void Shade(const Table& t, const Rays& r, const float* normals, float* colour, s
 
 // Adds the light of flames and spells, falling to nothing at their range as on characters. Works where the camera sees things:
 // distances are the same there, and the converter has the positions on screen already. Returns how many reached the part.
-int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, const float* normals, const float* screen, float* colour, size_t count)
+int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, const float* normals, const float* screen, float* colour, size_t count, float* ball)
 {
     thread_local std::vector<float> seen;
     seen.resize(count * 3);
@@ -155,6 +212,14 @@ int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, cons
         for (int c = 0; c < 3; c++)
             axes[a * 3 + c] = axis[c] / std::max(length, 1e-6f);
     }
+    float middle[3], square = 0.0f;
+    for (int c = 0; c < 3; c++) {
+        middle[c] = 0.5f * (low[c] + high[c]) - spot.camera[9 + c];
+        square += 0.25f * (high[c] - low[c]) * (high[c] - low[c]);
+    }
+    for (int c = 0; c < 3; c++)
+        ball[c] = middle[0] * spot.camera[c * 3] + middle[1] * spot.camera[c * 3 + 1] + middle[2] * spot.camera[c * 3 + 2];
+    ball[3] = std::sqrt(square);
     int reached = 0;
     for (int l = 0; l < lamps.count; l++) {
         const area::Lamp& lamp = lamps.lamp[l];
@@ -261,8 +326,15 @@ bool On() { return g_on.load(std::memory_order_relaxed); }
 void Part(const uint8_t* mesh, const float* normals, const float* screen, const float* clip, float* colour, size_t count, uint32_t params)
 {
     // Frame copies and water draw the finished picture again. The sky is drawn without fog.
-    if (!On() || params & (1u << 22 | 1u << 23) || !(params & 1u << 18))
+    if (!On())
         return;
+    if (params & (1u << 22 | 1u << 23) || !(params & 1u << 18)) {
+        const double now = Seconds();
+        const float none[3] = {};
+        if (now - g_burned.load(std::memory_order_relaxed) < 0.5)
+            Keep(clip, none, -1.0f, false, now);
+        return;
+    }
     LARGE_INTEGER start, end, hz;
     QueryPerformanceCounter(&start);
     QueryPerformanceFrequency(&hz);
@@ -304,8 +376,11 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     if (placed && screen && t.flames > 0.0f) {
         const area::Lamps all = area::Flames(double(start.QuadPart) / double(hz.QuadPart));
         burning = all.count;
-        if (burning)
-            reached = Burn(all, t.flames, spot, normals, screen, colour, count);
+        if (burning && count) {
+            float ball[4];
+            reached = Burn(all, t.flames, spot, normals, screen, colour, count, ball);
+            Keep(clip, ball, ball[3], reached > 0, Seconds());
+        }
     }
     QueryPerformanceCounter(&end);
     const place::State camera = place::Now();
@@ -316,6 +391,64 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
 
 void SetReady() { g_ready = true; }
 
+void Redo() { g_redo.store(GetTickCount64() + 200, std::memory_order_relaxed); }
+
+bool Stale(const float* clip)
+{
+    const uint64_t tick = GetTickCount64();
+    if (tick < g_redo.load(std::memory_order_relaxed))
+        return true;
+    if (!On())
+        return false;
+    // Once a tick is enough to notice another sun or camera.
+    static std::atomic<uint64_t> looked{0};
+    uint64_t last = looked.load(std::memory_order_relaxed);
+    if (tick != last && looked.compare_exchange_strong(last, tick)) {
+        static float before[5];
+        float now[5] = {};
+        now[3] = place::Now().age >= 0;
+        now[4] = g_sun.load(std::memory_order_relaxed);
+        area::Sun(now);
+        float change = 0.0f;
+        for (int i = 0; i < 5; i++)
+            change += std::fabs(now[i] - before[i]);
+        if (change > 0.02f) {
+            std::memcpy(before, now, sizeof before);
+            Redo();
+            return true;
+        }
+    }
+    const float strength = g_tables[g_table.load(std::memory_order_acquire)].flames;
+    if (!(strength > 0.0f) || place::Now().age < 0)
+        return false;
+    thread_local area::Lamps lamps{};
+    thread_local double read = -10.0;
+    const double now = Seconds();
+    if (now - read > 0.002) {
+        lamps = area::Flames(now);
+        read = now;
+        if (lamps.count)
+            g_burned.store(now, std::memory_order_relaxed);
+    }
+    if (now - g_burned.load(std::memory_order_relaxed) > 0.5)
+        return false;
+    const uint64_t key = KeyOf(clip);
+    const size_t slot = (key >> 8) % kKept;
+    std::lock_guard<std::mutex> lk(g_keptLock[slot % kLocks]);
+    const Kept& k = g_kept[slot];
+    if (k.key != key)
+        return lamps.count > 0;
+    // A little longer than the light itself, so its last glow goes too.
+    if (now - k.reached < 0.25)
+        return true;
+    for (int l = 0; l < lamps.count && k.radius >= 0.0f; l++) {
+        const float *a = lamps.lamp[l].at, d[3] = {a[0] - k.at[0], a[1] - k.at[1], a[2] - k.at[2]}, r = lamps.lamp[l].range + k.radius;
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < r * r)
+            return true;
+    }
+    return false;
+}
+
 } // namespace cg::scenery
 
 // Returns 0 when the model hooks are not in this session or the plugin was built for another Style.
@@ -324,6 +457,11 @@ extern "C" int CgToonScenery(const cg::scenery::Style* style, uint32_t size)
     using namespace cg::scenery;
     if (!g_ready || !style || size != sizeof(Style))
         return 0;
+    static Style last{};
+    if (std::memcmp(&last, style, sizeof last) != 0) {
+        last = *style;
+        Redo();
+    }
     const uint32_t next = (g_table.load() + 1) % 4;
     Fill(*style, g_tables[next]);
     g_table.store(next, std::memory_order_release);

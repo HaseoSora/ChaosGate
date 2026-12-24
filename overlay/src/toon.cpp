@@ -394,6 +394,9 @@ constexpr uint32_t kBuild = 0xFD4A20;
 constexpr uint8_t kBuildCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x28, 0x01};
 constexpr size_t kBuildMoved = 6;
 // Every camera of the client goes through this look-at; it starts with the same pushes.
+// The last but one of the compares that let the client keep a finished part; both arguments are draw records + 0xA0, and the
+// matrices, equal by then, are at + 0x168.
+constexpr uint32_t kSame = 0xB0BC60, kSameCall = 0xAFDEC9;
 constexpr uint32_t kLook = 0x186BA0;
 constexpr uint8_t kLookCode[] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0xE8, 0};
 // cmp rdi,-3; mov rbx,[rbp+0F0h]
@@ -438,6 +441,13 @@ struct LightSet {
 };
 void* (*g_build)(Lights*, const LightSet*, const float*, uint64_t);
 void* (*g_look)(float*, const float*, const float*);
+
+bool (*g_same)(const uint8_t*, const uint8_t*);
+
+bool Same(const uint8_t* record, const uint8_t* before)
+{
+    return g_same(record, before) && !scenery::Stale(reinterpret_cast<const float*>(record + 0x168 - 0xA0));
+}
 
 void* LookAt(float* view, const float* eye, const float* target)
 {
@@ -648,16 +658,17 @@ bool Hook(uint64_t image, std::string& why)
         std::memcpy(&rel, reinterpret_cast<const void*>(image + site + 1), 4);
         return *reinterpret_cast<const uint8_t*>(image + site) == 0xE8 && rel == int32_t(target) - int32_t(site + 5);
     };
-    if (!calls(kLightCall, kLight) || !calls(kLightManyCall, kLightMany) ||
+    if (!calls(kLightCall, kLight) || !calls(kLightManyCall, kLightMany) || !calls(kSameCall, kSame) ||
         std::memcmp(reinterpret_cast<const void*>(image + kBuild), kBuildCode, sizeof kBuildCode) != 0 ||
         std::memcmp(reinterpret_cast<const void*>(image + kLook), kLookCode, sizeof kLookCode) != 0 ||
         std::memcmp(reinterpret_cast<const void*>(image + kConverted), kConvertedCode, sizeof kConvertedCode) != 0) {
         why = "the model code is not the one of 0.1.825a";
         return false;
     }
-    uint64_t one = 0, many = 0, build = 0, look = 0;
+    uint64_t one = 0, many = 0, build = 0, look = 0, same = 0;
     if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many) ||
-        !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.look", uint64_t(&LookAt), look)) {
+        !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.look", uint64_t(&LookAt), look) ||
+        !Jump("toon.same", uint64_t(&Same), same)) {
         why = "no code cave";
         return false;
     }
@@ -704,16 +715,17 @@ bool Hook(uint64_t image, std::string& why)
     }
     g_build = reinterpret_cast<decltype(g_build)>(building);
     g_look = reinterpret_cast<decltype(g_look)>(looking);
+    g_same = reinterpret_cast<decltype(g_same)>(image + kSame);
     g_light = reinterpret_cast<decltype(g_light)>(image + kLight);
     g_lightMany = reinterpret_cast<decltype(g_lightMany)>(image + kLightMany);
     struct Edit {
         uint64_t at;
         uint32_t size;
         uint8_t from[8], to[8];
-    } edits[5] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}, {image + kLook, 5}};
+    } edits[6] = {{image + kLightCall + 1, 4}, {image + kLightManyCall + 1, 4}, {image + kConverted, 5}, {image + kBuild, 5}, {image + kLook, 5}, {image + kSameCall + 1, 4}};
     const int32_t rel[2] = {Rel(one, image + kLightCall + 5), Rel(many, image + kLightManyCall + 5)};
     const int32_t jump = Rel(at, image + kConverted + 5), pick = Rel(build, image + kBuild + 5),
-                  camera = Rel(look, image + kLook + 5);
+                  camera = Rel(look, image + kLook + 5), keep = Rel(same, image + kSameCall + 5);
     for (Edit& e : edits)
         std::memcpy(e.from, reinterpret_cast<const void*>(e.at), e.size);
     std::memcpy(edits[0].to, &rel[0], 4);
@@ -724,7 +736,8 @@ bool Hook(uint64_t image, std::string& why)
     std::memcpy(edits[3].to + 1, &pick, 4);
     edits[4].to[0] = 0xE9;
     std::memcpy(edits[4].to + 1, &camera, 4);
-    for (int i = 0; i < 5; i++) {
+    std::memcpy(edits[5].to, &keep, 4);
+    for (int i = 0; i < 6; i++) {
         if (codewrite::Swap(edits[i].at, edits[i].size, edits[i].from, edits[i].to, 0) == codewrite::kDone)
             continue;
         while (i-- > 0)
@@ -795,6 +808,8 @@ extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
     using namespace cg::toon;
     if (!g_ready || !style || size != sizeof(Style))
         return 0;
+    if (std::memcmp(&g_styles[g_style.load()], style, sizeof(Style)) != 0)
+        cg::scenery::Redo();
     const uint32_t next = (g_style.load() + 1) % 8;
     g_styles[next] = *style;
     g_style.store(next, std::memory_order_release);

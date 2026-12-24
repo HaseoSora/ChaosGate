@@ -27,4 +27,9 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
 bool On();
 void SetReady();
 
+// The client keeps a finished part while nothing about it changes, and our light would stand still with it. True when the part
+// drawn with this matrix has to be made again: a flame burns near it, or the settings, the sun or the camera in use changed.
+bool Stale(const float* clip);
+void Redo();
+
 } // namespace cg::scenery
