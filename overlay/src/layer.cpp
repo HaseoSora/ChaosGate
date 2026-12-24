@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -850,7 +851,9 @@ struct PendingOp {
     VkDeviceSize offsets[4];
     uint32_t dynamic[16], data[64], a, b, c, d;
 };
-static thread_local PendingOp ops[160];
+constexpr unsigned kMaxOps = 160;
+// Allocated when a thread first holds a panel: thread_local arrays are copied into every thread of the game.
+static thread_local std::unique_ptr<PendingOp[]> ops;
 static thread_local unsigned used = 0;
 static thread_local bool resolved = false;
 static void ResolvePanel(DeviceData* d, bool move = false) {
@@ -892,7 +895,7 @@ static void ResolvePanel(DeviceData* d, bool move = false) {
 static PendingOp* QueueOp(DeviceData* d, VkCommandBuffer cmd, PendingOp::Kind kind, bool valid = true) {
     if (panel.cmd != cmd || resolved)
         return nullptr;
-    if (!valid || used == 160) {
+    if (!valid || used == kMaxOps) {
         ResolvePanel(d);
         return nullptr;
     }
@@ -1322,6 +1325,8 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first,
        left==0 && top==0 && right==512*hud.scale && bottom==448*hud.scale) {
         panel={cmd,{hud.viewportX,448.f*hud.scale,512.f*hud.scale,-448.f*hud.scale,0,1},0};
         used=0;resolved=false;
+        if (!ops)
+            ops = std::make_unique_for_overwrite<PendingOp[]>(kMaxOps);
     }
     if (hud.remap) {
         VkRect2D rect = *rects;
