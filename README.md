@@ -14,7 +14,7 @@ Game files are never changed. A saved login is encrypted for your Windows user.
 
 Plugins install from the plugin manager in game (Insert).
 
-The overlay works with both of the game's renderers, Vulkan and DX12. Choose the renderer in the official launcher's settings; ChaosGate uses the same one.
+The overlay works with both of the game's renderers, Vulkan and DX12. Choose the renderer under Game settings in ChaosGate, or in the official launcher's settings. Both change the same setting.
 
 ### Linux and Mac
 
@@ -50,7 +50,7 @@ ChaosGate and its plugins update from GitHub. Every release is signed and checke
 
 - Fragment Ultrawide handles more resolutions and HUD scales on Vulkan. By HaseoSora.
 - The Find button also finds the game through shortcuts named Epitaph.
-- Fixed the overlay not loading when you changed the renderer in game and then started from the official launcher.
+- Fixed the overlay not loading after you changed the renderer in the official launcher while ChaosGate was open.
 - A damaged game settings file no longer turns off the Play button.
 - On Linux, Play can't be pressed a second time while the game is starting.
 - Clearer wording in the launcher and the plugin manager.

@@ -1193,7 +1193,7 @@ public sealed class MainForm : Form
         SetButtons();
     }
 
-    // The session's plugin errors and holds are on disk now, and the renderer or the client may have changed.
+    // The session's plugin errors and holds are on disk now, and the official launcher may have changed the renderer or the client.
     private async void OnGameExited()
     {
         UpdateOverlayLine();
