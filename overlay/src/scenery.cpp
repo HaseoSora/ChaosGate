@@ -308,8 +308,9 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
             reached = Burn(all, t.flames, spot, normals, screen, colour, count);
     }
     QueryPerformanceCounter(&end);
+    const place::State camera = place::Now();
     if (inklog::On())
-        inklog::Scenery({count, from, r.indoors, placed, burning, reached, place::Now().age, place::Now().agreed});
+        inklog::Scenery({count, from, r.indoors, placed, burning, reached, camera.age, camera.agreed, camera.off});
     Report(count, params, from, uint64_t(end.QuadPart - start.QuadPart));
 }
 

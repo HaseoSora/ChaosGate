@@ -1,4 +1,5 @@
 #include "inklog.h"
+#include "place.h"
 
 #include <windows.h>
 #include <share.h>
@@ -212,9 +213,14 @@ void Scenery(const MapPart& p)
     const int state = p.sun * 4 + p.indoors * 2 + p.placed;
     if (state == g_sun ? now - g_sceneryAt < 2000 : now - g_sceneryAt < 200)
         return;
-    Line("scenery: %s, sun from %d degrees (%s), %d flames, %zu of %zu parts lit by them, %zu points, camera %d back, %.0f%% of models agree",
+    char camera[24];
+    if (p.camera == place::kFromModels)
+        std::snprintf(camera, sizeof camera, "from the models");
+    else
+        std::snprintf(camera, sizeof camera, p.camera < 0 ? "not known" : "%d back", p.camera);
+    Line("scenery: %s, sun from %d degrees (%s), %d flames, %zu of %zu parts lit by them, %zu points, camera %s, %.0f%% of models agree, nearest off by %.4f",
          p.indoors ? "dungeon" : "outside", p.sun, p.sun < 0 ? "none" : p.placed ? "the area's light" : "painted light", p.burning, lit, parts,
-         g_vertices, p.camera, p.agreed * 100.0f);
+         g_vertices, camera, p.agreed * 100.0f, p.off);
     g_sun = state;
     g_sceneryAt = now;
     g_vertices = parts = lit = 0;

@@ -22,9 +22,11 @@ bool Find(const float* clip, Spot& spot);
 // Screen coordinates, 4 floats, back to where the camera sees the point; distances there are those of the world.
 void Unproject(const float* screen, float* seen);
 
+constexpr int kFromModels = 100;
 struct State {
-    int age;       // how many cameras back, -1 not proven
+    int age;       // how many cameras back, kFromModels for one worked out from the models, -1 not proven
     float agreed;  // share of the models that agreed in the last window
+    float off;     // how far the nearest built camera was from the models' own
 };
 State Now();
 

@@ -35,13 +35,13 @@ struct Head {
 void Shaded(const Head& head, const void* block);
 
 // One map part: where its sun comes from in degrees, -1 for none; the lights burning in the area and on this part; and how many
-// cameras back the one in use is, with the share of the models that agree.
+// cameras back the one in use is, with the share of the models that agree and how far off the nearest camera was.
 struct MapPart {
     size_t vertices;
     int sun;
     bool indoors, placed;
     int burning, reached, camera;
-    float agreed;
+    float agreed, off;
 };
 void Scenery(const MapPart& part);
 void Shadow(size_t groups, uint32_t opacity, uint32_t alpha, uint32_t width, uint32_t height);
