@@ -170,8 +170,8 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateInstance(const VkInstanceCreateInfo* ci,
     PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
 
-    cg::ink::EditShader();
-    cg::toon::Install();
+    cg::ink::EditShader(true);
+    cg::toon::Install(true);
     auto create = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
     if (!create)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -829,6 +829,7 @@ struct ActivePanel {
     VkViewport view;
     unsigned draws;
     PanelPattern pattern;
+    float restoreX = 0;
     VkDescriptorSet ids[8];
     VkPipeline pipe;
 };
@@ -913,6 +914,7 @@ static void ClearPanel(VkCommandBuffer cmd) {
     auto* d = RecordDevice(Key(cmd));
     if (d) {
         ResolvePanel(d);
+        panel.view.x = panel.restoreX;
         d->CmdSetViewport(cmd, 0, 1, &panel.view);
     }
     panel = {};
@@ -1325,9 +1327,10 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first,
         d->CmdSetScissor(cmd, 0, 1, &rect);
         return;
     }
-    if(hud.setViewport && !hud.remap && hud.viewportX<0 && !moved.setViewport &&
+    if(hud.panelX<0 && !hud.remap && !moved.setViewport &&
        left==0 && top==0 && right==512*hud.scale && bottom==448*hud.scale) {
-        panel={cmd,{hud.viewportX,448.f*hud.scale,512.f*hud.scale,-448.f*hud.scale,0,1},0};
+        panel={cmd,{hud.panelX,448.f*hud.scale,512.f*hud.scale,-448.f*hud.scale,0,1},0};
+        panel.restoreX = hud.viewportX;
         used=0;resolved=false;
         if (!ops)
             ops = std::make_unique_for_overwrite<PendingOp[]>(kMaxOps);

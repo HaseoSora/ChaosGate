@@ -89,7 +89,7 @@ std::string Compact(std::string_view text)
     return out;
 }
 
-bool Rewrite(char* text, size_t size, std::string& why)
+bool Rewrite(char* text, size_t size, std::string& why, bool wide)
 {
     const std::string_view source(text, size);
     if (source.find("/*") != std::string_view::npos) {
@@ -104,6 +104,12 @@ bool Rewrite(char* text, size_t size, std::string& why)
     }
     out.replace(out.find(kShade), kShade.size(), kShadeInk);
     out.insert(out.find(kEnhanced), kInk);
+    if (wide) {
+        constexpr std::string_view at = "position - crtc.viewport.xy";
+        if (Count(out, at) != 1) { why = "display coordinate changed"; return false; }
+        out.replace(out.find(at), at.size(),
+            "vec2<f32>(position.x * 1.000013 + 0.000013, position.y) - crtc.viewport.xy");
+    }
     if (out.size() > size) {
         why = "no room (" + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes)";
         return false;
@@ -153,7 +159,7 @@ bool ReadOnlyData(char*& data, size_t& size, char*& image)
     return false;
 }
 
-void EditShader()
+void EditShader(bool vulkan)
 {
     static std::atomic<bool> done{false};
     if (done.exchange(true))
@@ -162,7 +168,7 @@ void EditShader()
     if (GetPrivateProfileIntW(L"celshading", L"enabled", 0, ini.c_str()) != 1)
         return;
     // Ultrawide's present patch matches the hash of the untouched shader.
-    if (ultrawide::Enabled()) {
+    if (!vulkan && ultrawide::Enabled()) {
         Log("ink: off, Fragment Ultrawide is on");
         return;
     }
@@ -186,7 +192,7 @@ void EditShader()
         return;
     }
     std::string copy(text, length), why;
-    if (!Rewrite(copy.data(), length, why)) {
+    if (!Rewrite(copy.data(), length, why, vulkan && ultrawide::Enabled())) {
         Log("ink: off, %s", why.c_str());
         return;
     }

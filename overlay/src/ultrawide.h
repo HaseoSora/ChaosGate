@@ -12,6 +12,7 @@ namespace cg::ultrawide {
 enum Backend { Vk = 0, Dx = 1 };
 
 bool Enabled();
+const shaderpatch::VkPatch* MatchInk(const uint32_t* words, size_t count);
 
 // Rare: swapchain create/resize, window size before the first swapchain.
 void NoteSwapchain(Backend b, uint32_t width, uint32_t height);
@@ -41,6 +42,7 @@ void AddDxPatches(std::vector<shaderpatch::DxPatch>& list);
 void HudReset(const void* list);
 void HudViewport(const void* list, bool hud, int scale = 8);
 struct HudScissor {
+    float panelX = 0;
     bool setViewport;
     float viewportX;
     int scale;

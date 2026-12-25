@@ -1,4 +1,5 @@
 #include "ultrawide.h"
+#include "wide_ink.h"
 
 #include <algorithm>
 #include <atomic>
@@ -672,6 +673,30 @@ bool HitChat(int x, int y, uint32_t controls, bool wheel)
 
 } // namespace
 
+static bool ApplyInk(std::vector<uint32_t>& code)
+{
+    WideInk patch;
+    if (!patch.Find(code.data(), code.size())) return false;
+    const Geometry* g = Build(Vk);
+    if (!g) return false;
+    static const auto box = ChatBounds(Settings());
+    patch.Set(code, g->k, g->pixelOffset, box.right, box.bottom, box.top);
+    return true;
+}
+
+const shaderpatch::VkPatch* MatchInk(const uint32_t* words, size_t count)
+{
+    static const bool combined = Enabled() &&
+        GetPrivateProfileIntW(L"celshading", L"enabled", 0, (HomeDir() + L"\\overlay.ini").c_str()) == 1;
+    if (!combined) return nullptr;
+    static const shaderpatch::VkPatch world{"ultrawide + Inkwell world", 0, 0, ApplyInk, VkWorldResult};
+    static const shaderpatch::VkPatch scene{"ultrawide + Inkwell scene copy", 0, 0, ApplyInk, nullptr};
+    static const shaderpatch::VkPatch present{"ultrawide + Inkwell presentation", 0, 0, ApplyInk, VkPresentResult};
+    WideInk patch;
+    if (!patch.Find(words, count)) return nullptr;
+    return patch.kind == WideInk::World ? &world : patch.kind == WideInk::Scene ? &scene : &present;
+}
+
 bool Enabled()
 {
     static const bool enabled = [] {
@@ -883,6 +908,10 @@ bool Scissor(Backend b, const void* list, int32_t left, int32_t top, int32_t rig
     // in-game padding and move the whole group, including its clip, together.
     // Keep the centered 4:3 viewport and the character preview untouched.
     // Only the first full HUD clip following the shortcuts in a gameplay pass.
+    // Status and custom HUD passes may intervene before the interaction group.
+    // Probe full HUD clips without moving unmatched draws.
+    if (b == Vk && left == 0 && top == 0 && right == 4096 && bottom == 3584)
+        out.panelX = -float(offset);
     const bool follow = b==Vk && t->afterShortcuts && left==0 && top==0 && right==4096 && bottom==3584;
     if(mapIcons || map || chat.matched) t->sawGameplay=true;
     // Fields may omit the separate map icon pass. Accept the exact shortcut
@@ -890,7 +919,7 @@ bool Scissor(Backend b, const void* list, int32_t left, int32_t top, int32_t rig
     const bool exactShortcuts = groupFits(2560,1792,4096,3584);
     t->afterShortcuts = (t->sawGameplay || exactShortcuts) && prompts && !mapIcons;
     const bool interaction = follow || (corner && left==0 && top==0 && !mapIcons &&
-                             right>=960 && right<=3104 && bottom>=1120);
+                             right>=768 && right<=3104 && bottom>=896);
     const int sign = chat.matched || status || interaction ? -1 : (map || mapIcons || prompts ? 1 : 0);
     if (b==Vk && sign) {
         if(chat.matched) regions.record(left,top,right,bottom,(chat.controls & (kBodyLow|kBodyHigh))!=0);
@@ -1006,3 +1035,5 @@ bool RouteChatMouse(HWND window, UINT message, WPARAM wParam, LPARAM& position, 
 }
 
 } // namespace cg::ultrawide
+
+extern "C" int CgWideCelVulkan() { return cg::renderer::Active() == cg::renderer::Vulkan; }

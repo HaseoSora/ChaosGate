@@ -9,10 +9,10 @@
 namespace cg::ink {
 
 // Edits the text in the loaded client. Call before the client makes its shaders; later calls do nothing.
-void EditShader();
+void EditShader(bool vulkan = false);
 
 // Rewrites the present shader in place without changing its length. False leaves the text as it was.
-bool Rewrite(char* text, size_t size, std::string& why);
+bool Rewrite(char* text, size_t size, std::string& why, bool wide = false);
 
 // Finds the present shader in a block of memory. Null when it is missing or its end is not found.
 char* Find(char* data, size_t size, size_t& length);

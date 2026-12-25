@@ -4,7 +4,7 @@ public sealed partial class PluginContext
 {
     /// <summary>Asks for the overlay's cel shading, drawn shadows, scenery light and outlines from the next game start, or
     /// withdraws the request (API level 25). Disabling, updating or uninstalling withdraws it. Render thread only. True
-    /// when they will be on; false while Fragment Ultrawide is on, which they do not work with.</summary>
+    /// when they will be on; Fragment Ultrawide requires the compatible Vulkan overlay.</summary>
     public bool RequestCelShading(bool wanted) => PluginManager.RequestCelShading(Manifest.InternalName, wanted);
 }
 
@@ -19,11 +19,21 @@ internal static partial class PluginManager
     // Render thread, first frame: the overlay has already read overlay.ini for this start.
     private static void ReadCelShadingNow()
     {
-        try { _csNow = OverlayIni.CelShading(OverlayIniPath) && !OverlayIni.Ultrawide(OverlayIniPath); }
+        try { _csNow = OverlayIni.CelShading(OverlayIniPath) && (WideCelSupported || !OverlayIni.Ultrawide(OverlayIniPath)); }
         catch (Exception ex) { Host.Log("cel shading setting not read: " + ex.Message); }
     }
 
-    private static bool CelShadingNext => _csNext && !State.Ultrawide.Any(CountsForUltrawide);
+    [System.Runtime.InteropServices.DllImport("chaosgate_overlay.dll", ExactSpelling = true)]
+    private static extern int CgWideCelVulkan();
+
+    private static readonly Lazy<bool> WideCel = new(() =>
+    {
+        try { return CgWideCelVulkan() != 0; }
+        catch (EntryPointNotFoundException) { return false; }
+        catch (DllNotFoundException) { return false; }
+    });
+    private static bool WideCelSupported => WideCel.Value;
+    private static bool CelShadingNext => _csNext && (WideCelSupported || !State.Ultrawide.Any(CountsForUltrawide));
 
     // The request is stored in plugins.json and counts only while the plugin is installed, enabled and not stopped.
     public static bool RequestCelShading(string name, bool wanted)

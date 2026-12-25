@@ -183,7 +183,8 @@ VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShader
     bool sized = false;
     for (const VkPatch& p : list)
         sized |= p.size == ci->codeSize;
-    if (!sized)
+    const auto* ink = ultrawide::MatchInk(ci->pCode, ci->codeSize / sizeof(uint32_t));
+    if (!sized && !ink)
         return next(device, ci, alloc, out);
     const uint64_t hash = Fnv1a(ci->pCode, ci->codeSize);
 
@@ -192,7 +193,11 @@ VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShader
     std::vector<uint32_t> code;
     try {
         code.assign(ci->pCode, ci->pCode + ci->codeSize / sizeof(uint32_t));
-        n = ApplyAll(list, ci->codeSize, hash, code, applied, kMaxChain);
+        if (ink) {
+            if (ink->apply(code)) applied[n++] = ink;
+        } else {
+            n = ApplyAll(list, ci->codeSize, hash, code, applied, kMaxChain);
+        }
     } catch (...) {
         Log("shader patch: out of memory; original used");
         return next(device, ci, alloc, out);

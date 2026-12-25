@@ -89,7 +89,7 @@ void Shares(const Lights& l, float* share)
 
 } // namespace
 
-bool Rewrite(char* text, size_t size, std::string& why)
+bool Rewrite(char* text, size_t size, std::string& why, bool wide)
 {
     const std::string_view source(text, size);
     if (source.find("/*") != std::string_view::npos) {
@@ -104,6 +104,25 @@ bool Rewrite(char* text, size_t size, std::string& why)
     }
     out.replace(out.find(kColour), kColour.size(), kColourToon);
     out.insert(out.find(kFragment), kToon);
+    if (wide) {
+        constexpr std::string_view pos = "o.pos = v.clip;";
+        constexpr std::string_view fs = "fn fs(i: VOut) -> FOut {";
+        if (Count(out, pos) != 1 || Count(out, fs) != 1) { why = "scene inputs changed"; return false; }
+        out.insert(out.find(pos) + pos.size(), R"(
+let x = v.clip.x;
+let y = v.clip.y;
+let chat = v.clip.w == 1.0 && all(v.uv == vec2<f32>(0.001953125)) && v.params == 0u &&
+    x > -1.0001 && x < -0.490013 && y > -0.630013 && y < -0.222013 &&
+    (y > -0.6301 || x < -0.94 || x > -0.565013);
+o.pos.x = x * 1.000017 + select(0.0, 0.000017, chat);)");
+        out.replace(out.find(fs), fs.size(), R"(fn fs(input_v: VOut) -> FOut {
+var i = input_v;
+let d = textureDimensions(tex);
+let n = d.x / 512u;
+let scene = n >= 1u && n <= 16u && d.x == n * 512u && d.y == n * 448u;
+i.uv.x = select(i.uv.x, i.uv.x * 1.000019 + 0.000019, scene);
+i.screen_uv.x = select(i.screen_uv.x, i.screen_uv.x * 1.000019 + 0.000019, scene);)");
+    }
     if (out.size() > size) {
         why = "no room (" + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes)";
         return false;
@@ -776,7 +795,7 @@ std::atomic<int> g_state{kNotAsked};
 
 } // namespace
 
-void Install()
+void Install(bool vulkan)
 {
     static std::atomic<bool> done{false};
     if (done.exchange(true))
@@ -785,7 +804,7 @@ void Install()
     if (GetPrivateProfileIntW(L"celshading", L"enabled", 0, ini.c_str()) != 1)
         return;
     // Ultrawide's world patch matches the hash of the untouched shader.
-    if (ultrawide::Enabled()) {
+    if (!vulkan && ultrawide::Enabled()) {
         Log("toon: off, Fragment Ultrawide is on");
         g_state = kUltrawide;
         return;
@@ -808,7 +827,7 @@ void Install()
         return;
     }
     std::string copy(text, length), why;
-    if (!Rewrite(copy.data(), length, why) || !Hook(uint64_t(image), why)) {
+    if (!Rewrite(copy.data(), length, why, vulkan && ultrawide::Enabled()) || !Hook(uint64_t(image), why)) {
         Log("toon: off, %s", why.c_str());
         g_state = kNoMatch;
         return;
