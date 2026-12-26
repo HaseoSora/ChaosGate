@@ -34,8 +34,9 @@ constexpr std::string_view kColour = "let vc = i.colour;";
 constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
 constexpr size_t kMaxText = 0x4000;
 
-// Params bit 25 is free in the client. Marked vertices carry the light angle in colour.r, the view angle in colour.g, the
-// lit colour in region, and the style in pattern_blend, which the client reads only when z > 0. z < 0 is an outline.
+// The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
+// angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
+// reads only when z > 0. z < 0 is an outline.
 constexpr uint32_t kMarked = 1u << 25;
 constexpr std::string_view kToon = R"(fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
@@ -43,7 +44,7 @@ let k = i.colour.r;
 let e = abs(i.colour.g);
 let w = fwidth(k) + 0.005;
 let v = fwidth(e) + 0.01;
-if ((i.params & (1u << 25u)) == 0u) { return i.colour; }
+if ((i.params & 0x2800000u) != 0x2000000u) { return i.colour; }
 let c = unpack4x8unorm(i.region);
 let s = i.pattern_blend;
 if (s.z < 0.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
