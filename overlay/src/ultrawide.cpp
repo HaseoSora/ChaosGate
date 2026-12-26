@@ -329,22 +329,9 @@ constexpr size_t kBound = 3;
 struct FillBounds {float right,bottom,top;};
 FillBounds ChatBounds(const std::string& xml)
 {
-    // Vertex position tests run independently for all four corners. The font
-    // changes the box width and row height even with chat scale held constant.
-    auto read=[&](const char* tag,float fallback,float limit) {
-        float v=std::atof(Tag(xml,tag).c_str());
-        return v>0 && v<=limit?v:fallback;
-    };
-    float font=read("chat_log_font_size",7,48);
-    float scale=read("chat_log_scale",.95127887f,3);
-    float rows=read("chat_log_visible_lines",8,64);
-    float size=std::max(1.f,font*scale/(7.f*.95127887f));
-    float height=std::max(1.f,size*(rows+1.f)/9.f);
-    // Keep the stock UV, solid-fill and layer tests. Include the input strip
-    // and allow for the vertical offset when the input line is hidden.
-    return {std::min(.65f,-1.f+.51f*size),
-            std::max(-.96f,-.63f-.16f*(size-1.f)),
-            std::min(.8f,-.222f+.245f*(height-1.f))};
+    // Settings may change after pipeline compilation. Cover the full chat
+    // surface, including the input row, independent of the startup XML.
+    return {.65f,-.9999f,.525f};
 }
 
 // World vertex shader: Position.x * k, and stock chat fill quads moved left by (1 - k) in clip space.
@@ -374,12 +361,15 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
     Put(out, constants);
     Put(out, declarations);
     // Below the original chat window, the status portrait shares the solid
-    // fill UV. Accept only the outer edges of the large chat body there.
+    // fill UV. Allow for rounding of both bottom corners across HUD scales.
     constexpr uint32_t first = chatBackdropBound;
     const uint32_t guards[] = {
-        0x4002b, 3, first, Bits(-.6301f),
-        0x4002b, 3, first+1, Bits(-.94f),
-        0x4002b, 3, first+2, Bits(box.right-.075f),
+        0x4002b, 3, first, Bits(-.650f),
+        0x4002b, 3, first+1, Bits(-.4739f),
+        0x4002b, 3, first+2, Bits(-.663f),
+        0x4002b, 3, first+9, Bits(-.464f),
+        0x4002b, 3, first+10, Bits(-.0635f),
+        0x4002b, 3, first+11, Bits(-.0535f),
     };
     Put(out, guards);
     Put(out, code, functionStart, positionStore);
@@ -391,17 +381,23 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
     const uint32_t predicate[] = {
         0x500ba, 0x65, first+3, 0x6f, first,
         0x500b8, 0x65, first+4, 0x6e, first+1,
-        0x500ba, 0x65, first+5, 0x6e, first+2,
+        0x500b8, 0x65, first+5, 0x6f, first+2,
         0x500a6, 0x65, first+6, first+4, first+5,
         0x500a6, 0x65, first+7, first+3, first+6,
-        0x500a7, 0x65, first+8, 0x81, first+7,
+        0x500ba, 0x65, first+12, 0x6e, first+9,
+        0x500b8, 0x65, first+13, 0x6e, first+10,
+        0x500ba, 0x65, first+14, 0x6e, first+11,
+        0x500a7, 0x65, first+15, first+12, first+13,
+        0x500a6, 0x65, first+16, first+15, first+14,
+        0x500a6, 0x65, first+17, first+16, first+7,
+        0x500a7, 0x65, first+8, 0x81, first+17,
     };
     Put(out,predicate);
     const auto tail=out.size();
     out.insert(out.end(),chatBackdropPosition+at,std::end(chatBackdropPosition));
     out[tail+3]=first+8;
     Put(out, code, positionStore + 3, words);
-    out[kBound] = first+9;
+    out[kBound] = first+18;
     code.swap(out);
     return true;
 }
@@ -636,11 +632,11 @@ ChatClip AdaptiveChat(int l,int y,int r,int end) {
     auto known=ClassifyChatClip(l,y,r-l,end-y);
     if(known.matched) return known;
     const int w=r-l, h=end-y;
-    if(l<0 || r>2700 || y<480 || end>3520 || w<=0 || h<=0) return {};
-    if(l<=32 && w>=320 && h>=152 && end>=1976 && w>=h*.65)
+    if(l<0 || r>4096 || y<0 || end>3584 || w<=0 || h<=0) return {};
+    if(l<=32 && w>=240 && h>=64 && end>=1976 && end<3520 && w<=3376)
         return {true,kBodyLow};
     // Short tab, channel and dropdown clips on the left.
-    if(y>=960 && h>=24 && h<=224 && w>=16 && w<=560 &&
+    if(y>=832 && h>=16 && h<=320 && w>=16 && w<=820 &&
        ((l<=32 && w>=h*.9 && w<=h*3.3) || (l>32 && w>=h*1.35 && w<=h*2.95 && l<=2200)))
         return {true,1u};
     return {};

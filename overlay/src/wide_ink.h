@@ -40,7 +40,7 @@ struct WideInk {
     }
 
     void Set(std::vector<uint32_t>& code, float k, float offset, float right, float bottom, float top) const {
-        const float values[] = {k, k-1, right, bottom, top, right-.075f, k, (1-k)/2, k, offset};
+        const float values[] = {k, k-1, right, bottom, top, -.663f, k, (1-k)/2, k, offset};
         for (unsigned j = 0; j < 10; ++j)
             if (slots[j]) code[slots[j]] = std::bit_cast<uint32_t>(values[j]);
     }
