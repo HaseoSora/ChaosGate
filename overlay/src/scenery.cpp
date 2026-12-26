@@ -513,6 +513,7 @@ int SunOf(const uint8_t* normals, size_t count)
 }
 
 bool On() { return g_on.load(std::memory_order_relaxed); }
+float Flames() { return g_tables[g_table.load(std::memory_order_acquire)].flames; }
 
 void FieldLoaded()
 {
@@ -647,8 +648,7 @@ bool Stale(const float* clip)
         return false;
     if (Changed(tick))
         return true;
-    const float strength = g_tables[g_table.load(std::memory_order_acquire)].flames;
-    if (!(strength > 0.0f) || place::Now().age < 0)
+    if (!(Flames() > 0.0f) || place::Now().age < 0)
         return false;
     thread_local area::Lamps lamps{};
     thread_local double read = -10.0;

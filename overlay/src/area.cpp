@@ -1,6 +1,7 @@
 #include "area.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -29,6 +30,17 @@ struct Flame {
 Flame g_flames[24];
 double g_moved = 0.0;
 uint32_t g_set = 0;
+
+Glow g_glows[16];
+std::atomic<double> g_glowing{0.0};  // when the last one is out
+
+float PowerOf(const Glow& g, double now)
+{
+    const float t = float(now - g.start);
+    if (!(t > 0.0f) || !(t < g.rise + g.hold + g.fade))
+        return 0.0f;
+    return std::min({1.0f, t / g.rise, (g.rise + g.hold + g.fade - t) / g.fade});
+}
 
 bool Same(const float* a, const float* b, float most)
 {
@@ -135,6 +147,9 @@ void Seen(const inklog::SceneLight* lights, size_t count, const float* ambient, 
             mine = spare;
             *mine = {};
             mine->used = true;
+            if (inklog::On())
+                inklog::Line("flame lit: colour %.2f %.2f %.2f, strength %.2f, near %.0f, range %.0f, at %.0f %.0f %.0f", l.colour[0], l.colour[1],
+                             l.colour[2], l.intensity, l.nearest, l.range, l.at[0], l.at[1], l.at[2]);
         }
         std::memcpy(mine->at, l.at, sizeof mine->at);
         std::memcpy(mine->colour, l.colour, sizeof mine->colour);
@@ -153,25 +168,62 @@ bool Main(Light& light)
     return g_has;
 }
 
+void Add(const Glow& glow)
+{
+    std::lock_guard<std::mutex> lk(g_lock);
+    const auto end = [](const Glow& g) { return g.start + g.rise + g.hold + g.fade; };
+    *std::min_element(std::begin(g_glows), std::end(g_glows), [&](const Glow& a, const Glow& b) { return end(a) < end(b); }) = glow;
+    g_glowing.store(std::max(g_glowing.load(std::memory_order_relaxed), end(glow)), std::memory_order_relaxed);
+}
+
+int Glows(double now, float strength, inklog::SceneLight* out, int most)
+{
+    if (now > g_glowing.load(std::memory_order_relaxed))
+        return 0;
+    std::lock_guard<std::mutex> lk(g_lock);
+    int n = 0;
+    for (const Glow& g : g_glows) {
+        const float power = PowerOf(g, now) * strength;
+        if (n == most || !(power > 0.01f))
+            continue;
+        inklog::SceneLight& l = out[n++];
+        l = {};
+        std::memcpy(l.at, g.at, sizeof l.at);
+        std::memcpy(l.colour, g.colour, sizeof l.colour);
+        l.intensity = power;
+        l.range = g.range;
+        l.kind = 4;
+        l.priority = 1;
+    }
+    return n;
+}
+
 Lamps Flames(double now)
 {
     std::lock_guard<std::mutex> lk(g_lock);
     Move(now);
-    const Flame* order[std::size(g_flames)];
+    struct Burning {
+        const float *at, *colour;
+        float power, nearest, range;
+    };
+    Burning all[std::size(g_flames) + std::size(g_glows)];
     int n = 0;
     for (const Flame& f : g_flames)
         if (f.used && f.power > 0.01f)
-            order[n++] = &f;
+            all[n++] = {f.at, f.colour, f.power, f.nearest, f.range};
+    if (now <= g_glowing.load(std::memory_order_relaxed))
+        for (const Glow& g : g_glows)
+            if (const float power = PowerOf(g, now); power > 0.01f)
+                all[n++] = {g.at, g.colour, power, 0.0f, g.range};
     Lamps out{};
     out.count = std::min(n, int(std::size(out.lamp)));
-    std::partial_sort(order, order + out.count, order + n, [](const Flame* a, const Flame* b) { return a->power > b->power; });
+    std::partial_sort(all, all + out.count, all + n, [](const Burning& a, const Burning& b) { return a.power > b.power; });
     for (int i = 0; i < out.count; i++) {
-        const Flame& f = *order[i];
-        std::memcpy(out.lamp[i].at, f.at, sizeof f.at);
+        std::memcpy(out.lamp[i].at, all[i].at, sizeof out.lamp[i].at);
         for (int c = 0; c < 3; c++)
-            out.lamp[i].colour[c] = f.colour[c] * f.power;
-        out.lamp[i].nearest = f.nearest;
-        out.lamp[i].range = f.range;
+            out.lamp[i].colour[c] = all[i].colour[c] * all[i].power;
+        out.lamp[i].nearest = all[i].nearest;
+        out.lamp[i].range = all[i].range;
     }
     return out;
 }

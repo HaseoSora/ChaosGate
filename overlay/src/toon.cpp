@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "ink.h"
+#include "spell.h"
 #include "steady.h"
 
 #ifndef CG_INK_STANDALONE
@@ -505,14 +506,25 @@ void* LookAt(float* view, const float* eye, const float* target)
 
 void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag)
 {
-    void* r = g_build(out, set, matrix, flag);
     const bool cel = g_on.load(std::memory_order_relaxed), map = scenery::On();
     if (!(cel || map || shadow::On()) || set->tag == -1 || !set->count)
-        return r;
+        return g_build(out, set, matrix, flag);
     LARGE_INTEGER now, hz;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&hz);
     const double seconds = double(now.QuadPart) / double(hz.QuadPart);
+    LightSet more;
+    const LightSet* given = set;
+    inklog::SceneLight lights[32];
+    if (map && set->count <= 24)
+        if (const int glows = area::Glows(seconds, scenery::Flames(), lights + set->count, 8)) {
+            std::memcpy(static_cast<void*>(lights), set->lights, set->count * sizeof *lights);
+            more = *set;
+            more.lights = lights;
+            more.count += glows;
+            given = &more;
+        }
+    void* r = g_build(out, given, matrix, flag);
     if (map || shadow::On())
         area::Seen(set->lights, set->count, set->ambient, seconds);
     if (cel)
@@ -883,6 +895,7 @@ void Install(bool vulkan)
     g_state = kReady;
     scenery::SetReady();
     shadow::Install(uint64_t(image));
+    spell::Install(uint64_t(image));
 }
 
 #endif
