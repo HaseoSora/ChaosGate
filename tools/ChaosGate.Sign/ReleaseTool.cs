@@ -217,7 +217,8 @@ internal static class ReleaseTool
         Merge(updates, entry);
         updates.Plugins.RemoveAll(p => SignedLists.UpdateRefusal(Find(main, p.InternalName), p) != null || SignedLists.RevokedBy(main.List, p.InternalName, p.Version) != null);
         updates.List ??= new ListHeader { Track = SignedLists.Updates };
-        updates.List.Serial++;
+        // Time based, so a list that has to start over is still newer than the one players have seen.
+        updates.List.Serial = Math.Max(updates.List.Serial + 1, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         updates.List.Generated = SignedLists.Now();
         SignedLists.SignList(updates, seed);
     }

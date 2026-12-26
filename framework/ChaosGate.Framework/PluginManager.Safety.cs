@@ -125,9 +125,19 @@ internal static partial class PluginManager
     private static List<string>? Released(string name)
     {
         var main = SignedLists.ReleasedIn(Lists.Repo, name);
-        if (main != null && SignedLists.ReleasedIn(UpdatesLists.Repo, name) is { } more)
-            main.AddRange(more);
+        if (main != null && ListedUpdate(name) is { } u)
+        {
+            main.Add(u.Version);
+            main.AddRange((u.History ?? new List<PluginHistory>()).Select(h => h.Version));
+        }
         return main;
+    }
+
+    // The updates list says nothing about a plugin it may not update.
+    private static SignedPlugin? ListedUpdate(string name)
+    {
+        static SignedPlugin? In(PluginRepo? repo, string n) => repo?.Plugins.FirstOrDefault(p => p.InternalName.Equals(n, StringComparison.OrdinalIgnoreCase));
+        return In(UpdatesLists.Repo, name) is { } u && SignedLists.UpdateRefusal(In(Lists.Repo, name), u) == null ? u : null;
     }
 
     public static bool ForThisGame(PluginManifest m)
@@ -230,7 +240,7 @@ internal static partial class PluginManager
         var memo = CheckMemo();
         if (memo && ListedMemo.TryGetValue(m, out var hit))
             return hit;
-        hit = Find(Lists.Repo) ?? Find(UpdatesLists.Repo) ?? Find(TestingLists.Repo);
+        hit = Find(Lists.Repo) ?? (ListedUpdate(m.InternalName) is { } u && u.Version == m.Version ? u : null) ?? Find(TestingLists.Repo);
         if (memo)
             ListedMemo[m] = hit;
         return hit;

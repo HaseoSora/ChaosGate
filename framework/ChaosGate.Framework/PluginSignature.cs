@@ -334,6 +334,8 @@ internal static partial class PluginSignature
                 return Fail(dest, "unpacked files do not match the signed file list");
             if (CheckManifest(dest, p) is { } wrong)
                 return Fail(dest, wrong);
+            if (p.Track == SignedLists.Updates && ManifestName(dest) != p.Name)
+                return Fail(dest, "plugin.json has another name than the list");
             return null;
         }
         catch (Exception ex)
