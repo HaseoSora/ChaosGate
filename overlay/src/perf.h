@@ -79,7 +79,7 @@ inline Timer hashCopy, hashFnv;
 inline std::atomic<uint64_t> prefixRejects{0};
 
 // Post filter (post_vk.cpp): GPU times in ns from timestamps, read back a few frames later.
-inline Timer postCopyNs, postFilterNs, postTotalNs;
+inline Timer postCopyNs, postFilterNs, postTotalNs, glowNs;
 // Inside submit: the wait for the overlay's own frame slot, the preset's whole record and librashader's frame call.
 inline Timer submitWait, presetRecord, chainFrame;
 // GetTickCount64 of the first present, set once by MinuteTick.

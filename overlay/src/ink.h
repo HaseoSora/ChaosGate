@@ -11,6 +11,9 @@ namespace cg::ink {
 // Edits the text in the loaded client. Call before the client makes its shaders; later calls do nothing.
 void EditShader(bool vulkan = false);
 
+// The present shader can leave 1 in the frame's alpha on the scene and 0 on the HUD.
+bool Marks();
+
 // Rewrites the present shader in place without changing its length. False leaves the text as it was.
 bool Rewrite(char* text, size_t size, std::string& why, bool wide = false);
 

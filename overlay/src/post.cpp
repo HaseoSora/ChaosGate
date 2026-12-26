@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "crt.h"
+#include "ink.h"
 #include "log.h"
 #include "post_preset.h"
 #include "ultrawide.h"
@@ -31,6 +32,8 @@ uint32_t g_loggedKind = 0xFFFFFFFF;
 uint32_t g_loggedOverlay = 0;
 ULONGLONG g_loggedAt = 0;
 char g_why[96] = "";
+std::atomic<float> g_glowStrength{0.0f};
+GlowPlan g_glow;
 
 float Clamp(float v, float lo, float hi, float def) { return std::isfinite(v) ? std::clamp(v, lo, hi) : def; }
 
@@ -108,7 +111,45 @@ void TestSteps()
 }
 #endif
 
+// Only the client's own present shader marks the HUD, so the game's CRT filter turns the glow off.
+void BuildGlow(const FrameFacts& f)
+{
+    g_glow.active = false;
+    const float strength = g_glowStrength.load(std::memory_order_relaxed);
+    if (strength <= 0.0f || !ink::Marks() || !g_gameRead || g_gameOn || g_failed || g_unsupported || f.width == 0 || f.height == 0)
+        return;
+    float x, y, w, h, k = 1;
+    double hudOffset = 0;
+    const bool wide = ultrawide::HudGeometry(f.dx12 ? ultrawide::Dx : ultrawide::Vk, k, hudOffset);
+    crt::Picture(wide ? 2 : g_aspect, (float)f.width, (float)f.height, &x, &y, &w, &h);
+    g_glow.px = std::clamp(std::round(x), 0.0f, (float)f.width);
+    g_glow.py = std::clamp(std::round(y), 0.0f, (float)f.height);
+    g_glow.pw = std::min(std::round(x + w), (float)f.width) - g_glow.px;
+    g_glow.ph = std::min(std::round(y + h), (float)f.height) - g_glow.py;
+    if (g_glow.pw < 64.0f || g_glow.ph < 64.0f)
+        return;
+    g_glow.w = ((uint32_t)g_glow.pw + 7) / 8;
+    g_glow.h = ((uint32_t)g_glow.ph + 7) / 8;
+    g_glow.srgb = f.srgb;
+    g_glow.strength = strength;
+    g_glow.active = true;
+}
+
 } // namespace
+
+void SetGlow(float strength) { g_glowStrength = Clamp(strength, 0.0f, 1.0f, 0.0f); }
+
+const GlowPlan& Glow() { return g_glow; }
+
+Plan GlowPlan::Picture() const
+{
+    Plan p;
+    p.px = p.sx = px;
+    p.py = p.sy = py;
+    p.pw = p.sw = pw;
+    p.ph = p.sh = ph;
+    return p;
+}
 
 void Set(const Params& in, const char* presetPath, const char* library, const char* params)
 {
@@ -156,6 +197,7 @@ void Build(const FrameFacts& f)
 #ifdef CG_TEST
     TestSteps();
 #endif
+    BuildGlow(f);
     // Never both filters at once: the overlay's filter stays off until the game's setting has been read.
     if (g_req.kind == kOff)
         g_status = kStatusOff;
@@ -259,9 +301,27 @@ void Fill(Constants& p, const Plan& plan, uint32_t width, uint32_t height)
     p.warp[1] = 0.75f * q.curvature;
 }
 
+void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, float dx, float dy)
+{
+    p = {};
+    p.picture[0] = plan.px;
+    p.picture[1] = plan.py;
+    p.picture[2] = plan.pw;
+    p.picture[3] = plan.ph;
+    p.source[0] = (float)plan.w;
+    p.source[1] = (float)plan.h;
+    p.source[2] = dx;
+    p.source[3] = dy;
+    p.grid[0] = std::clamp(0.026f * (float)plan.h, 0.5f, 16.0f);
+    p.grid[2] = 1.0f / (float)width;
+    p.grid[3] = 1.0f / (float)height;
+    p.look[0] = 14.0f * plan.strength;
+    p.look[3] = plan.srgb ? 1.0f : 0.0f;
+}
+
 void BackendFailed(const char* why)
 {
-    g_plan.active = false;
+    g_plan.active = g_glow.active = false;
     if (g_failed || g_unsupported)
         return;
     g_failed = true;
@@ -271,7 +331,7 @@ void BackendFailed(const char* why)
 
 void BackendUnsupported(const char* why)
 {
-    g_plan.active = false;
+    g_plan.active = g_glow.active = false;
     if (g_failed || g_unsupported)
         return;
     g_unsupported = true;
@@ -331,3 +391,12 @@ void LottesTone(float thin, float mask, float out[4])
 }
 
 } // namespace cg::post
+
+// Inkwell's soft glow in percent. Returns 0 when the present shader does not mark the HUD this session.
+extern "C" __declspec(dllexport) int CgGlow(int percent)
+{
+    if (!cg::ink::Marks())
+        return 0;
+    cg::post::SetGlow((float)percent / 100.0f);
+    return 1;
+}
