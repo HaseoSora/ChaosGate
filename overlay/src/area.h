@@ -28,10 +28,12 @@ struct Lamps {
 Lamps Flames(double seconds);
 
 // A light that comes and goes by itself: from start on it rises, holds and fades, in seconds.
+enum class Burn : uint8_t { kEven, kFlame, kFlash, kRipple };
 struct Glow {
     float at[3], colour[3], range;
     double start;
     float rise, hold, fade;
+    Burn burn;
 };
 void Add(const Glow& glow);
 // The glows burning now as lights for a character. Returns how many.

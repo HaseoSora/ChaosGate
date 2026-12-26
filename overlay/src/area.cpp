@@ -34,12 +34,26 @@ uint32_t g_set = 0;
 Glow g_glows[16];
 std::atomic<double> g_glowing{0.0};  // when the last one is out
 
+// Waves that never line up, so it does not look like a loop. Lightning strikes at most three times a second.
+float Beat(Burn burn, float t)
+{
+    if (burn == Burn::kFlame)
+        return 0.86f + 0.09f * std::sin(t * 23.0f) + 0.05f * std::sin(t * 41.0f + 1.0f);
+    if (burn == Burn::kRipple)
+        return 0.90f + 0.10f * std::sin(t * 7.0f);
+    if (burn == Burn::kFlash) {
+        const float beat = t * 2.6f + 0.25f * std::sin(t * 3.7f), since = beat - std::floor(beat);
+        return 0.50f + 0.60f * std::exp(-5.0f * since);
+    }
+    return 1.0f;
+}
+
 float PowerOf(const Glow& g, double now)
 {
     const float t = float(now - g.start);
     if (!(t > 0.0f) || !(t < g.rise + g.hold + g.fade))
         return 0.0f;
-    return std::min({1.0f, t / g.rise, (g.rise + g.hold + g.fade - t) / g.fade});
+    return std::min({1.0f, t / g.rise, (g.rise + g.hold + g.fade - t) / g.fade}) * Beat(g.burn, t);
 }
 
 bool Same(const float* a, const float* b, float most)
