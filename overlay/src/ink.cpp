@@ -21,24 +21,60 @@ constexpr std::string_view kEffects = "struct PresentationEffects { base: vec4<f
 constexpr std::string_view kLast = "fn fs_overlay_plain(";
 constexpr std::string_view kEnhanced = "fn enhanced(uv: vec2<f32>) -> vec3<f32> {";
 constexpr std::string_view kShade = "* ambient_visibility(uv);";
-constexpr std::string_view kShadeInk = "* ambient_visibility(uv) * ink(uv);";
+constexpr std::string_view kShadeInk = "* ambient_visibility(uv) * ink(uv);\nc = glow(uv, c);";
 constexpr size_t kMaxText = 0x4000;
 
 // Stored Z is linear across a flat surface on screen, so its second difference is 0 on floors and walls at any angle.
 // It is positive on the nearer side of a silhouette: the line sits on the object and is a darker shade of it.
 // The two samples of a pair must be the same whole number of texels away, or the slope of the floor shows up.
 // crt.w: bits 0-6 strength in percent, 7-11 width in quarter pixels, 12-16 threshold, 17-21 distance fade (31 = none).
-constexpr std::string_view kInk = R"(fn ink_z(p: vec2<i32>) -> f32 {
+// From 2^22 on it is (2^22 + those bits) * 2^glow, with the glow from 0 to 31.
+// The glow reads 32 points a pixel, 128 for each 2 x 2 pixels, on a spiral that is closest in the middle.
+// Bright surroundings hold it back, so a lamp in a dark room glows and a desert at noon does not.
+// scene_mark in toon.cpp clears the lowest bit of alpha where the HUD is drawn; it gets no line and no glow.
+constexpr std::string_view kInk = R"(fn ink_bits() -> vec2<u32> {
+let b = bitcast<u32>(effects.crt.w);
+if (b < 0x4A800000u) { return vec2<u32>(u32(effects.crt.w), 0u); }
+return vec2<u32>((b & 0x7FFFFFu) >> 1u, (b >> 23u) - 149u);
+}
+fn scene_at(p: vec2<i32>) -> vec4<f32> {
+let c = textureLoad(src, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(src)) - vec2<i32>(1)), 0);
+return vec4<f32>(c.rgb, f32(u32(c.a * 255.0 + 0.5) & 1u));
+}
+fn glow(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+let much = ink_bits().y;
+if (much == 0u) { return c; }
+let dims = vec2<f32>(textureDimensions(src));
+let at = (uv - crtc.offset.xy) * dims;
+let q = vec2<u32>(floor(uv * crtc.viewport.zw + crtc.viewport.xy)) & vec2<u32>(1u);
+let turn = f32(q.x + 2u * q.y);
+let reach = 0.085 * dims.y * vec2<f32>(dims.x / dims.y * crtc.viewport.w / crtc.viewport.z, 1.0);
+var way = vec2<f32>(cos(turn * 2.3999632), sin(turn * 2.3999632));
+var sum = vec4<f32>(0.0);
+for (var i = 0; i < 32; i++) {
+let r = pow((f32(i * 4) + turn + 0.5) / 128.0, 0.75);
+let s = scene_at(vec2<i32>(at + way * r * reach));
+let near = (1.0 - r * r) * (1.0 - r * r);
+sum += near * vec4<f32>(s.rgb * s.a * smoothstep(0.6, 1.0, max(s.r, max(s.g, s.b))), luminance(mix(c, s.rgb, s.a)));
+way = vec2<f32>(way.y * 0.174182 - way.x * 0.984713, way.x * -0.174182 - way.y * 0.984713);
+}
+let side = vec2<f32>(0.5) - vec2<f32>(q);
+sum += dpdxFine(sum) * side.x;
+sum += dpdyFine(sum) * side.y;
+let light = min(sum.rgb * f32(much) / 70.0 * (1.0 - smoothstep(2.0, 6.0, sum.a)), vec3<f32>(1.0));
+return select(c, vec3<f32>(1.0) - (vec3<f32>(1.0) - c) * (vec3<f32>(1.0) - light), scene_at(vec2<i32>(at)).a > 0.0);
+}
+fn ink_z(p: vec2<i32>) -> f32 {
 let hi = vec2<i32>(textureDimensions(scene_depth)) - vec2<i32>(1);
 return textureLoad(scene_depth, clamp(p, vec2<i32>(0), hi), 0).r;
 }
 fn ink(uv: vec2<f32>) -> f32 {
-if (effects.crt.w < 1.0) { return 1.0; }
-let v = u32(effects.crt.w);
+let v = ink_bits().x;
+if (v == 0u) { return 1.0; }
 let dims = vec2<f32>(textureDimensions(scene_depth));
 let p = vec2<i32>(floor((uv - crtc.offset.xy) * dims));
 let z = ink_z(p);
-if (z <= 0.0) { return 1.0; }
+if (z <= 0.0 || scene_at(vec2<i32>((uv - crtc.offset.xy) * vec2<f32>(textureDimensions(src)))).a == 0.0) { return 1.0; }
 let reach = f32((v >> 7u) & 31u) * 0.25 * dims / crtc.viewport.zw;
 let low = 0.01 * f32(((v >> 12u) & 31u) + 1u);
 let dirs = array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1), vec2<i32>(1, -1));
@@ -89,6 +125,30 @@ std::string Compact(std::string_view text)
     return out;
 }
 
+std::string Squeeze(std::string_view text)
+{
+    const auto word = [](char c) { return c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    const auto sign = [](char c) { return std::string_view("+-*/%<>=&|!").find(c) != std::string_view::npos; };
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); i++) {
+        if (text[i] != ' ' && text[i] != '\n') {
+            out.push_back(text[i]);
+            continue;
+        }
+        if (out.empty() || i + 1 == text.size())
+            continue;
+        const char before = out.back(), after = text[i + 1];
+        if ((word(before) && word(after)) || (sign(before) && sign(after)))
+            out.push_back(text[i]);
+    }
+    // WGSL's own short names.
+    for (const char* name : {"vec2<f32>", "vec3<f32>", "vec4<f32>", "vec2<i32>", "vec2<u32>"})
+        for (size_t at = out.find(name); at != std::string::npos; at = out.find(name, at + 5))
+            out.replace(at, 9, std::string(name, 4) + name[5]);
+    return out;
+}
+
 bool Rewrite(char* text, size_t size, std::string& why, bool wide)
 {
     const std::string_view source(text, size);
@@ -98,7 +158,7 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
     }
     std::string out = Compact(source);
     if (Count(out, kDepth) != 1 || Count(out, kEffects) != 1 || Count(out, kEnhanced) != 1 || Count(out, kShade) != 1 ||
-        Count(out, "effects.crt.w") != 0 || Count(out, "ink") != 0) {
+        Count(out, "effects.crt.w") != 0 || Count(out, "ink") != 0 || Count(out, "glow(") != 0) {
         why = "the shader changed";
         return false;
     }
@@ -110,6 +170,7 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
         out.replace(out.find(at), at.size(),
             "vec2<f32>(position.x * 1.000013 + 0.000013, position.y) - crtc.viewport.xy");
     }
+    out = Squeeze(out);
     if (out.size() > size) {
         why = "no room (" + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes)";
         return false;

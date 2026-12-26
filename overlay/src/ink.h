@@ -20,6 +20,9 @@ char* Find(char* data, size_t size, size_t& length);
 // Drops // comments and leading blanks, which makes the room an edit needs. WGSL has no string literals.
 std::string Compact(std::string_view text);
 
+// Drops the blanks and line ends WGSL does not need and shortens its type names. For compacted text.
+std::string Squeeze(std::string_view text);
+
 // The client's .rdata, where its shader texts are.
 bool ReadOnlyData(char*& data, size_t& size, char*& image);
 
