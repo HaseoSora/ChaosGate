@@ -215,15 +215,20 @@ Lamps Flames(double now)
         for (const Glow& g : g_glows)
             if (const float power = PowerOf(g, now); power > 0.01f)
                 all[n++] = {g.at, g.colour, power, 0.0f, g.range};
+    std::sort(all, all + n, [](const Burning& a, const Burning& b) { return a.power > b.power; });
     Lamps out{};
-    out.count = std::min(n, int(std::size(out.lamp)));
-    std::partial_sort(all, all + out.count, all + n, [](const Burning& a, const Burning& b) { return a.power > b.power; });
-    for (int i = 0; i < out.count; i++) {
-        std::memcpy(out.lamp[i].at, all[i].at, sizeof out.lamp[i].at);
+    for (int i = 0; i < n && out.count < int(std::size(out.lamp)); i++) {
+        const Burning& b = all[i];
+        // The spirit of a spring has two strong lights in one place, which would flood the room.
+        const bool twin = std::any_of(all, all + i, [&](const Burning& a) { return Same(a.at, b.at, 150.0f) && Same(a.colour, b.colour, 0.02f); });
+        if (twin)
+            continue;
+        Lamp& lamp = out.lamp[out.count++];
+        std::memcpy(lamp.at, b.at, sizeof lamp.at);
         for (int c = 0; c < 3; c++)
-            out.lamp[i].colour[c] = all[i].colour[c] * all[i].power;
-        out.lamp[i].nearest = all[i].nearest;
-        out.lamp[i].range = all[i].range;
+            lamp.colour[c] = b.colour[c] * std::min(b.power, 1.0f);
+        lamp.nearest = b.nearest;
+        lamp.range = b.range;
     }
     return out;
 }
