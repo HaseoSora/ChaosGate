@@ -350,7 +350,10 @@ void Shade(const Table& t, const Rays& r, const float* normals, float* colour, s
     // Flat ground is the middle: brightening it would burn out snow and sand.
     const float more = 0.16f * t.direction / (1.0f - r.level), less = 0.50f * t.direction / (1.0f + r.level);
     for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
-        const int light = int(std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f));
+        const float top = std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f);
+        const int light = int(top);
+        // Paint with a colour of its own is the glow of a lamp and keeps it.
+        const float plain = 1.0f - 0.85f * Smooth(0.10f, 0.45f, (top - std::min({colour[0], colour[1], colour[2]})) / std::max(top, 1.0f));
         const float n = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2];
         const float s = std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
         const bool turned = n >= 0.25f;
@@ -362,7 +365,7 @@ void Shade(const Table& t, const Rays& r, const float* normals, float* colour, s
             up *= 1.0f + (s - r.level) * (s > r.level ? more : less);
         up *= 1.0f + t.glow * (1.0f - lit);
         for (int c = 0; c < 3; c++)
-            colour[c] = std::min(colour[c] * up * (t.cold[c] + (t.warm[c] - t.cold[c]) * lit), 255.0f);
+            colour[c] = std::min(colour[c] * up * (1.0f + (t.cold[c] + (t.warm[c] - t.cold[c]) * lit - 1.0f) * plain), 255.0f);
     }
 }
 
