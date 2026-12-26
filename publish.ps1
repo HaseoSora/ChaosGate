@@ -3,6 +3,7 @@
 # -Package makes a clean public build in a temp folder and zips it next to -Out, with only the $Shared plugins (none by default).
 # -Release -Plugins A,B builds those plugins public, signs them and updates pluginmaster.json in -ReleaseOut (-SeedList: start from this list when none is published yet). A version that is in the
 # published testing list is promoted as tested (same zip). With -Testing it updates pluginmaster-testing.json in -TestingOut instead.
+# With -Prebuilt <folder> it takes <folder>\<plugin> as built instead of building plugins\<plugin>.
 # -ReleaseApp -Notes "..." builds the package, signs it and writes ChaosGate-<version>.zip and chaosgate-release.json to -AppReleaseOut.
 # With -Beta it makes a test version for the rolling beta release in -BetaOut.
 # -Revoke Name -UpTo 1.2.3|all -Reason "..." (or -Unrevoke Name) edits the published plugin list (-Testing: the testing list,
@@ -17,6 +18,7 @@ param(
     [switch]$Package,
     [switch]$Release,
     [string[]]$Plugins,
+    [string]$Prebuilt,
     [string]$ReleaseOut = (Join-Path $PSScriptRoot 'dist\plugin-release'),
     [string]$ReleaseUrl = 'https://github.com/dotChaosGate/plugins/releases/download/plugins',
     [string]$Repo = 'dotChaosGate/ChaosGate',
@@ -46,6 +48,7 @@ if (@($modes).Count -gt 1 -or ($Revoke -and $Unrevoke) -or ($OverlayOff -and $Ov
     throw 'Pass one of -Package, -Release, -ReleaseApp, -PluginsOnly, -Revoke, -Unrevoke, -OverlayOff or -OverlayOn per run.'
 }
 if ($Testing -and -not ($Release -or $Revoke -or $Unrevoke)) { throw '-Testing goes with -Release, -Revoke or -Unrevoke.' }
+if ($Prebuilt -and -not $Release) { throw '-Prebuilt goes with -Release.' }
 if ($Beta -and -not $ReleaseApp) { throw '-Beta goes with -ReleaseApp.' }
 if ($Force -and -not ($Revoke -and $Testing)) { throw '-Force goes with -Revoke -Testing.' }
 $StableList = 'pluginmaster.json'
@@ -109,6 +112,19 @@ function Publish-Plugins([string]$target, [string[]]$only) {
         Copy-Item (Join-Path $staging '*') $dest -Recurse -Force
         Remove-Item $staging -Recurse -Force
         "plugin $name -> $dest"
+    }
+}
+
+function Copy-Prebuilt([string]$target, [string[]]$names) {
+    foreach ($name in $names) {
+        $from = Join-Path $Prebuilt $name
+        if (-not (Test-Path (Join-Path $from 'plugin.json'))) { continue }
+        $json = Get-Content (Join-Path $from 'plugin.json') -Raw | ConvertFrom-Json
+        if ($json.InternalName -cne $name) { throw "$from holds $($json.InternalName), not $name" }
+        $dest = Join-Path $target 'plugins-available'
+        New-Item -ItemType Directory -Force $dest | Out-Null
+        Copy-Item $from $dest -Recurse
+        "plugin $name -> $dest\$name (prebuilt)"
     }
 }
 
@@ -331,16 +347,19 @@ function New-PluginRelease {
 
     $staging = Join-Path $env:TEMP 'chaosgate-plugin-release'
     if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
-    $env:CHAOSGATE_PUBLIC = '1'
-    try {
-        Publish-Plugins $staging $Plugins
-    }
-    finally {
-        Remove-Item Env:CHAOSGATE_PUBLIC -ErrorAction SilentlyContinue
+    if ($Prebuilt) { Copy-Prebuilt $staging $Plugins }
+    else {
+        $env:CHAOSGATE_PUBLIC = '1'
+        try {
+            Publish-Plugins $staging $Plugins
+        }
+        finally {
+            Remove-Item Env:CHAOSGATE_PUBLIC -ErrorAction SilentlyContinue
+        }
     }
     $built = @(Get-ChildItem (Join-Path $staging 'plugins-available') -Directory -ErrorAction SilentlyContinue)
     $missing = @($Plugins | Where-Object { $_ -notin $built.Name })
-    if ($missing.Count) { throw "not built (no plugins\<name>\<name>.csproj): $($missing -join ', ')" }
+    if ($missing.Count) { throw "not built (no $(if ($Prebuilt) { "$Prebuilt\<name>" } else { 'plugins\<name>\<name>.csproj' })): $($missing -join ', ')" }
     Get-ChildItem $staging -Recurse -Include *.pdb, *.tmp, *.log | Remove-Item -Force
     Assert-NoLocalArt $staging
 
