@@ -282,7 +282,7 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     uint32_t tone = 0;
     for (int c = 0; c < 3; c++) {
         const float turned = much > 0.0f ? std::pow(l.ambient[c] / dim * Bright(all) / std::max(all[c], 1.0f), 1.5f) : 1.0f;
-        tone |= Bits((1.0f + (std::clamp(turned, 0.5f, 1.5f) - 1.0f) * much) * (63.0f / 127.0f)) << (7 * c);
+        tone |= Bits((1.0f + (std::clamp(turned, 0.7f, 1.25f) - 1.0f) * much) * (63.0f / 127.0f)) << (7 * c);
     }
     d.tint = -4.0f - float(tone);
     return d;
