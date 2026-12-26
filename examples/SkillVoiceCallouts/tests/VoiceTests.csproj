@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\SkillVoiceCallouts.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ChaosGateFramework)' == ''">
+    <ProjectReference Include="..\..\..\framework\ChaosGate.Framework\ChaosGate.Framework.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(ChaosGateFramework)' != ''">
+    <Reference Include="ChaosGate.Framework" HintPath="$(ChaosGateFramework)" Private="true" />
+  </ItemGroup>
+</Project>

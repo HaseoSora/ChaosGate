@@ -1,0 +1,224 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using ChaosGate;
+
+namespace SkillVoiceCallouts;
+
+public sealed class VoiceConfig
+{
+    public bool Enabled {get;set;}=true;
+    public bool RemoteDiagnostics {get;set;}=false;
+    public bool RemoteVoices {get;set;}=false;
+    public bool RemoteClassFallback {get;set;}=false;
+    public int RemoteVolume {get;set;}=50;
+    public int Language {get;set;}=1;
+    public int Volume {get;set;}=65;
+    // Keep the previous pack path for existing installations that used a
+    // custom location. The fixed default location takes priority.
+    public string PackPath {get;set;}="";
+    public int[] EnglishVoices {get;set;}=new[]{0,2,4,8,5,9};
+    public int[] JapaneseVoices {get;set;}=new[]{0,2,4,8,5,9};
+    public void Normalize(){
+        Language=Math.Clamp(Language,0,1);Volume=Math.Clamp(Volume,0,100);RemoteVolume=Math.Clamp(RemoteVolume,0,100);
+        if(EnglishVoices==null||EnglishVoices.Length!=6)EnglishVoices=new[]{0,2,4,8,5,9};
+        if(JapaneseVoices==null||JapaneseVoices.Length!=6)JapaneseVoices=new[]{0,2,4,8,5,9};
+        PackPath??="";
+    }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int[] CurrentVoices=>Language==1?EnglishVoices:JapaneseVoices;
+    public int VoiceFor(VoiceCatalog catalog,int cls){
+        if(cls<0||cls>=VoiceCatalog.Classes.Length)return -1;
+        int[] choices=catalog.Voices(Language,cls);
+        if(choices.Length==0)return -1;
+        int v=CurrentVoices[cls];
+        return choices.Contains(v)?v:choices[0];
+    }
+}
+
+public sealed class Plugin : IChaosPlugin
+{
+    PluginContext? context;
+    VoiceConfig config=new();
+    VoiceCatalog? catalog;
+    Task<VoiceCatalog>? loading;
+    readonly VoicePlayer player=new();
+    readonly Dictionary<uint,(VoicePlayer Player,long LastUse)> remotePlayers=new();
+    int remoteScene=-1;
+    string remoteLast="No remote voice played yet.";
+    LiveCastSource? live;
+    string sourceStatus="Not loaded";
+    int selectedSkill=6,lastClass=-1;
+    bool disposed;
+    public bool HasSettings=>true;
+    public void Initialize(PluginContext ctx)
+    {
+        context=ctx;
+        try{config=ctx.LoadConfig<VoiceConfig>()??new VoiceConfig();}catch(Exception ex){ctx.Log.Error(ex,"Could not read voice settings");config=new();}
+        config.Normalize();
+        live=new LiveCastSource(ctx);
+        ctx.Update+=Update;
+        LoadPack();
+        ctx.Log.Info("Skill Voice Callouts 1.0.0 loaded; one-shot session capture, no permanent root watches.");
+    }
+    void Save(){try{context?.SaveConfig(config);}catch(Exception e){context?.Log.Error(e,"Could not save voice settings");}}
+    void LoadPack()
+    {
+        if(loading!=null||context==null)return;
+        player.Stop();StopRemote();catalog?.Dispose();catalog=null;
+        string preferred=Path.Combine(context.ConfigDirectory,VoiceCatalog.PackFileName);
+        string legacy=Path.Combine(context.ConfigDirectory,VoiceCatalog.LegacyPackFileName);
+        string path=File.Exists(preferred)?preferred:File.Exists(config.PackPath)?config.PackPath:File.Exists(legacy)?legacy:preferred;
+        if(!File.Exists(path)){
+            sourceStatus="Voice pack missing. Place "+VoiceCatalog.PackFileName+" in "+context.ConfigDirectory;
+            return;
+        }
+        sourceStatus="Loading voice pack...";
+        loading=Task.Run(()=>VoiceCatalog.FromPack(path));
+    }
+    void Update()
+    {
+        if(disposed)return;
+        if(loading!=null&&loading.IsCompleted){
+            try{
+                catalog=loading.GetAwaiter().GetResult();
+                sourceStatus=$"Voice pack ready ({catalog.ClipCount:N0} recordings)";
+                context?.Log.Info(sourceStatus);
+                config.PackPath=catalog.Path;FixSelections();Save();
+            }catch(Exception e){catalog=null;sourceStatus="Voice pack error: "+e.Message;context?.Log.Error(e,"Failed to load voice pack");}
+            loading=null;
+        }
+        live?.Poll(config.Enabled,(skill,cls)=>{ApplyClass(cls);PlayCast(skill,cls);},config.RemoteDiagnostics,
+            config.Enabled&&config.RemoteVoices&&config.RemoteVolume>0&&catalog!=null?PlayRemote:null);
+        ApplyClass(live?.CurrentClass??-1);
+        SyncRemoteScene();
+    }
+    void ApplyClass(int detected)
+    {
+        if(lastClass!=detected){
+            lastClass=detected;
+            player.Stop();StopRemote();
+            FixPreview();
+        }
+    }
+    void SyncRemoteScene(){
+        int scene=live?.SceneGeneration??-1;
+        if(remoteScene==scene)return;
+        remoteScene=scene;StopRemote();remoteLast="No remote voice played in this scene yet.";
+    }
+    void StopRemote(){foreach(var channel in remotePlayers.Values)channel.Player.Dispose();remotePlayers.Clear();}
+    void ResetRemote(){StopRemote();live?.ResetRemotePlayback();}
+    void PlayRemote(RemoteSkill cast)
+    {
+        if(catalog==null||!config.Enabled||!config.RemoteVoices||config.RemoteVolume<=0)return;
+        ApplyClass(live?.CurrentClass??-1);SyncRemoteScene();
+        int voice=RemoteVoiceSelection.VoiceFor(catalog,config.Language,cast.ClassId,cast.Model,cast.SkillId,config.RemoteClassFallback);
+        string model=$"{VoiceCatalog.Classes[cast.ClassId]} type {(char)('A'+cast.Model)}";
+        if(voice<0){remoteLast=$"Skipped {model}: no verified gender / matching voice.";if(config.RemoteDiagnostics)context?.Log.Info("Remote voice: "+remoteLast);return;}
+        if(!remotePlayers.TryGetValue(cast.Actor,out var channel)){
+            // Bounded per-avatar channels: one player's cast never cancels the
+            // local voice or another player's voice in a normal party.
+            if(remotePlayers.Count>=8){var oldest=remotePlayers.OrderBy(p=>p.Value.LastUse).First();oldest.Value.Player.Dispose();remotePlayers.Remove(oldest.Key);}
+            channel=(new VoicePlayer(),0);
+        }
+        remotePlayers[cast.Actor]=(channel.Player,Environment.TickCount64);
+        channel.Player.Play(catalog,config.Language,voice,cast.SkillId,config.RemoteVolume);
+        remoteLast=$"{model} / {catalog.SkillName(cast.SkillId)} / {VoiceCatalog.VoiceLabel(voice)}"+(RemoteVoiceSelection.Gender(cast.ClassId,cast.Model)<0?" (class-only fallback)":"");
+        context?.Log.Info("Remote voice cast: "+remoteLast);
+    }
+    void PlayCast(int skill,int cls)
+    {
+        if(catalog==null||!VoiceCatalog.IsSkillForClass(cls,skill))return;
+        int voice=config.VoiceFor(catalog,cls);
+        if(voice<0||!catalog.HasClip(config.Language,voice,skill))return;
+        context?.Log.Info($"Skill voice cast: {VoiceCatalog.Classes[cls]} / {catalog.SkillName(skill)} (#{skill})");
+        if(config.Volume>0)player.Play(catalog,config.Language,voice,skill,config.Volume);
+    }
+    void FixSelections()
+    {
+        if(catalog==null)return;
+        for(int c=0;c<6;c++){int v=config.VoiceFor(catalog,c);if(v>=0)config.CurrentVoices[c]=v;}
+        FixPreview();
+    }
+    void FixPreview()
+    {
+        if(catalog==null||lastClass<0)return;
+        int voice=config.VoiceFor(catalog,lastClass);
+        if(voice>=0&&!catalog.HasClip(config.Language,voice,selectedSkill)){
+            int[] skills=catalog.Skills(config.Language,voice);
+            selectedSkill=skills.Length>0?skills[0]:6;
+        }
+    }
+    public void Draw(){ }
+    public void DrawSettings()
+    {
+        bool changed=false;
+        bool enabled=config.Enabled;
+        if(Ui.Checkbox("Enable skill callouts",ref enabled)){config.Enabled=enabled;changed=true;if(!enabled){player.Stop();ResetRemote();}}
+        int language=config.Language==1?0:1;
+        if(Ui.Combo("Language",ref language,new[]{"English","Japanese"})){
+            config.Language=language==0?1:0;FixSelections();player.Stop();ResetRemote();changed=true;
+        }
+        int volume=config.Volume;
+        if(Ui.SliderInt("Voice volume",ref volume,0,100,"%d%%")){config.Volume=volume;changed=true;if(volume==0)player.Stop();}
+        Ui.SeparatorText("Character voice");
+        int cls=lastClass;
+        Ui.TextWrapped(cls>=0?"Detected class: "+VoiceCatalog.Classes[cls]:"Detected class: Waiting for your character");
+        if(catalog==null){
+            Ui.TextWrapped(sourceStatus);
+            if(loading==null&&Ui.Button("Retry voice pack"))LoadPack();
+        }else if(cls>=0){
+            int[] voices=catalog.Voices(config.Language,cls);
+            int voice=config.VoiceFor(catalog,cls);
+            if(voice>=0){
+                int vi=Array.IndexOf(voices,voice);
+                if(Ui.Combo("Voice",ref vi,voices.Select(VoiceCatalog.VoiceLabel).ToArray())){
+                    voice=voices[vi];config.CurrentVoices[cls]=voice;FixPreview();changed=true;player.Stop();
+                }
+                int[] skills=catalog.Skills(config.Language,voice);
+                if(skills.Length>0){
+                    int si=Math.Max(0,Array.IndexOf(skills,selectedSkill));
+                    if(Ui.Combo("Skill to preview",ref si,skills.Select(id=>catalog.SkillName(id)).ToArray()))selectedSkill=skills[si];
+                    Ui.BeginDisabled(config.Volume==0);
+                    if(Ui.Button("Play voice test"))player.Play(catalog,config.Language,voice,skills[si],config.Volume);
+                    Ui.EndDisabled();
+                    Ui.SameLine();
+                    if(Ui.Button("Stop voice test"))player.Stop();
+                }
+            }else Ui.TextWrapped("No named skill recordings for this class and language.");
+        }else Ui.TextWrapped("Enter the game with a character to choose and test voices for that class.");
+        Ui.TextWrapped(live?.Status??"Waiting for game client");
+        Ui.TextWrapped(player.Status);
+        Ui.SeparatorText("Experimental other-player voices");
+        bool remote=config.RemoteVoices;
+        if(Ui.Checkbox("Enable other-player skill callouts",ref remote)){config.RemoteVoices=remote;ResetRemote();changed=true;}
+        if(config.RemoteVoices){
+            int remoteVolume=config.RemoteVolume;
+            if(Ui.SliderInt("Other-player voice volume",ref remoteVolume,0,100,"%d%%")){config.RemoteVolume=remoteVolume;changed=true;if(remoteVolume==0)ResetRemote();}
+            bool fallback=config.RemoteClassFallback;
+            if(Ui.Checkbox("Use class-only voice for unverified models",ref fallback)){config.RemoteClassFallback=fallback;changed=true;}
+            Ui.TextWrapped("Standard character types use matching class and gender. Special or unknown models are skipped unless class-only fallback is enabled. Voices are local estimates, not synchronized player preferences.");
+            Ui.TextWrapped(remoteLast);
+        }
+        bool diagnose=config.RemoteDiagnostics;
+        if(Ui.Checkbox("Enable remote diagnostics",ref diagnose)){
+            config.RemoteDiagnostics=diagnose;changed=true;
+        }
+        if(config.RemoteDiagnostics||config.RemoteVoices)Ui.TextWrapped(live?.RemoteStatus??"Waiting for field");
+        if(changed)Save();
+    }
+    public void Dispose()
+    {
+        if(disposed)return;disposed=true;
+        if(context!=null)context.Update-=Update;
+        live?.Dispose();player.Dispose();StopRemote();catalog?.Dispose();catalog=null;
+        if(loading!=null){_=loading.ContinueWith(t=>{
+            if(t.Status==TaskStatus.RanToCompletion)t.Result.Dispose();else _=t.Exception;
+        },TaskScheduler.Default);}
+        context=null;
+    }
+}
+
+

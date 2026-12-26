@@ -1,0 +1,197 @@
+using System;
+using System.Text;
+using System.Linq;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using SkillVoiceCallouts;
+using ChaosGate;
+
+class Tests
+{
+    static void Require(bool test,string message){if(!test)throw new Exception(message);}
+    public static async Task Main(string[] args){
+        // Real native structure offsets, no live process required here.
+        var bytes=new byte[LocalAction.Size];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0x20),42);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(0x2a),6);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(0x28),2);
+        bytes[0x2d]=9;bytes[0x2e]=1;bytes[0x30]=0;
+        var a=LocalAction.Read(bytes);
+        Require(a.Generation==42&&a.SkillId==6&&a.Flags==2&&a.Act==9&&a.Active,"Native local action decoder");
+        var detector=new LocalCastDetector();
+        Require(!detector.Observe(123,a),"Must baseline current skill");
+        Require(!detector.Observe(123,a with {Act=10}),"Must not replay existing action");
+        Require(!detector.Observe(123,a with {Generation=43,State=2}),"Inactive cast must not play");
+        Require(detector.Observe(123,a with {Generation=43}),"New executing action must play");
+        Require(!detector.Observe(123,a with {Generation=43,Act=10}),"Same generation plays twice");
+        Require(detector.Observe(123,a with {Generation=44}),"Consecutive same-skill action missed");
+        Require(!detector.Observe(123,a with {Generation=45,SkillId=1}),"Normal attack must not play");
+        Require(!detector.Observe(123,a with {Generation=46,SkillId=295}),"Unsupported skill must not play");
+        Require(!detector.Observe(456,a),"New field must rebaseline");
+        Require(detector.Observe(456,a with {Generation=43,SkillId=150}),"Spell must play");
+        // Replay the actual observed Tiger Claws / Ap Corv two-stage records.
+        detector.Reset();
+        Require(!detector.Observe(123,a with {Generation=1,SkillId=0,Flags=0}),"Idle baseline");
+        Require(!detector.Observe(123,a with {Generation=2,SkillId=7,Act=5,Flags=1,State=1}),"Weapon request fired");
+        Require(detector.Observe(123,a with {Generation=3,SkillId=7,Act=20,Flags=2,State=0}),"Weapon execution missed");
+        Require(!detector.Observe(123,a with {Generation=3,SkillId=7,Act=20,Flags=2,State=1}),"Duplicate weapon phase");
+        Require(!detector.Observe(123,a with {Generation=8,SkillId=7,Act=5,Flags=1,State=1}),"Repeat weapon request fired");
+        Require(detector.Observe(123,a with {Generation=9,SkillId=7,Act=20,Flags=2,State=0}),"Repeat weapon execution missed");
+        Require(!detector.Observe(123,a with {Generation=10,SkillId=181,Act=0,Flags=1,State=0}),"Spell request fired");
+        Require(detector.Observe(123,a with {Generation=11,SkillId=181,Act=18,Flags=2,State=0}),"Spell execution missed");
+        Require(!detector.Observe(123,a with {Generation=11,SkillId=181,Act=18,Flags=2,State=1}),"Duplicate spell phase");
+        Require(!detector.Observe(123,a with {Generation=12,SkillId=181,Act=4,Flags=1,State=0}),"Unconfirmed cast fired");
+        Require(!detector.Observe(123,a with {Generation=13,SkillId=0,Flags=0}),"Cancelled cast fired");
+        for(int c=0;c<6;c++){
+            int first=new[]{6,33,60,96,123,150}[c];
+            Require(LocalCastDetector.ClassFor(first,c)==c,"Class skill mapping");
+            Require(LocalCastDetector.ClassFor(181,c)==c,"Shared spell must use detected class");
+            if(c!=0)Require(LocalCastDetector.ClassFor(6,c)==-1,"Foreign weapon skill must not play");
+        }
+        Require(LocalCastDetector.ClassFor(181,-1)==-1&&LocalCastDetector.ClassFor(6,-1)==-1,"Unknown class must not play");
+        detector.Reset();Require(!detector.Observe(456,a),"Reenable mid-cast must baseline");
+        Console.WriteLine("PASS: action decoder and replay of observed live weapon/spell request/execute pairs; one callout per confirmed execution.");
+        var own=new byte[LocalCharacterClass.IdentitySize];
+        Require(LocalCharacterClass.Decode(0,own)==-1,"Logged out default class");
+        own[0]=1;
+        Require(LocalCharacterClass.Decode(5,own)==-1,"Empty local identity");
+        own[16]=12;
+        for(byte c=0;c<6;c++)Require(LocalCharacterClass.Decode(c,own)==c,"Native class decoder "+c);
+        Require(LocalCharacterClass.Decode(255,own)==-1&&LocalCharacterClass.Decode(6,own)==-1,"Invalid class");
+        own[0]=0;Require(LocalCharacterClass.Decode(2,own)==-1,"Logged out stale class");
+        Console.WriteLine("PASS: six class IDs, local identity guard, unknown-class and foreign weapon filtering, shared spell class routing.");
+        var pulse=new ScenePulse();
+        Require(SceneStamp.IsPlayable(SceneStamp.Town,0)&&SceneStamp.IsPlayable(SceneStamp.Field,1),"Playable scene tags");
+        Require(!SceneStamp.IsPlayable(SceneStamp.Town,2)&&!SceneStamp.IsPlayable(0,0),"Absent scene or character selection");
+        Require(new SceneStamp(SceneStamp.Town,51).HudOffset==0x6F50,"Town HUD offset");
+        Require(new SceneStamp(SceneStamp.Field,51).HudOffset==0xEC70,"Field HUD offset");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Town,100),1000)==PulseState.Waiting&&pulse.SceneChanged,"Capture must baseline");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Town,100),1100)==PulseState.Waiting,"Unchanged counter not live");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Town,101),1200)==PulseState.Fresh,"Town tick");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Field,1),1250)==PulseState.Waiting&&pulse.SceneChanged,"Field transition rebaseline");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Field,2),1300)==PulseState.Fresh,"Field tick");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Field,2),2300)==PulseState.Expired,"No further reads once session stale");
+        pulse.Reset();
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Field,99),2400)==PulseState.Waiting,"Reacquire session");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Field,1),2500)==PulseState.Waiting&&pulse.SceneChanged,"Counter reset");
+        Require(pulse.Observe(new SceneStamp(SceneStamp.Field,2),2600)==PulseState.Fresh,"Fresh field after reset");
+        Console.WriteLine("PASS: shared-session layout, counter freshness, transitions, stale session expiry and counter reset.");
+        var incident=new byte[RemoteProbeLayout.RecordSize];
+        incident[0]=37;incident[0x10]=99;incident[0x40]=181;
+        Require(RemoteProbeLayout.Candidate(incident,out uint actor,out byte tag,out ushort code)&&actor==99&&tag==37&&code==181,"Candidate decoder");
+        incident[8]=1;Require(!RemoteProbeLayout.Candidate(incident,out _,out _,out _),"Nonplayer event excluded");
+        incident[8]=0;incident[0x14]=1;Require(!RemoteProbeLayout.Candidate(incident,out _,out _,out _),"Oversize actor excluded");
+        Require(!RemoteProbeLayout.Candidate(new byte[4],out _,out _,out _),"Short record excluded");
+        var header=new byte[32];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(header,0x100000);
+        header[8]=7;header[24]=3;
+        Require(RemoteProbeLayout.AvatarHeader(header,out _,out int buckets,out int count)&&buckets==8&&count==3,"Avatar table layout");
+        header[8]=6;Require(!RemoteProbeLayout.AvatarHeader(header,out _,out _,out _),"Invalid bucket mask");
+        var tree=new byte[24];tree[2]=16;tree[8]=2;tree[16]=5;
+        Require(RemoteProbeLayout.TreeHeader(tree,out _,out int height,out count)&&height==2&&count==5,"Tree header");
+        tree[8]=5;Require(!RemoteProbeLayout.TreeHeader(tree,out _,out _,out _),"Unbounded tree rejected");
+        incident=new byte[RemoteProbeLayout.RecordSize];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(incident.AsSpan(12),99);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(incident.AsSpan(24),99);
+        Require(RemoteProbeLayout.MatchMask(incident,99)==((1<<1)|(1<<4)),"Anonymous entity-word comparison");
+        Require(RemoteProbeLayout.MatchMask(incident,0)==0&&RemoteProbeLayout.MatchMask(new byte[8],99)==0,"Invalid entity-word comparisons");
+        var pair=new byte[]{1,0,42,0};var tail=new byte[]{3,0,13,0};
+        Require(RemoteProbeLayout.DecodeMotion(pair,tail)==new RemoteProbeLayout.Motion(1,42,3,13),"Remote motion decoder");
+        Require(!new VoiceConfig().RemoteDiagnostics,"Remote diagnostic must be opt-in");
+        Console.WriteLine("PASS: remote candidate and table decoders; invalid layout rejection; diagnostic default off.");
+        Require(!new VoiceConfig().RemoteVoices&&!new VoiceConfig().RemoteClassFallback,"Remote audio and unverified fallback must be opt-in");
+        var avatars=new Dictionary<uint,uint>{{99,0x07040500},{100,0x05040501},{101,0x00070304}};
+        incident=new byte[RemoteProbeLayout.RecordSize];incident[0]=0x28;incident[12]=99;incident[0x40]=6;
+        Require(RemoteSkill.TryDecode(incident,1000,1,avatars,out var remote)&&remote.ClassId==0&&remote.Model==7&&remote.Actor==99&&remote.SkillId==6,"Confirmed female Twinblade H / Saber Dance layout");
+        // Project owner explicitly supplied these female type lists.
+        string[] femaleTypes={"EFGH","GHIJ","CDF","CDE","DEF","DEF"};
+        int[] typeCounts={8,10,6,5,6,6};
+        for(int cls=0;cls<6;cls++)for(int model=0;model<typeCounts[cls];model++){
+            Require(RemoteVoiceSelection.ValidModel(cls,model),"Standard model missing");
+            Require(RemoteVoiceSelection.Gender(cls,model)==(femaleTypes[cls].Contains((char)('A'+model))?1:0),$"Gender mapping {cls}/{model}");
+        }
+        Require(RemoteVoiceSelection.Gender(5,6)==-1&&RemoteVoiceSelection.Gender(0,8)==-1&&RemoteVoiceSelection.Gender(-1,0)==-1,"Special/invalid models must not be gender-assigned");
+        incident[0]=0x25;Require(!RemoteSkill.TryDecode(incident,1000,2,avatars,out _),"Reject other event types");
+        incident[0]=0x28;incident[0x40]=1;Require(!RemoteSkill.TryDecode(incident,1000,2,avatars,out _),"Reject normal attack");
+        incident[0x40]=6;incident[12]=102;Require(!RemoteSkill.TryDecode(incident,1000,2,avatars,out _),"Reject local or unknown actor");
+        incident[12]=100;Require(!RemoteSkill.TryDecode(incident,1000,2,avatars,out _),"Reject other class's weapon skill");
+        incident[0x40]=33;Require(RemoteSkill.TryDecode(incident,1000,2,avatars,out var blade)&&blade.ClassId==1&&blade.Model==5,"Blademaster F class routing");
+        incident[12]=101;incident[0x40]=123;Require(RemoteSkill.TryDecode(incident,1000,3,avatars,out var arm)&&arm.ClassId==4&&arm.Model==0,"Long Arm A class routing");
+        incident[0x40]=213;Require(RemoteSkill.TryDecode(incident,1000,4,avatars,out var spell)&&spell.SkillId==213,"Shared spell routing through actor class");
+        var tracker=new RemoteCastTracker();var heard=new List<RemoteSkill>();
+        tracker.Observe(new[]{remote},0,heard.Add);Require(heard.Count==0,"Baseline queued casts");
+        tracker.Observe(new[]{remote},33,heard.Add);Require(heard.Count==0,"Do not replay existing record");
+        long[] observedTimes={1000,4374,10414,13814};
+        for(int i=0;i<4;i++){
+            var next=remote with {Inner=(ulong)(10+i)};
+            tracker.Observe(new[]{remote,next},observedTimes[i],heard.Add);
+            tracker.Observe(new[]{remote,next},observedTimes[i]+33,heard.Add);
+        }
+        Require(heard.Count==4&&heard.All(c=>c.SkillId==6),"Four separate Saber Dance casts, no repeats");
+        tracker.Observe(new[]{blade,arm,spell},14000,heard.Add);Require(heard.Count==7,"Concurrent players and spell supported");
+        tracker.Reset();tracker.Observe(new[]{blade,arm},15000,heard.Add);Require(heard.Count==7,"Reenable/scene change baseline");
+        // Actual 0.8.44 field test: female Wavemaster F, three BiVak Rom casts.
+        avatars[104]=0x05040005;
+        incident[12]=104;incident[0x40]=230;
+        Require(RemoteSkill.TryDecode(incident,2000,1,avatars,out var wave)&&wave.ClassId==5&&wave.Model==5&&wave.SkillId==230,"Female Wavemaster F / BiVak Rom");
+        tracker.Reset();heard.Clear();tracker.Observe(Array.Empty<RemoteSkill>(),0,heard.Add);
+        long[] spellTimes={1000,4132,7306};
+        for(int i=0;i<spellTimes.Length;i++){
+            var next=wave with{Inner=(ulong)(i+1)};
+            tracker.Observe(new[]{next},spellTimes[i],heard.Add);
+            tracker.Observe(new[]{next},spellTimes[i]+33,heard.Add);
+        }
+        Require(heard.Count==3&&heard.All(c=>c.SkillId==230),"Three Wavemaster spells, no duplicates");
+        Console.WriteLine("PASS: confirmed remote tag and actor field, class and model routing, baseline, four consecutive Saber Dance casts, no duplicate or ordinary attacks.");
+        if(args.Length==1&&args[0]=="--layout-only")return;
+        if(args.Length!=2||args[0]!="--pack-only")throw new ArgumentException("Use --pack-only path");
+        using var cat=VoiceCatalog.FromPack(args[1]);
+        for(int lang=0;lang<2;lang++){
+            Require(RemoteVoiceSelection.VoiceFor(cat,lang,0,2,7,false)==0,"Kite for confirmed male Twinblade C");
+            Require(RemoteVoiceSelection.VoiceFor(cat,lang,5,5,230,false)==16,"Mistral for confirmed female Wavemaster F");
+            Require(RemoteVoiceSelection.VoiceFor(cat,lang,0,7,6,false)==11,"Natsume for confirmed female Twinblade");
+            Require(RemoteVoiceSelection.VoiceFor(cat,lang,1,5,33,false)==2,"Orca for confirmed male Blademaster");
+            Require(RemoteVoiceSelection.VoiceFor(cat,lang,4,0,123,false)==5,"Nuke Usagimaru for confirmed male Long Arm");
+            Require(RemoteVoiceSelection.VoiceFor(cat,lang,5,6,230,false)==-1,"Unknown special gender skipped by default");
+            Require(RemoteVoiceSelection.VoiceFor(cat,lang,5,6,230,true)==9,"Explicit class-only fallback");
+            for(int c=0;c<6;c++)for(int model=0;model<typeCounts[c];model++){
+                var skillIds=Enumerable.Range(VoiceCatalog.SkillMin,VoiceCatalog.SkillMax-VoiceCatalog.SkillMin+1).Where(skill=>VoiceCatalog.IsSkillForClass(c,skill));
+                foreach(int skill in skillIds){
+                    int v=RemoteVoiceSelection.VoiceFor(cat,lang,c,model,skill,false);
+                    Require(v>=0&&VoiceCatalog.VoiceClass(v)==c&&VoiceCatalog.IsFemaleVoice(v)==femaleTypes[c].Contains((char)('A'+model))&&cat.HasClip(lang,v,skill),$"Remote voice mismatch {lang}/{c}/{model}/{skill}");
+                }
+            }
+        }
+        Console.WriteLine("PASS: all 41 standard character types; every class-compatible skill in both languages; special model fallback remains opt-in.");
+        var config=new VoiceConfig();
+        int read=0;long bytesRead=0;
+        for(int lang=0;lang<2;lang++){
+            config.Language=lang;
+            for(int c=0;c<VoiceCatalog.Classes.Length;c++){
+                var voices=cat.Voices(lang,c);
+                Require(voices.Length>0,"Missing voices");
+                Require(voices.Any(v=>VoiceCatalog.VoiceLabel(v).EndsWith("(female)"))&&
+                        voices.Any(v=>VoiceCatalog.VoiceLabel(v).EndsWith("(male)")),"Both genders required for class "+c);
+                config.CurrentVoices[c]=voices.Last();
+                Require(config.VoiceFor(cat,c)==voices.Last(),"Saved voice preference");
+                config.CurrentVoices[c]=cat.Voices(lang,(c+1)%6)[0];
+                Require(config.VoiceFor(cat,c)==voices[0],"Wrong-class saved preference must fall back");
+                foreach(int v in voices){
+                    Require(VoiceCatalog.VoiceClass(v)==c,"Foreign voice listed");
+                    foreach(int skill in cat.Skills(lang,v)){
+                        Require(VoiceCatalog.IsSkillForClass(c,skill),"Foreign skill listed");
+                        var pcm=cat.ReadPcm(lang,v,skill);read++;bytesRead+=pcm.Length;
+                    }
+                }
+                Console.WriteLine($"{(lang==1?"EN":"JP")} {VoiceCatalog.Classes[c]}: {string.Join(", ",voices.Select(VoiceCatalog.VoiceLabel))}");
+            }
+        }
+        Require(config.VoiceFor(cat,-1)==-1,"Unknown class has no selectable voice");
+        Require(read==VoiceCatalog.ExpectedClipCount&&bytesRead==603833282L,"Pack coverage or decoded byte count");
+        Require(cat.SkillName(7)=="Tiger Claws"&&cat.SkillName(181)=="Ap Corv","Skill names");
+        Console.WriteLine($"PASS: {read:N0} clips / {bytesRead:N0} PCM bytes, all six classes both languages, both genders, no ISO.");
+    }
+}
+
