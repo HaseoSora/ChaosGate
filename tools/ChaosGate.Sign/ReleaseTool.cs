@@ -108,7 +108,7 @@ internal static class ReleaseTool
     /// <summary>Next serial, current time, signature over the header and every entry. Run once per publish.</summary>
     public static void Seal(PluginRepo repo, byte[] seed, bool testing = false)
     {
-        if (repo.List != null && SignedLists.IsTesting(repo.List) != testing)
+        if (repo.List != null && repo.List.Track != (testing ? SignedLists.Testing : null))
             throw new InvalidOperationException(testing ? "this is the main plugin list, not the testing list" : "this is the testing plugin list; pass --track testing");
         repo.List ??= new ListHeader { Track = testing ? SignedLists.Testing : null };
         repo.List.Serial++;
@@ -202,6 +202,26 @@ internal static class ReleaseTool
             throw new InvalidOperationException($"{entry.InternalName} {entry.Version} is not above the stable version {s.Version}; testing versions must be higher");
     }
 
+    /// <summary>Signs entry into the updates list and drops what the main list has caught up with or no longer lets in.</summary>
+    public static void MergeUpdate(PluginRepo updates, PluginRepo main, SignedPlugin entry, byte[] seed)
+    {
+        var listed = Find(main, entry.InternalName);
+        if (SignedLists.UpdateRefusal(listed, entry) is { } refused)
+            throw new InvalidOperationException($"{entry.InternalName} {entry.Version}: {refused}");
+        RequireNotRevoked(main, entry, "the main list");
+        if (Find(updates, entry.InternalName) is { } u && SignedLists.CompareVersions(entry.Version, u.Version) <= 0)
+            throw new InvalidOperationException($"{entry.InternalName} {entry.Version} is not above {u.Version}, which is in the updates list");
+        entry.Track = SignedLists.Updates;
+        entry.History = CarryHistory(listed, entry);
+        PluginSignature.Sign(entry, seed);
+        Merge(updates, entry);
+        updates.Plugins.RemoveAll(p => SignedLists.UpdateRefusal(Find(main, p.InternalName), p) != null || SignedLists.RevokedBy(main.List, p.InternalName, p.Version) != null);
+        updates.List ??= new ListHeader { Track = SignedLists.Updates };
+        updates.List.Serial++;
+        updates.List.Generated = SignedLists.Now();
+        SignedLists.SignList(updates, seed);
+    }
+
     /// <summary>Drops testing entries that a stable entry has caught up with. Returns them.</summary>
     public static List<SignedPlugin> PruneBelowStable(PluginRepo testing, PluginRepo stable)
     {
@@ -210,11 +230,13 @@ internal static class ReleaseTool
         return dropped;
     }
 
-    /// <summary>Moves a tested version into the main list: same zip and hashes, signed again under the main domain.</summary>
+    /// <summary>Moves a tested version, or an owner's update, into the main list: same zip and hashes, signed again under the main domain.</summary>
     public static SignedPlugin Promote(PluginRepo stable, PluginRepo testing, string name, string version, byte[] seed)
     {
         var t = testing.Plugins.FirstOrDefault(p => p.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase) && p.Version == version)
-                ?? throw new InvalidOperationException($"{name} {version} is not in the testing list");
+                ?? throw new InvalidOperationException($"{name} {version} is not in the given list");
+        if (testing.List?.Track == SignedLists.Updates && SignedLists.UpdateRefusal(Find(stable, name), t) is { } refused)
+            throw new InvalidOperationException($"{name} {version}: {refused}");
         if (SignedLists.RevokedFor(t.InternalName, t.Version, stable.List, SignedLists.ReleasedIn(stable, name), testing.List) != null)
             throw new InvalidOperationException($"{name} {version} is revoked");
         if (Find(stable, name) is { } s && SignedLists.CompareVersions(version, s.Version) <= 0)
@@ -222,8 +244,12 @@ internal static class ReleaseTool
         var entry = JsonSerializer.Deserialize<SignedPlugin>(JsonSerializer.Serialize(t, PluginSignature.Json), PluginSignature.Json)!;
         PluginSignature.Normalize(entry);
         entry.Track = null;
-        entry.History = null;
-        entry.Released = SignedLists.Today();
+        // An owner's update was already released, so its date and the versions before it stay.
+        if (t.Track != SignedLists.Updates)
+        {
+            entry.History = null;
+            entry.Released = SignedLists.Today();
+        }
         PluginSignature.Sign(entry, seed);
         Merge(stable, entry);
         return entry;
@@ -282,14 +308,14 @@ internal static class ReleaseTool
         return problems;
     }
 
-    private static readonly Regex KeyBlock = new(@"(public static readonly string\[\] Ed25519 =\s*\{)(?<body>.*?)(\s*\};)", RegexOptions.Singleline);
+    private static Regex KeyBlock(string array) => new(@"(public static readonly string\[\] " + array + @" =\s*\{)(?<body>.*?)(\s*\};)", RegexOptions.Singleline);
     private static readonly Regex KeyString = new("\"([A-Za-z0-9+/]{43}=)\"");
 
     /// <summary>Adds a public key to OfficialKeys.cs; false when it was already there.</summary>
-    public static bool AddKey(string keysFile, string publicKey)
+    public static bool AddKey(string keysFile, string publicKey, string array = "Ed25519")
     {
         var text = File.ReadAllText(keysFile);
-        var m = KeyBlock.Match(text);
+        var m = KeyBlock(array).Match(text);
         if (!m.Success)
             throw new InvalidOperationException("the key list was not found in " + keysFile);
         var keys = KeyString.Matches(m.Groups["body"].Value).Select(x => x.Groups[1].Value).ToList();

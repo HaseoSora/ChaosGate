@@ -63,6 +63,7 @@ internal static partial class PluginSignature
     private const string Domain = "chaosgate-plugin-1";
     // Testing entries have their own domain, so one cannot be moved into the main list or back.
     private const string TestingDomain = "chaosgate-plugin-testing-1";
+    private const string UpdatesDomain = "chaosgate-plugin-updates-1";
 
     // Releases of these two repositories are the only start addresses; the asset hosts are allowed only as redirect targets.
     public const string RepoHome = "github.com/dotChaosGate/ChaosGate/";
@@ -179,7 +180,7 @@ internal static partial class PluginSignature
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         return LengthPrefixed(new[]
         {
-            p.Track == SignedLists.Testing ? TestingDomain : Domain, p.InternalName, p.Name, p.Author, p.Version, p.ApiLevel.ToString(inv),
+            p.Track switch { SignedLists.Testing => TestingDomain, SignedLists.Updates => UpdatesDomain, _ => Domain }, p.InternalName, p.Name, p.Author, p.Version, p.ApiLevel.ToString(inv),
             p.Size.ToString(inv), p.Sha256, p.TreeSha256, p.Description, p.Changelog, p.Tags.Length.ToString(inv),
         }.Concat(p.Tags));
     }

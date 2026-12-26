@@ -9,10 +9,12 @@ return Cli.Run(args);
 internal static class Cli
 {
     private const string Usage = """
-        chaosgate-sign keygen [--key <file>] [--keys-file <OfficialKeys.cs>]
+        chaosgate-sign keygen [--key <file>] [--keys-file <OfficialKeys.cs>] [--track updates]
         chaosgate-sign pubkey [--key <file>]
         chaosgate-sign pack --dir <plugin folder> --out <release folder> --url <download base> --manifest <list> [--track testing --stable <published pluginmaster.json>] [--testing <published pluginmaster-testing.json>] [--key <file>]
-        chaosgate-sign promote --manifest <pluginmaster.json> --from <published pluginmaster-testing.json> --name <plugin> --version <v> [--key <file>]
+        chaosgate-sign pack-update --dir <plugin folder> --out <release folder> --url <download base> --manifest <pluginmaster-updates.json> --main <published pluginmaster.json> [--key <file>]
+        chaosgate-sign updates-key [--key <file>]
+        chaosgate-sign promote --manifest <pluginmaster.json> --from <published pluginmaster-testing.json or pluginmaster-updates.json> --name <plugin> --version <v> [--key <file>]
         chaosgate-sign seal --manifest <list> [--track testing] [--key <file>]
         chaosgate-sign revoke --manifest <list> --name <plugin> --upto <version|all> --reason <text> [--track testing --stable <published pluginmaster.json> [--force yes]] [--key <file>]
         chaosgate-sign unrevoke --manifest <list> --name <plugin> [--track testing] [--key <file>]
@@ -47,13 +49,19 @@ internal static class Cli
             }
             opt[args[i][2..]] = args[i + 1];
         }
-        var keyFile = opt.GetValueOrDefault("key") ?? KeyStore.DefaultPath;
+        var updates = args[0] is "pack-update" or "updates-key" || args[0] == "keygen" && opt.GetValueOrDefault("track") == SignedLists.Updates;
+        var keyFile = opt.GetValueOrDefault("key") ?? (updates ? KeyStore.UpdatesPath : KeyStore.DefaultPath);
         try
         {
             switch (args[0])
             {
                 case "keygen":
-                    return Keygen(keyFile, opt.GetValueOrDefault("keys-file"));
+                    return Keygen(keyFile, opt.GetValueOrDefault("keys-file"), updates);
+                case "pack-update":
+                    return PackUpdate(Need(opt, "dir"), Need(opt, "out"), Need(opt, "url"), Need(opt, "manifest"), Need(opt, "main"), keyFile);
+                case "updates-key":
+                    Console.Out.Write(Convert.ToBase64String(UpdatesSeed(keyFile)));
+                    return 0;
                 case "pubkey":
                     var pub = Ed25519.PublicKey(KeyStore.Load(keyFile));
                     Console.WriteLine($"{Convert.ToBase64String(pub)}  key id {PluginSignature.KeyId(pub)}");
@@ -136,7 +144,7 @@ internal static class Cli
             var c => throw new ArgumentException($"--channel must be {AppReleases.Beta}, not '{c}'"),
         };
 
-    private static int Keygen(string keyFile, string? keysFile)
+    private static int Keygen(string keyFile, string? keysFile, bool updates)
     {
         if (File.Exists(keyFile))
             throw new InvalidOperationException($"{keyFile} already exists. Delete it yourself first if you really want a new key.");
@@ -152,11 +160,11 @@ internal static class Cli
             CryptographicOperations.ZeroMemory(seed);
         }
         var pubText = Convert.ToBase64String(pub);
-        File.WriteAllText(Path.Combine(Path.GetDirectoryName(keyFile)!, "public-key.txt"), pubText + "\n");
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(keyFile)!, updates ? "updates-public-key.txt" : "public-key.txt"), pubText + "\n");
         Console.WriteLine("Private key: " + keyFile + " (DPAPI, this Windows user only)");
         Console.WriteLine($"Public key:  {pubText}  key id {PluginSignature.KeyId(pub)}");
         if (keysFile != null)
-            Console.WriteLine(ReleaseTool.AddKey(keysFile, pubText) ? "Added to " + keysFile : "Already in " + keysFile);
+            Console.WriteLine(ReleaseTool.AddKey(keysFile, pubText, updates ? "Updates" : "Ed25519") ? "Added to " + keysFile : "Already in " + keysFile);
         else
             Console.WriteLine("Add the public key to framework/ChaosGate.Framework/OfficialKeys.cs.");
         Console.WriteLine("Make a backup now: chaosgate-sign backup --out <file on a USB stick>");
@@ -210,6 +218,47 @@ internal static class Cli
         }
     }
 
+    // An owner's update of a plugin the main list has. Needs only the updates key, which signs nothing else.
+    private static int PackUpdate(string dir, string outDir, string url, string manifest, string mainList, string keyFile)
+    {
+        var main = CheckedList(mainList, testing: false) ?? throw new InvalidOperationException(mainList + " does not exist");
+        var seed = UpdatesSeed(keyFile);
+        try
+        {
+            var repo = ReleaseTool.LoadRepo(manifest);
+            if (File.Exists(manifest) && SignedLists.CheckList(repo, OfficialKeys.Updates, SignedLists.Updates) is { } listBad)
+                throw new InvalidOperationException($"{manifest}: {listBad}");
+            var entry = ReleaseTool.Pack(dir, outDir, url);
+            ReleaseTool.MergeUpdate(repo, main, entry, seed);
+            if (PluginSignature.Check(entry, OfficialKeys.Updates) is { } bad)
+                throw new InvalidOperationException("the new signature does not verify: " + bad);
+            if (SignedLists.CheckList(repo, OfficialKeys.Updates, SignedLists.Updates) is { } sealBad)
+                throw new InvalidOperationException("the list does not verify after signing: " + sealBad);
+            ReleaseTool.SaveRepo(repo, manifest);
+            Console.WriteLine($"{entry.InternalName} {entry.Version}: {entry.Size} bytes sha256 {entry.Sha256}, updates list serial {repo.List!.Serial}");
+            return 0;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(seed);
+        }
+    }
+
+    // From CHAOSGATE_UPDATES_KEY on GitHub, else from the key file.
+    private static byte[] UpdatesSeed(string keyFile)
+    {
+        var text = Environment.GetEnvironmentVariable("CHAOSGATE_UPDATES_KEY");
+        byte[] seed;
+        try { seed = string.IsNullOrWhiteSpace(text) ? KeyStore.Load(keyFile) : Convert.FromBase64String(text.Trim()); }
+        catch (FormatException) { throw new InvalidOperationException("CHAOSGATE_UPDATES_KEY is not valid base64"); }
+        if (seed.Length != 32 || !OfficialKeys.Updates.Contains(Convert.ToBase64String(Ed25519.PublicKey(seed))))
+        {
+            CryptographicOperations.ZeroMemory(seed);
+            throw new InvalidOperationException("this is not the updates key in OfficialKeys.cs");
+        }
+        return seed;
+    }
+
     // A published list given to the tool: null when the file is absent (nothing published yet), else it must verify.
     private static PluginRepo? CheckedList(string path, bool testing)
     {
@@ -222,20 +271,27 @@ internal static class Cli
                 throw new InvalidOperationException($"{path}: {bad.InternalName} {bad.Version} does not verify");
             return repo;
         }
-        if (SignedLists.CheckList(repo, OfficialKeys.Ed25519, testing) is { } listBad)
+        if (SignedLists.CheckList(repo, OfficialKeys.Ed25519, testing ? SignedLists.Testing : null) is { } listBad)
             throw new InvalidOperationException($"{path}: {listBad}");
         return repo;
     }
 
     private static int Promote(string manifest, string from, string name, string version, string keyFile)
     {
-        var testing = CheckedList(from, testing: true) ?? throw new InvalidOperationException(from + " does not exist");
+        if (!File.Exists(from))
+            throw new InvalidOperationException(from + " does not exist");
+        var testing = ReleaseTool.LoadRepo(from);
+        var track = testing.List?.Track;
+        if (track == null)
+            throw new InvalidOperationException(from + " is not a testing or updates list");
+        if (SignedLists.CheckList(testing, OfficialKeys.For(track), track) is { } listBad)
+            throw new InvalidOperationException($"{from}: {listBad}");
         if (testing.Plugins.FirstOrDefault(p => p.InternalName.Equals(name, StringComparison.OrdinalIgnoreCase) && p.Version == version) is { } t
-            && (PluginSignature.Check(t, OfficialKeys.Ed25519) ?? (PluginSignature.PluginUrl(t.DownloadUrl) ? null : "download address is not allowed")) is { } bad)
-            throw new InvalidOperationException($"{name} {version} in the testing list: {bad}");
+            && (PluginSignature.Check(t, OfficialKeys.For(track)) ?? (PluginSignature.PluginUrl(t.DownloadUrl) ? null : "download address is not allowed")) is { } bad)
+            throw new InvalidOperationException($"{name} {version} in the {track} list: {bad}");
         var repo = ReleaseTool.LoadRepo(manifest);
-        if (SignedLists.IsTesting(repo.List))
-            throw new InvalidOperationException(manifest + " is the testing list; promote writes into the main list");
+        if (repo.List?.Track != null)
+            throw new InvalidOperationException(manifest + " is not the main list; promote writes into the main list");
         var seed = OfficialSeed(keyFile);
         SignedPlugin entry;
         try
@@ -249,7 +305,7 @@ internal static class Cli
         if (PluginSignature.Check(entry, OfficialKeys.Ed25519) is { } sigBad)
             throw new InvalidOperationException("the new signature does not verify: " + sigBad);
         ReleaseTool.SaveRepo(repo, manifest);
-        Console.WriteLine($"{entry.InternalName} {entry.Version}: promoted from testing ({Path.GetFileName(new Uri(entry.DownloadUrl).AbsolutePath)}, already uploaded)");
+        Console.WriteLine($"{entry.InternalName} {entry.Version}: promoted from {track} ({Path.GetFileName(new Uri(entry.DownloadUrl).AbsolutePath)}, already uploaded)");
         return 0;
     }
 
@@ -358,7 +414,7 @@ internal static class Cli
     private static int Verify(string manifest, string? zips)
     {
         var repo = ReleaseTool.LoadRepo(manifest);
-        var problems = ReleaseTool.Verify(repo, OfficialKeys.Ed25519, zips);
+        var problems = ReleaseTool.Verify(repo, OfficialKeys.For(repo.List?.Track), zips);
         foreach (var p in problems)
             Console.Error.WriteLine("FAIL " + p);
         if (problems.Count == 0)
@@ -375,6 +431,8 @@ internal static partial class KeyStore
 
     public static string DefaultPath =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".chaosgate-signing", "signing-key.dpapi");
+
+    public static string UpdatesPath => Path.Combine(Path.GetDirectoryName(DefaultPath)!, "updates-key.dpapi");
 
     public static void Save(string path, byte[] seed)
     {

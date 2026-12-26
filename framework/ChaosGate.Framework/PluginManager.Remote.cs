@@ -51,15 +51,16 @@ internal static partial class PluginManager
 
     private static readonly Dictionary<string, RemotePlugin> RemoteList = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, RemotePlugin> TestingList = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly Dictionary<string, RemotePlugin> UpdatesList = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, SignedPlugin> Origins = new(StringComparer.OrdinalIgnoreCase);
     private static readonly Dictionary<string, (string Stamp, string Hash)> TreeCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentQueue<DownloadResult> Downloaded = new();
     private static readonly HashSet<string> InFlight = new(StringComparer.OrdinalIgnoreCase);
     private static Task? _fetch;
-    private static ListFetch? _fetchedMain, _fetchedTesting;
+    private static ListFetch? _fetchedMain, _fetchedTesting, _fetchedUpdates;
     private static bool _mainApplied, _mainPending, _officialFailed;
     private static readonly HashSet<string> StableNames = new(StringComparer.OrdinalIgnoreCase);
-    private static string _lastFetchError = "", _lastTestingError = "";
+    private static string _lastFetchError = "", _lastTestingError = "", _lastUpdatesError = "";
     private static string? _testingProblem;
 
     public static string RemoteStatus { get; private set; } = "";
@@ -108,43 +109,45 @@ internal static partial class PluginManager
             CheckForUpdates();
     }
 
-    // Both lists load in parallel. The testing list is read even with testing off, for its revocations.
+    // The lists load in parallel. The testing list is read even with testing off, for its revocations.
     private static async Task Fetch(string url)
     {
-        var main = FetchList(url, testing: false);
-        var testing = FetchList(SignedLists.TestingUrl(url), testing: true);
+        var main = FetchList(url, null);
+        var testing = FetchList(SignedLists.TestingUrl(url), SignedLists.Testing);
+        var updates = OfficialKeys.Updates.Length > 0 ? FetchList(SignedLists.UpdatesUrl(url), SignedLists.Updates) : Task.FromResult(new ListFetch(null, null, Missing: true));
         _ = main.ContinueWith(t => Volatile.Write(ref _fetchedMain, t.Result), TaskContinuationOptions.ExecuteSynchronously);
         _ = testing.ContinueWith(t => Volatile.Write(ref _fetchedTesting, t.Result), TaskContinuationOptions.ExecuteSynchronously);
-        await Task.WhenAll(main, testing).ConfigureAwait(false);
+        _ = updates.ContinueWith(t => Volatile.Write(ref _fetchedUpdates, t.Result), TaskContinuationOptions.ExecuteSynchronously);
+        await Task.WhenAll(main, testing, updates).ConfigureAwait(false);
     }
 
-    private static async Task<ListFetch> FetchList(string url, bool testing)
+    private static async Task<ListFetch> FetchList(string url, string? track)
     {
         try
         {
             var bytes = await RemoteHttp.GetBytes(url, PluginSignature.MaxRepoBytes, RepoTimeout).ConfigureAwait(false);
             var repo = SignedLists.ParseRepo(bytes);
             // The header signs every entry, so a list with dropped or swapped entries is refused as a whole.
-            if (SignedLists.CheckList(repo, OfficialKeys.Ed25519, testing) is { } bad)
+            if (SignedLists.CheckList(repo, OfficialKeys.For(track), track) is { } bad)
                 return new ListFetch(null, bad);
             var list = new List<RemotePlugin>();
             foreach (var p in repo.Plugins.Take(MaxRemotePlugins))
             {
-                p.Track = testing ? SignedLists.Testing : null;
-                var problem = PluginSignature.Check(p, OfficialKeys.Ed25519);
+                p.Track = track;
+                var problem = PluginSignature.Check(p, OfficialKeys.For(track));
                 if (problem == null && !PluginSignature.PluginUrl(p.DownloadUrl))
                     problem = "download address is not a ChaosGate release on GitHub";
                 list.Add(new RemotePlugin(p, problem));
             }
             return new ListFetch(list, null, repo, bytes);
         }
-        catch (RemoteHttp.NotFoundException) when (testing)
+        catch (RemoteHttp.NotFoundException) when (track != null)
         {
             return new ListFetch(null, null, Missing: true);
         }
         catch (JsonException ex)
         {
-            return new ListFetch(null, (testing ? "the testing list" : "the plugin list") + " is not valid: " + ex.Message);
+            return new ListFetch(null, (track != null ? $"the {track} list" : "the plugin list") + " is not valid: " + ex.Message);
         }
         catch (Exception ex)
         {
@@ -157,7 +160,9 @@ internal static partial class PluginManager
     {
         try
         {
-            if (Volatile.Read(ref _fetchedTesting) != null && Interlocked.Exchange(ref _fetchedTesting, null) is { } t && ApplyTesting(t))
+            var changed = Volatile.Read(ref _fetchedTesting) != null && Interlocked.Exchange(ref _fetchedTesting, null) is { } t && ApplyTesting(t);
+            changed |= Volatile.Read(ref _fetchedUpdates) != null && Interlocked.Exchange(ref _fetchedUpdates, null) is { } u && ApplyUpdates(u);
+            if (changed)
             {
                 if (_mainApplied && RemoteActive)
                 {
@@ -183,7 +188,7 @@ internal static partial class PluginManager
     private static void ApplyMain(ListFetch m)
     {
         _mainPending = false;
-        var problem = m.Error ?? AcceptList(m.Repo!, m.Raw!, testing: false);
+        var problem = m.Error ?? AcceptList(m.Repo!, m.Raw!, null);
         if (problem != null)
         {
             RemoteStatus = "Update check failed: " + problem + (m.Error == null ? "." : "");
@@ -277,7 +282,7 @@ internal static partial class PluginManager
             TestingList.Clear();
             return true;
         }
-        var problem = t.Error ?? AcceptList(t.Repo!, t.Raw!, testing: true);
+        var problem = t.Error ?? AcceptList(t.Repo!, t.Raw!, SignedLists.Testing);
         _testingProblem = problem;
         if (problem != null)
         {
@@ -289,6 +294,34 @@ internal static partial class PluginManager
         _lastTestingError = "";
         Fill(TestingList, t.Plugins!, "testing list");
         return true;
+    }
+
+    // True when the updates changed. Without this list the main list still works, so a failure is only logged.
+    private static bool ApplyUpdates(ListFetch u)
+    {
+        if (u.Missing)
+        {
+            var had = UpdatesList.Count > 0;
+            UpdatesList.Clear();
+            return had;
+        }
+        var problem = u.Error ?? AcceptList(u.Repo!, u.Raw!, SignedLists.Updates);
+        if (problem != null && problem != _lastUpdatesError)
+            Host.Log("updates list refused: " + problem);
+        _lastUpdatesError = problem ?? "";
+        if (problem != null)
+            return false;
+        Fill(UpdatesList, u.Plugins!, "updates list");
+        return true;
+    }
+
+    // The main list's entry, or the owner's later version of it when this ChaosGate and game can use that one.
+    private static RemotePlugin? StableOf(string name)
+    {
+        var main = RemoteList.GetValueOrDefault(name);
+        return main is { Verified: true } && UpdatesList.GetValueOrDefault(name) is { Verified: true } u
+               && SignedLists.UpdateRefusal(main.Entry, u.Entry) == null && RevokedBy(u.Manifest) == null
+               && Accepts(u.Manifest.ApiLevel) && ForThisGame(u.Manifest) ? u : main;
     }
 
     // One entry per plugin: a verified one before a refused one, then the higher version.
@@ -323,7 +356,7 @@ internal static partial class PluginManager
     {
         foreach (var name in RemoteList.Keys.Union(TestingList.Keys, StringComparer.OrdinalIgnoreCase).ToList())
         {
-            var st = RemoteList.GetValueOrDefault(name);
+            var st = StableOf(name);
             var te = TestingList.GetValueOrDefault(name);
             var pick = SignedLists.PickTrack(st is { Verified: true } ? st.Entry.Version : null, StableListed(name),
                 te is { Verified: true } ? te.Entry.Version : null, State.Testing, OptedIn(name));
@@ -614,7 +647,7 @@ internal static partial class PluginManager
                         continue;
                     PluginSignature.Normalize(p);
                     var t = Perf.Now;
-                    var bad = PluginSignature.Check(p, OfficialKeys.Ed25519);
+                    var bad = PluginSignature.Check(p, OfficialKeys.For(p.Track));
                     _signatureTicks += Perf.Now - t;
                     if (bad != null)
                     {

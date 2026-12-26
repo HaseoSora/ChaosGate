@@ -12,14 +12,15 @@ internal static partial class PluginManager
     public const string WaitingText = "Waiting for an update for this game version.";
     public const string ConflictText = "Not loaded because an official plugin has this name or one very like it.";
 
-    private static ListStore? _listStore, _testingStore;
+    private static ListStore? _listStore, _testingStore, _updatesStore;
     private static ClientBlock? _overlayOff;
     private static string? _clientVersion, _clientSha;
     private static readonly HashSet<string> HoldLogged = new(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> HeldNames = new(StringComparer.OrdinalIgnoreCase);
 
     private static ListStore Lists => _listStore ??= new ListStore(Path.Combine(Host.HomeDir, "plugin-list.json"), OfficialKeys.Ed25519);
-    private static ListStore TestingLists => _testingStore ??= new ListStore(Path.Combine(Host.HomeDir, "plugin-list-testing.json"), OfficialKeys.Ed25519, testing: true);
+    private static ListStore TestingLists => _testingStore ??= new ListStore(Path.Combine(Host.HomeDir, "plugin-list-testing.json"), OfficialKeys.Ed25519, SignedLists.Testing);
+    private static ListStore UpdatesLists => _updatesStore ??= new ListStore(Path.Combine(Host.HomeDir, "plugin-list-updates.json"), OfficialKeys.Updates, SignedLists.Updates);
 
     public static ListHeader? ListHeader => Lists.Header;
     public static ListHeader? TestingHeader => TestingLists.Header;
@@ -27,7 +28,7 @@ internal static partial class PluginManager
     // The cached list is read in every build, so revocations hold offline and with the GitHub source off.
     private static void LoadListCache()
     {
-        foreach (var (store, what) in new[] { (Lists, "plugin list"), (TestingLists, "testing list") })
+        foreach (var (store, what) in new[] { (Lists, "plugin list"), (TestingLists, "testing list"), (UpdatesLists, "updates list") })
         {
             if (store.Load() is { } bad)
                 Host.Log($"cached {what} ignored: {bad}");
@@ -115,10 +116,18 @@ internal static partial class PluginManager
         var memo = CheckMemo();
         if (memo && RevokedMemo.TryGetValue(m, out var r))
             return r;
-        r = SignedLists.RevokedFor(m.InternalName, m.Version, Lists.Header, SignedLists.ReleasedIn(Lists.Repo, m.InternalName), TestingLists.Header);
+        r = SignedLists.RevokedFor(m.InternalName, m.Version, Lists.Header, Released(m.InternalName), TestingLists.Header);
         if (memo)
             RevokedMemo[m] = r;
         return r;
+    }
+
+    private static List<string>? Released(string name)
+    {
+        var main = SignedLists.ReleasedIn(Lists.Repo, name);
+        if (main != null && SignedLists.ReleasedIn(UpdatesLists.Repo, name) is { } more)
+            main.AddRange(more);
+        return main;
     }
 
     public static bool ForThisGame(PluginManifest m)
@@ -204,14 +213,14 @@ internal static partial class PluginManager
     }
 
     // Render thread. Null when taken, else why the fetched list was refused (older, or a different list with the same serial).
-    private static string? AcceptList(PluginRepo verified, byte[] raw, bool testing)
+    private static string? AcceptList(PluginRepo verified, byte[] raw, string? track)
     {
-        var refused = (testing ? TestingLists : Lists).Accept(verified, raw, out var saveError);
+        var refused = (track switch { SignedLists.Testing => TestingLists, SignedLists.Updates => UpdatesLists, _ => Lists }).Accept(verified, raw, out var saveError);
         Invalidate();
         if (refused != null)
             return refused;
         if (saveError != null)
-            Host.Log((testing ? "testing" : "plugin") + " list cache not saved: " + saveError);
+            Host.Log((track ?? "plugin") + " list cache not saved: " + saveError);
         return null;
     }
 
@@ -221,7 +230,7 @@ internal static partial class PluginManager
         var memo = CheckMemo();
         if (memo && ListedMemo.TryGetValue(m, out var hit))
             return hit;
-        hit = Find(Lists.Repo) ?? Find(TestingLists.Repo);
+        hit = Find(Lists.Repo) ?? Find(UpdatesLists.Repo) ?? Find(TestingLists.Repo);
         if (memo)
             ListedMemo[m] = hit;
         return hit;

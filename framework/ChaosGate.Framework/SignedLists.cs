@@ -16,7 +16,7 @@ internal sealed class Revocation
 /// <summary>Signed header of pluginmaster.json. Its signature also covers every entry's name, version, zip hash and clients.</summary>
 internal sealed class ListHeader
 {
-    // "testing" for pluginmaster-testing.json, absent for the main list; it selects the signing domain.
+    // "testing" for pluginmaster-testing.json, "updates" for pluginmaster-updates.json, absent for the main list; it selects the signing domain.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Track { get; set; }
     public long Serial { get; set; }
@@ -49,7 +49,10 @@ internal static partial class SignedLists
     public const int MaxRevoked = 500, MaxBlocks = 100, MaxClients = 16, MaxReason = 200, MaxHistory = 20, MaxHistoryLine = 200;
     public const string All = "all";
     public const string Testing = "testing";
-    public const string StableListName = "pluginmaster.json", TestingListName = "pluginmaster-testing.json";
+    // Later versions of listed plugins by other authors, signed on GitHub with OfficialKeys.Updates.
+    public const string Updates = "updates";
+    public const string OurAuthor = "ChaosGate";
+    public const string StableListName = "pluginmaster.json", TestingListName = "pluginmaster-testing.json", UpdatesListName = "pluginmaster-updates.json";
     public const string WrongTrack = "the plugin list is for the other track";
     public const string OlderList = "the plugin list is older than the last one seen";
     public const string SameSerialDiffers = "the plugin list differs from the last one seen with the same serial";
@@ -57,6 +60,7 @@ internal static partial class SignedLists
 
     private const string ListDomain = "chaosgate-list-1";
     private const string TestingListDomain = "chaosgate-testing-list-1";
+    private const string UpdatesListDomain = "chaosgate-updates-list-1";
     private const string SafetyDomain = "chaosgate-safety-1";
 
     // A client version as the exe reports it ("v0.1.720a" is stored as "0.1.720a"), or the exe's SHA-256.
@@ -93,7 +97,7 @@ internal static partial class SignedLists
     /// <summary>Normalises the entries and gives each the track of its list header; an entry's own Track field is ignored.</summary>
     public static void MarkTrack(PluginRepo repo)
     {
-        var track = IsTesting(repo.List) ? Testing : null;
+        var track = repo.List?.Track is Testing or Updates ? repo.List.Track : null;
         foreach (var p in repo.Plugins)
         {
             PluginSignature.Normalize(p);
@@ -103,6 +107,22 @@ internal static partial class SignedLists
 
     /// <summary>The testing list next to a main list address.</summary>
     public static string TestingUrl(string listUrl) => listUrl[..(listUrl.LastIndexOf('/') + 1)] + TestingListName;
+
+    /// <summary>The updates list next to a main list address.</summary>
+    public static string UpdatesUrl(string listUrl) => listUrl[..(listUrl.LastIndexOf('/') + 1)] + UpdatesListName;
+
+    /// <summary>Null when update may stand in for main, the plugin's verified entry in the main list, else the reason.
+    /// The updates key can therefore not add a plugin, rename one, or touch ours.</summary>
+    public static string? UpdateRefusal(SignedPlugin? main, SignedPlugin update)
+    {
+        if (main == null || main.InternalName != update.InternalName)
+            return "it is not in the main list";
+        if (main.Author.Trim().Length == 0 || main.Author.Trim().Equals(OurAuthor, StringComparison.OrdinalIgnoreCase))
+            return "it is not a plugin by another author";
+        if (main.Author != update.Author || main.Name != update.Name)
+            return "its name or author differs from the main list";
+        return CompareVersions(update.Version, main.Version) > 0 ? null : "the main list has this version or a higher one";
+    }
 
     /// <summary>Which list's entry a plugin is offered from; versions are those of verified entries. A testing version needs the testing setting,
     /// plus the opt-in when the main list names the plugin at all (stableListed), and replaces a stable version only when higher.</summary>
@@ -222,7 +242,7 @@ internal static partial class SignedLists
     public static byte[] ListPayload(ListHeader h, IEnumerable<SignedPlugin> entries)
     {
         var inv = CultureInfo.InvariantCulture;
-        var f = new List<string> { IsTesting(h) ? TestingListDomain : ListDomain, h.Serial.ToString(inv), h.Generated, h.Revoked.Count.ToString(inv) };
+        var f = new List<string> { h.Track switch { Testing => TestingListDomain, Updates => UpdatesListDomain, _ => ListDomain }, h.Serial.ToString(inv), h.Generated, h.Revoked.Count.ToString(inv) };
         foreach (var r in h.Revoked)
             f.AddRange(new[] { r.InternalName, r.UpTo, r.Reason });
         var list = entries.OrderBy(p => p.InternalName, StringComparer.Ordinal).ThenBy(p => p.Version, StringComparer.Ordinal)
@@ -248,8 +268,8 @@ internal static partial class SignedLists
     }
 
     /// <summary>As CheckList, and the list must be of the given track.</summary>
-    public static string? CheckList(PluginRepo repo, IReadOnlyList<string> trustedKeys, bool testing) =>
-        CheckList(repo, trustedKeys) ?? (IsTesting(repo.List) != testing ? WrongTrack : null);
+    public static string? CheckList(PluginRepo repo, IReadOnlyList<string> trustedKeys, string? track) =>
+        repo.List != null && repo.List.Track != track ? WrongTrack : CheckList(repo, trustedKeys);
 
     /// <summary>Null when the list has a well formed header signed by a trusted key over all its entries, else the reason.</summary>
     public static string? CheckList(PluginRepo repo, IReadOnlyList<string> trustedKeys)
@@ -257,12 +277,14 @@ internal static partial class SignedLists
         var h = repo.List;
         if (h == null)
             return "the plugin list is not signed";
-        if (h.Track is not (null or Testing))
+        if (h.Track is not (null or Testing or Updates))
             return "unknown list track";
         if (h.Serial < 1)
             return "invalid list serial";
         if (!ValidTime(h.Generated))
             return "invalid list time";
+        if (h.Track == Updates && h.Revoked.Count > 0)
+            return "the updates list cannot revoke";
         if (h.Revoked.Count > MaxRevoked || h.Revoked.Any(r => !ValidRevocation(r)))
             return "invalid revocation";
         if (repo.Plugins.Any(p => p.Clients.Length > MaxClients || p.Clients.Any(c => !ValidClient(c))))
@@ -352,13 +374,13 @@ internal sealed class ListStore
 {
     private readonly string _path;
     private readonly IReadOnlyList<string> _keys;
-    private readonly bool _testing;
+    private readonly string? _track;
 
-    public ListStore(string path, IReadOnlyList<string> keys, bool testing = false)
+    public ListStore(string path, IReadOnlyList<string> keys, string? track = null)
     {
         _path = path;
         _keys = keys;
-        _testing = testing;
+        _track = track;
     }
 
     public ListHeader? Header { get; private set; }
@@ -376,7 +398,7 @@ internal sealed class ListStore
         try
         {
             var repo = SignedLists.ParseRepo(File.ReadAllBytes(_path));
-            if (SignedLists.CheckList(repo, _keys, _testing) is { } bad)
+            if (SignedLists.CheckList(repo, _keys, _track) is { } bad)
                 return bad;
             Header = repo.List;
             Repo = repo;
@@ -395,7 +417,7 @@ internal sealed class ListStore
     {
         saveError = null;
         var h = verified.List!;
-        if (SignedLists.IsTesting(h) != _testing)
+        if (h.Track != _track)
             return SignedLists.WrongTrack;
         var hash = SignedLists.PayloadHash(SignedLists.ListPayload(h, verified.Plugins));
         if (Header != null && h.Serial < Header.Serial)
