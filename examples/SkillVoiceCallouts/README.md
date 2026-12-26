@@ -1,4 +1,4 @@
-# Skill Voice Callouts 1.0.1
+# Skill Voice Callouts 1.0.2
 
 Optional English and Japanese voice callouts when a player's named weapon
 skill or spell executes. The local character's class determines which voices
@@ -53,6 +53,8 @@ the installed plugins directory. The framework itself is not copied.
 To also check the full compatible FLAC archive locally:
 
     dotnet run -c Release --project tests/VoiceTests.csproj -- --pack-only "<voice archive path>"
+
+Local callouts ignore the act=0 cleanup phase at the end of extended spells; distinct casts remain independent without a cooldown. Live v1.0.2 Wavemaster testing confirmed 10 genuine spell executions and 10 callouts, with no duplicate cleanup callouts. Remote-player detection is unchanged.
 
 The tests include native layout decoders, local and remote skill execution
 deduplication, scene transitions, model routing, invalid/foreign actor and

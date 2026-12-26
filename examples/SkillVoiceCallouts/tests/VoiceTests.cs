@@ -84,6 +84,33 @@ class Tests
         Require(!detector.Observe(123,a with {Generation=11,SkillId=181,Act=18,Flags=2,State=1}),"Duplicate spell phase");
         Require(!detector.Observe(123,a with {Generation=12,SkillId=181,Act=4,Flags=1,State=0}),"Unconfirmed cast fired");
         Require(!detector.Observe(123,a with {Generation=13,SkillId=0,Flags=0}),"Cancelled cast fired");
+        // Reported live v1.0.1 log: the real cast (act=17) is followed
+        // by a different generation (act=0) still carrying execution flags.
+        // Merrows Pha is intentionally cast twice with separate requests.
+        detector.Reset();
+        Require(!detector.Observe(123,a with {Generation=1,SkillId=0,Flags=0,Act=0}),"Idle baseline for extended spells");
+        var longSpells=new[]{(request:2u,skill:(ushort)224,requestAct:(byte)5),
+            (request:9u,skill:(ushort)224,requestAct:(byte)5),
+            (request:15u,skill:(ushort)240,requestAct:(byte)5),
+            (request:19u,skill:(ushort)284,requestAct:(byte)0),
+            (request:22u,skill:(ushort)208,requestAct:(byte)5)};
+        foreach(var cast in longSpells){
+            var request=new LocalAction(cast.request,cast.skill,1,cast.requestAct,1,0);
+            var execute=request with {Generation=cast.request+1,Flags=2,Act=17};
+            var cleanup=execute with {Generation=cast.request+2,Act=0};
+            Require(!detector.Observe(123,request),"Extended spell request must not play");
+            Require(detector.Observe(123,execute),"Extended spell execution must play");
+            Require(!detector.Observe(123,execute),"Repeated execution frame must not play");
+            Require(!detector.Observe(123,execute with {State=1}),"Extended spell finishing phase must not play");
+            Require(!detector.Observe(123,cleanup),"Extended spell cleanup must not replay");
+            Require(!detector.Observe(123,cleanup),"Repeated cleanup frame must not play");
+            Require(!detector.Observe(123,cleanup with {State=2}),"Inactive cleanup must not play");
+        }
+        // If sampling misses the short request, a true nonzero execution
+        // still plays even for the same skill immediately after cleanup.
+        Require(detector.Observe(123,new LocalAction(25,208,2,17,1,0)),"Same skill execution without observed request missed");
+        Require(!detector.Observe(123,new LocalAction(26,208,2,0,1,0)),"Cleanup without observed request replayed");
+        Console.WriteLine("PASS: replay of five live Pha/summon casts, no duplicate cleanup callouts; consecutive same-skill casts preserved.");
         for(int c=0;c<6;c++){
             int first=new[]{6,33,60,96,123,150}[c];
             Require(LocalCastDetector.ClassFor(first,c)==c,"Class skill mapping");

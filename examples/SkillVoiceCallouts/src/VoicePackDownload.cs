@@ -29,7 +29,7 @@ public static class VoicePackDownload
         var token=timeout.Token;
         using var handler=new HttpClientHandler{AllowAutoRedirect=false,UseCookies=false};
         using var client=new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan};
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("SkillVoiceCallouts/1.0.1");
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("SkillVoiceCallouts/1.0.2");
         var uri=new Uri(Url);
         for(int i=0;i<6;i++){
             if(!Allowed(uri))throw new InvalidDataException("Unexpected voice pack download host or scheme.");

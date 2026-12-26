@@ -65,7 +65,7 @@ public sealed class Plugin : IChaosPlugin
         live=new LiveCastSource(ctx);
         ctx.Update+=Update;
         LoadPack();
-        ctx.Log.Info("Skill Voice Callouts 1.0.1 loaded; session capture waits until a playable scene, no root watch during normal play.");
+        ctx.Log.Info("Skill Voice Callouts 1.0.2 loaded; session capture waits until a playable scene, no root watch during normal play.");
     }
     void Save(){try{context?.SaveConfig(config);}catch(Exception e){context?.Log.Error(e,"Could not save voice settings");}}
     void LoadPack()

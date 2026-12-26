@@ -19,7 +19,10 @@ public readonly record struct LocalAction(uint Generation, ushort SkillId, ushor
     public bool Active => State < 2 && Drawn < 2;
     // Live logs show request flag 0x0001 followed by execution flag 0x0002,
     // with a new generation for each. Only the execution is voiced.
-    public bool Executing => Active && (Flags & 3)==2;
+    // Extended spells emit a new generation with execution flags still set
+    // but act=0 after the cast animation. It is cleanup, not a new cast.
+    // Do not use a time cooldown: successive genuine casts must still play.
+    public bool Executing => Active && (Flags & 3)==2 && Act!=0;
     public bool NamedSkill => SkillId >= VoiceCatalog.SkillMin && SkillId <= VoiceCatalog.SkillMax;
     public static LocalAction Read(ReadOnlySpan<byte> bytes) => new(
         BinaryPrimitives.ReadUInt32LittleEndian(bytes[0x20..]),
