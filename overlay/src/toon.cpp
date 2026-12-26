@@ -22,6 +22,7 @@
 #include "place.h"
 #include "scenery.h"
 #include "shadow.h"
+#include "shapes.h"
 #include "ultrawide.h"
 #endif
 
@@ -33,13 +34,20 @@ constexpr std::string_view kLast = "o.depth = floor(i.pos.z * 4294967296.0) / 42
 constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
 constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
+constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
+constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), i.pos.w == 1.0 && (p & 0xC00000u) == 0u));";
 constexpr size_t kMaxText = 0x4000;
 
 // The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
 // angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
-// reads only when z > 0. z < 0 is an outline.
+// reads only when z > 0. z is -1 on an outline, else -4 minus the colour of the shadow.
+// The lowest bit of the picture's alpha says scene (1) or flat drawing over it (0); the present shader reads it.
 constexpr uint32_t kMarked = 1u << 25;
-constexpr std::string_view kToon = R"(fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
+constexpr std::string_view kToon = R"(fn scene_mark(a: f32, flat_drawn: bool) -> f32 {
+let v = u32(a * 255.0 + 0.5);
+return f32(select(v | 1u, v & 254u, flat_drawn)) / 255.0;
+}
+fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
 let k = i.colour.r;
 let e = abs(i.colour.g);
@@ -48,13 +56,19 @@ let v = fwidth(e) + 0.01;
 if ((i.params & 0x2800000u) != 0x2000000u) { return i.colour; }
 let c = unpack4x8unorm(i.region);
 let s = i.pattern_blend;
-if (s.z < 0.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
+if (s.z == -1.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
 let edge = part(s.y, 14u) * 2.0 - 1.0;
 let soft = part(s.x, 14u) * 0.5 + w;
 let lit = smoothstep(edge - soft, edge + soft, k);
 let far = smoothstep(edge - 0.45 - soft, edge - 0.45 + soft, k);
 let hue = mix(vec3<f32>(1.0), t / max(max(t.r, max(t.g, t.b)), 0.01), f32(u32(s.x) >> 21u) / 7.0);
-let dark = hue * (vec3<f32>(1.0) - part(s.x, 0u) * vec3<f32>(1.0, 1.0, 0.92)) * (1.0 - (1.0 - far) * part(s.x, 7u));
+let m = f32(u32(s.y) >> 21u) / 7.0;
+let deep = part(s.x, 0u) * mix(1.0, mix(1.3, 0.62, dot(t, vec3<f32>(0.3, 0.59, 0.11))), m);
+let warm = smoothstep(-0.02, 0.18, t.r - t.b);
+let kind = mix(vec3<f32>(0.84, 0.94, 1.12), vec3<f32>(1.03, 0.92, 0.82), warm);
+let n = -4.0 - s.z;
+let area = mix(vec3<f32>(part(n, 0u), part(n, 7u), part(n, 14u)) * (127.0 / 63.0), vec3<f32>(1.0), 0.6 * warm * m);
+let dark = hue * mix(vec3<f32>(1.0), kind, m) * area * (vec3<f32>(1.0) - deep * vec3<f32>(1.0, 1.0, 0.92)) * (1.0 - (1.0 - far) * part(s.x, 7u));
 let rim = lit * (1.0 - smoothstep(0.3 - v, 0.3 + v, e)) * part(s.y, 0u);
 let h = (k + e) / (c.a * 2.0 + 0.01);
 let shine = lit * smoothstep(0.95 - w, 0.95 + w, h) * part(s.y, 7u);
@@ -101,11 +115,12 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
     }
     std::string out = ink::Compact(source);
     if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
-        Count(out, "25u") != 0 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
+        Count(out, "25u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
         why = "the shader changed";
         return false;
     }
     out.replace(out.find(kColour), kColour.size(), kColourToon);
+    out.replace(out.find(kAlpha), kAlpha.size(), kAlphaMarked);
     out.insert(out.find(kFragment), kToon);
     if (wide) {
         constexpr std::string_view pos = "o.pos = v.clip;";
@@ -255,7 +270,19 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     const float cast = std::clamp(0.5f * power / 0.12f, 0.0f, 1.0f);
     d.shade = float(Bits(style.shadow * cast) | Bits(style.deep * cast) << 7 | Bits(style.soft) << 14 |
                     uint32_t(std::clamp(style.rich * cast, 0.0f, 1.0f) * 7.0f + 0.5f) << 21);
-    d.shine = float(Bits(style.rim * cast) | Bits(style.highlight * cast) << 7 | Bits(style.edge * 0.5f + 0.5f) << 14);
+    d.shine = float(Bits(style.rim * cast) | Bits(style.highlight * cast) << 7 | Bits(style.edge * 0.5f + 0.5f) << 14 |
+                    uint32_t(std::clamp(style.material, 0.0f, 1.0f) * 7.0f + 0.5f) << 21);
+    // What the main light does not reach has the colour of the ambient light, at the same brightness. 63 is 1.
+    float all[3];
+    for (int c = 0; c < 3; c++)
+        all[c] = float(d.lit >> (8 * c) & 255u);
+    const float dim = Bright(l.ambient), much = dim > 0.02f ? std::clamp(style.place, 0.0f, 1.0f) : 0.0f;
+    uint32_t tone = 0;
+    for (int c = 0; c < 3; c++) {
+        const float turned = much > 0.0f ? std::pow(l.ambient[c] / dim * Bright(all) / std::max(all[c], 1.0f), 1.5f) : 1.0f;
+        tone |= Bits((1.0f + (std::clamp(turned, 0.5f, 1.5f) - 1.0f) * much) * (63.0f / 127.0f)) << (7 * c);
+    }
+    d.tint = -4.0f - float(tone);
     return d;
 }
 
@@ -299,6 +326,7 @@ void Mark(const Draw& d, uint8_t* vertex, size_t count)
         std::memcpy(vertex + 0x34, &d.lit, 4);
         std::memcpy(vertex + 0x38, &d.shade, 4);
         std::memcpy(vertex + 0x3C, &d.shine, 4);
+        std::memcpy(vertex + 0x40, &d.tint, 4);
     }
 }
 
@@ -576,6 +604,9 @@ void Shade(const Context& c, float* colour, size_t count)
     const Style& style = g_styles[g_style.load(std::memory_order_acquire)];
     Angles(**c.lights, reinterpret_cast<const float*>(slot[-3]), reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
            colour, count, t_head ? HeadStyle(style).side : style.side);
+    // Too far away to see. The matrix' last part of w is the distance.
+    if (!c.begin && count == c.normals->size && slot[-3] && reinterpret_cast<const float*>(slot[-3])[15] < 5000.0f)
+        shapes::Smooth(c.mesh, reinterpret_cast<const float*>(c.normals->data), colour, count);
 }
 
 // The converter keeps the points on screen, 4 floats each, in a Vec 0x2C0 below its lights argument.
@@ -910,8 +941,12 @@ extern "C" int CgToonState() { return cg::toon::g_state; }
 extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
 {
     using namespace cg::toon;
-    if (!g_ready || !style || size != sizeof(Style))
+    if (!g_ready || !style || (size != sizeof(Style) && size != offsetof(Style, material)))
         return 0;
+    // Inkwell up to 0.9.2 sends the style without the last two.
+    Style given{};
+    std::memcpy(&given, style, size);
+    style = &given;
     if (std::memcmp(&g_styles[g_style.load()], style, sizeof(Style)) != 0)
         cg::scenery::Redo();
     const uint32_t next = (g_style.load() + 1) % 8;
@@ -919,8 +954,8 @@ extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
     g_style.store(next, std::memory_order_release);
     g_on = style->cel != 0;
     cg::inklog::Line("settings: cel %u, outline %u, shadow %.2f, second %.2f, soft %.2f, colour %.2f, size %.2f, highlight %.2f, rim %.2f, "
-                     "side light %.2f, face %.2f", style->cel, style->line, style->shadow, style->deep, style->soft, style->rich, style->edge,
-                     style->highlight, style->rim, style->side, style->face);
+                     "side light %.2f, face %.2f, material %.2f, place %.2f", style->cel, style->line, style->shadow, style->deep, style->soft, style->rich, style->edge,
+                     style->highlight, style->rim, style->side, style->face, style->material, style->place);
     return 1;
 }
 #endif

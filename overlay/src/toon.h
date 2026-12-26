@@ -38,6 +38,8 @@ struct Style {
     float thin;      // width left on far models
     float side;      // how far the light comes down to the side, 1 = almost level
     float face;      // lighter, smaller shadows on heads
+    float material;  // skin, metal, light and dark cloth each take a shadow of their own
+    float place;     // shadows take the colour of the area's own light
 };
 
 // What the shader needs per draw.
@@ -45,6 +47,7 @@ struct Draw {
     float shade, shine;
     uint32_t lit, line;
     float focal;  // clip units a unit of height takes at distance 1
+    float tint;   // the colour of the shadow, packed; -4 and below
 };
 Draw Describe(const Lights& lights, const float* matrix, const Style& style);
 
