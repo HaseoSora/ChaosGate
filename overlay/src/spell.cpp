@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 
@@ -28,7 +29,7 @@ using Play = void* (*)(void*, void*, const Events*);
 Play g_play;
 
 // The client's numbers for its events, with the places of the position and the skill in each. Offsets are bytes.
-enum : uint32_t { kBless = 0x2C, kHeal = 0x2E, kCure = 0x30, kBlast = 0x35, kEruption = 0x36 };
+enum : uint32_t { kCast = 0x26, kBless = 0x2C, kHeal = 0x2E, kCure = 0x30, kBlast = 0x35, kEruption = 0x36 };
 struct Look {
     uint32_t kind;
     uint8_t at, skill;
@@ -98,6 +99,12 @@ void Light(const uint8_t* e)
             inklog::Line("spell light: event %02X, skill %u, at %.0f %.0f %.0f", kind, skill, glow.at[0], glow.at[1], glow.at[2]);
         return;
     }
+    if (!inklog::On() || kind == kCast)
+        return;
+    char hex[0x50 * 2 + 0x50 / 4 + 1], *p = hex;
+    for (int i = 4; i < 0x50; i++)
+        p += snprintf(p, 4, i % 4 ? "%02x" : " %02x", e[i]);
+    inklog::Line("spell event without a light: %02X%s", kind, hex);
 }
 
 void* Played(void* out, void* scene, const Events* events)
