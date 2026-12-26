@@ -331,7 +331,7 @@ FillBounds ChatBounds(const std::string& xml)
 {
     // Settings may change after pipeline compilation. Cover the full chat
     // surface, including the input row, independent of the startup XML.
-    return {.65f,-.9999f,.525f};
+    return {.65f,-.9999f,2.1f};
 }
 
 // World vertex shader: Position.x * k, and stock chat fill quads moved left by (1 - k) in clip space.
@@ -360,8 +360,8 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
     Put(out, code, 0, functionStart);
     Put(out, constants);
     Put(out, declarations);
-    // Below the original chat window, the status portrait shares the solid
-    // fill UV. Allow for rounding of both bottom corners across HUD scales.
+    // The character preview shares the chat fill UV. Exclude its four
+    // corners locally so tall tabs can cross the portrait top row.
     constexpr uint32_t first = chatBackdropBound;
     const uint32_t guards[] = {
         0x4002b, 3, first, Bits(-.650f),
@@ -370,6 +370,8 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
         0x4002b, 3, first+9, Bits(-.464f),
         0x4002b, 3, first+10, Bits(-.0635f),
         0x4002b, 3, first+11, Bits(-.0535f),
+        0x4002b, 3, first+18, Bits(.533f),
+        0x4002b, 3, first+19, Bits(.547f),
     };
     Put(out, guards);
     Put(out, code, functionStart, positionStore);
@@ -383,7 +385,11 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
         0x500b8, 0x65, first+4, 0x6e, first+1,
         0x500b8, 0x65, first+5, 0x6f, first+2,
         0x500a6, 0x65, first+6, first+4, first+5,
-        0x500a6, 0x65, first+7, first+3, first+6,
+        0x500b8, 0x65, first+20, 0x6f, first+18,
+        0x500ba, 0x65, first+21, 0x6f, first+19,
+        0x500a6, 0x65, first+22, first+20, first+21,
+        0x500a7, 0x65, first+23, first+3, first+22,
+        0x500a6, 0x65, first+7, first+23, first+6,
         0x500ba, 0x65, first+12, 0x6e, first+9,
         0x500b8, 0x65, first+13, 0x6e, first+10,
         0x500ba, 0x65, first+14, 0x6e, first+11,
@@ -391,13 +397,22 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
         0x500a6, 0x65, first+16, first+15, first+14,
         0x500a6, 0x65, first+17, first+16, first+7,
         0x500a7, 0x65, first+8, 0x81, first+17,
+        // Location 2 (id 19) carries vertex colour. Keep neutral and blue
+        // chat fills, excluding red and green light sprites with the same UV.
+        0x50051, 3, first+24, 19, 0,
+        0x50051, 3, first+25, 19, 1,
+        0x50051, 3, first+26, 19, 2,
+        0x500be, 0x65, first+27, first+26, first+24,
+        0x500be, 0x65, first+28, first+26, first+25,
+        0x500a7, 0x65, first+29, first+27, first+28,
+        0x500a7, 0x65, first+30, first+8, first+29,
     };
     Put(out,predicate);
     const auto tail=out.size();
     out.insert(out.end(),chatBackdropPosition+at,std::end(chatBackdropPosition));
-    out[tail+3]=first+8;
+    out[tail+3]=first+30;
     Put(out, code, positionStore + 3, words);
-    out[kBound] = first+18;
+    out[kBound] = first+31;
     code.swap(out);
     return true;
 }
@@ -636,7 +651,7 @@ ChatClip AdaptiveChat(int l,int y,int r,int end) {
     if(l<=32 && w>=240 && h>=64 && end>=1976 && end<3520 && w<=3376)
         return {true,kBodyLow};
     // Short tab, channel and dropdown clips on the left.
-    if(y>=832 && h>=16 && h<=320 && w>=16 && w<=820 &&
+    if((y>=832 || (l<=2200 && w>=h*1.35 && w<=h*2.95)) && h>=16 && h<=320 && w>=16 && w<=820 &&
        ((l<=32 && w>=h*.9 && w<=h*3.3) || (l>32 && w>=h*1.35 && w<=h*2.95 && l<=2200)))
         return {true,1u};
     return {};
