@@ -27,19 +27,36 @@ constexpr std::string_view kSolid[] = {"p.pos.xy))), 1.0);", "p.pos.xy)), 1.0);"
 constexpr std::string_view kMarked[] = {"p.pos.xy))), mark(p.pos.xy));", "p.pos.xy)), mark(p.pos.xy));"};
 constexpr size_t kMaxText = 0x4000;
 
+// The game draws its HUD on a copy of the picture and this shader adds the difference.
+constexpr std::string_view kHudBegin = "@group(0) @binding(0) var original: texture_2d<f32>;";
+constexpr std::string_view kHudLast = "return background + delta;";
+constexpr std::string_view kHudStock = R"(let background = textureLoad(original, vec2<i32>(i.position.xy), 0);
+let delta = textureSampleLevel(after, linear_sampler, i.uv, 0.)
+- textureSampleLevel(before, linear_sampler, i.uv, 0.);
+return background + delta;)";
+// The mark of scene_mark (toon.cpp) after the HUD: 3 where the HUD shows, the scene's own where it left alpha alone or drew
+// a see-through quad. The HUD's copy can be smaller than the picture, so the mark cannot come out of the sum.
+constexpr std::string_view kHudMarked = R"(let s = textureLoad(original, vec2<i32>(i.position.xy), 0);
+let h = textureSampleLevel(after, linear_sampler, i.uv, 0.);
+let d = h - textureSampleLevel(before, linear_sampler, i.uv, 0.);
+let m = vec2<u32>(saturate(vec2<f32>(s.a + d.a, s.a)) * 255. + 0.5);
+let keep = abs(d.a) < 0.002 || (h.a < 0.1 && all(abs(d.rgb) < vec3<f32>(0.002)));
+return vec4<f32>(s.rgb + d.rgb, f32((m.x & 252u) | select(3u, m.y & 3u, keep)) / 255.);)";
+
 // Stored Z is linear across a flat surface on screen, so its second difference is 0 on floors and walls at any angle.
 // It is positive on the nearer side of a silhouette: the line sits on the object and is a darker shade of it.
 // The two samples of a pair must be the same whole number of texels away, or the slope of the floor shows up.
+// Lines come after the spells, so they fade where a fire is burnt out to white.
 // crt.w: bits 0-6 strength in percent, 7-11 width in quarter pixels, 12-16 threshold, 17-21 distance fade (31 = none), 22 the glow is on.
-// scene_mark in toon.cpp clears the lowest bit of alpha where the HUD is drawn; it gets no line. mark hands that on in the
-// frame's alpha while the glow (post.h) is on, which sets it back to 1.
+// The two lowest bits of alpha are scene_mark's (toon.cpp): only 2 gets lines. While the glow (post.h) is on, mark hands on
+// 0 for the HUD and 1 for the rest in the frame's alpha, which the glow sets back to 1.
 constexpr std::string_view kInk = R"(fn scene_at(p: vec2<i32>) -> vec4<f32> {
 let c = textureLoad(src, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(src)) - vec2<i32>(1)), 0);
-return vec4<f32>(c.rgb, f32(u32(c.a * 255.0 + 0.5) & 1u));
+return vec4<f32>(c.rgb, f32(u32(c.a * 255.0 + 0.5) & 3u));
 }
 fn mark(position: vec2<f32>) -> f32 {
 if (effects.crt.w < 4194304.0) { return 1.0; }
-return scene_at(vec2<i32>((display_uv(position) - crtc.offset.xy) * vec2<f32>(textureDimensions(src)))).a;
+return select(1.0, 0.0, scene_at(vec2<i32>((display_uv(position) - crtc.offset.xy) * vec2<f32>(textureDimensions(src)))).a == 3.0);
 }
 fn ink_z(p: vec2<i32>) -> f32 {
 let hi = vec2<i32>(textureDimensions(scene_depth)) - vec2<i32>(1);
@@ -51,7 +68,8 @@ if ((v & 127u) == 0u) { return 1.0; }
 let dims = vec2<f32>(textureDimensions(scene_depth));
 let p = vec2<i32>(floor((uv - crtc.offset.xy) * dims));
 let z = ink_z(p);
-if (z <= 0.0 || scene_at(vec2<i32>((uv - crtc.offset.xy) * vec2<f32>(textureDimensions(src)))).a == 0.0) { return 1.0; }
+let c = scene_at(vec2<i32>((uv - crtc.offset.xy) * vec2<f32>(textureDimensions(src))));
+if (z <= 0.0 || c.a != 2.0) { return 1.0; }
 let reach = f32((v >> 7u) & 31u) * 0.25 * dims / crtc.viewport.zw;
 let low = 0.01 * f32(((v >> 12u) & 31u) + 1u);
 let dirs = array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1), vec2<i32>(1, -1));
@@ -69,6 +87,7 @@ if (fade < 31u) {
 let start = exp2(-8.0 - 0.5 * f32(fade));
 line *= smoothstep(start * 0.25, start, z);
 }
+line *= 1.0 - smoothstep(0.85, 1.0, min(c.r, min(c.g, c.b)));
 return 1.0 - line * f32(v & 127u) * 0.01;
 }
 )";
@@ -159,6 +178,39 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
     return true;
 }
 
+bool RewriteHud(char* text, size_t size, std::string& why)
+{
+    std::string out = Compact(std::string_view(text, size));
+    if (Count(out, kHudStock) != 1) {
+        why = "the shader changed";
+        return false;
+    }
+    out.replace(out.find(kHudStock), kHudStock.size(), kHudMarked);
+    out = Squeeze(out);
+    if (out.size() > size) {
+        why = "no room (" + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes)";
+        return false;
+    }
+    out.resize(size, ' ');
+    std::memcpy(text, out.data(), size);
+    return true;
+}
+
+char* FindHud(char* data, size_t size, size_t& length)
+{
+    const std::string_view all(data, size);
+    const size_t at = all.find(kHudBegin);
+    if (at == std::string_view::npos)
+        return nullptr;
+    const std::string_view text = all.substr(at, kMaxText);
+    const size_t last = text.find(kHudLast);
+    const size_t end = last == std::string_view::npos ? last : text.find("\n}", last);
+    if (end == std::string_view::npos || text.find('\0') < end)
+        return nullptr;
+    length = end + 2;
+    return data + at;
+}
+
 char* Find(char* data, size_t size, size_t& length)
 {
     const std::string_view all(data, size);
@@ -180,6 +232,8 @@ namespace {
 
 // Where client 0.1.825a keeps the text; anywhere else costs a scan of the read-only data.
 constexpr uint32_t kHintRva = 0x376C020;
+// The HUD's shader is within this many bytes of the present shader.
+constexpr size_t kHudNear = 0x10000;
 std::atomic<bool> g_marks{false};
 
 } // namespace
@@ -208,6 +262,32 @@ char* Once(char* (*find)(char*, size_t, size_t&), char* data, size_t size, size_
     size_t other = 0;
     return text && !find(text + length, size - size_t(text + length - data), other) ? text : nullptr;
 }
+
+namespace {
+
+bool Write(char* text, const std::string& copy)
+{
+    DWORD old = 0;
+    if (!VirtualProtect(text, copy.size(), PAGE_READWRITE, &old))
+        return false;
+    std::memcpy(text, copy.data(), copy.size());
+    VirtualProtect(text, copy.size(), old, &old);
+    return true;
+}
+
+void EditHud(char* data, size_t size, const char* present)
+{
+    const size_t at = size_t(present - data), from = at > kHudNear ? at - kHudNear : 0;
+    size_t length = 0;
+    char* text = FindHud(data + from, (size - from > 2 * kHudNear ? 2 * kHudNear : size - from), length);
+    std::string copy(text ? text : "", length), why = "not found";
+    if (!text || !RewriteHud(copy.data(), length, why))
+        Log("ink: see-through HUD parts hide outlines and glow, %s", why.c_str());
+    else if (!Write(text, copy))
+        Log("ink: the HUD shader could not be written (%lu)", GetLastError());
+}
+
+} // namespace
 
 void EditShader(bool vulkan)
 {
@@ -246,14 +326,12 @@ void EditShader(bool vulkan)
         Log("ink: off, %s", why.c_str());
         return;
     }
-    DWORD old = 0;
-    if (!VirtualProtect(text, length, PAGE_READWRITE, &old)) {
+    if (!Write(text, copy)) {
         Log("ink: off, the shader text could not be written (%lu)", GetLastError());
         return;
     }
-    std::memcpy(text, copy.data(), length);
     g_marks = true;
-    VirtualProtect(text, length, old, &old);
+    EditHud(data, size, text);
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&f);
     Log("ink: outlines added to the present shader at +0x%llX in %lld us", (unsigned long long)(text - image),

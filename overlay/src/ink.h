@@ -20,6 +20,10 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide = false);
 // Finds the present shader in a block of memory. Null when it is missing or its end is not found.
 char* Find(char* data, size_t size, size_t& length);
 
+// The same for the shader that puts the HUD into the picture.
+bool RewriteHud(char* text, size_t size, std::string& why);
+char* FindHud(char* data, size_t size, size_t& length);
+
 // Drops // comments and leading blanks, which makes the room an edit needs. WGSL has no string literals.
 std::string Compact(std::string_view text);
 

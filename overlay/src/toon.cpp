@@ -35,18 +35,20 @@ constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
 constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
 constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
-constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), i.pos.w == 1.0 && (p & 0xC00000u) == 0u));";
+constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), select(2 - i32((p >> 29u) & 1u), 3, i.pos.w == 1.0 && (p & 0x40C00000u) == 0u)));\n"
+                                          "if ((p & 0x10000000u) != 0u && a < 0.75) { discard; }";
 constexpr size_t kMaxText = 0x4000;
 
 // The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
 // angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
 // reads only when z > 0. z is -1 on an outline, else -4 minus the colour of the shadow.
-// The lowest bit of the picture's alpha says scene (1) or flat drawing over it (0); the present shader reads it.
+// The two lowest bits of the picture's alpha say scene (2), a sprite in the scene (1: glows, but its depth is no edge to
+// outline) or flat drawing over it (3, so that opaque stays 255); the present shader reads them. Blending reads this alpha
+// too, so it moves by the least that gives those bits.
 constexpr uint32_t kMarked = 1u << 25;
-constexpr std::string_view kToon = R"(fn scene_mark(a: f32, flat_drawn: bool) -> f32 {
-let v = u32(a * 255.0 + 0.5);
-return f32(select(v | 1u, v & 254u, flat_drawn)) / 255.0;
-}
+// Set by Flat, unused by the client: nothing to see where alpha is 0, a sprite that writes depth, part of the scene.
+constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
+constexpr std::string_view kToon = R"(fn scene_mark(a: f32, m: i32) -> f32 { return f32(max((i32(a * 255.0 + 0.5) - m + 1) >> 2u, 0) * 4 + m) / 255.0; }
 fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
 let k = i.colour.r;
@@ -129,7 +131,7 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
         out.insert(out.find(pos) + pos.size(), R"(
 let x = v.clip.x;
 let y = v.clip.y;
-let chat = v.clip.w == 1.0 && all(v.uv == vec2<f32>(0.001953125)) && v.params == 0u &&
+let chat = v.clip.w == 1.0 && all(v.uv == vec2<f32>(0.001953125)) && (v.params & 0xAFFFFFFFu) == 0u &&
     x > -1.0001 && x < -0.490013 && y > -0.630013 && y < -0.222013 &&
     (y > -0.6301 || x < -0.94 || x > -0.565013);
 o.pos.x = x * 1.000017 + select(0.0, 0.000017, chat);)");
@@ -751,6 +753,75 @@ void* Baked(void* a, void* b, void* c, uint64_t d, void* e, uint64_t f)
 
 int32_t Rel(uint64_t to, uint64_t next) { return int32_t(int64_t(to - next)); }
 
+// A flat piece of the picture as the client is about to write it: HUD, fades and sprites that stand in the scene.
+// 0x08 points of 0x18 bytes (x, y on a 512x448 canvas, colour at 0x14), 0x10 their number, 0x60 depth write, 0x61 depth
+// test (1 always), 0x67 blend (A - B) * C + D (A 0xFF none, C 0 source alpha, D 1 picture), 0x6D alpha test (fail 0xFF none).
+uint32_t Flat(uint8_t* draw, uint32_t params)
+{
+    const bool over = draw[0x67] != 0xFF && draw[0x69] == 0 && draw[0x6A] == 1 && !draw[0x60];
+    const bool scene = draw[0x61] != 1;
+    if (over)
+        params |= kClear;
+    if (scene)
+        params |= draw[0x60] ? kInScene | kSprite : kInScene;
+    const uint8_t* points;
+    size_t count;
+    std::memcpy(&points, draw + 0x08, 8);
+    std::memcpy(&count, draw + 0x10, 8);
+    const bool textured = params & 8;
+    if (!over || (textured && !scene) || draw[0x6D] != 0xFF || (count != 2 && count != 4))
+        return params;
+    const uint8_t* last = points + (count - 1) * 0x18;
+    float a[2], b[2];
+    std::memcpy(a, points, 8);
+    std::memcpy(b, last, 8);
+    if (std::abs(b[0] - a[0]) < 500.0f || std::abs(b[1] - a[1]) < 440.0f)
+        return params;
+    // A fade or a blur over everything keeps the marks below it: "never pass, on fail write colour only". A bright fade
+    // hides the scene, so it counts as HUD until half of it is gone.
+    if (scene || last[0x17] <= 64 || std::max({last[0x14], last[0x15], last[0x16]}) < 64) {
+        draw[0x6D] = 3;
+        draw[0x6E] = 0;
+    }
+    return params;
+}
+
+// Without it HUD pieces that show nothing still take the outlines and the glow away.
+void HookFlat(uint64_t image)
+{
+    // lea r8,[rbp+4F0h]; lea r9,[rbp+0CB0h]; call the writer. rdx holds the piece, [rsp+20h] the params.
+    constexpr uint32_t kSite = 0xAFEE68;
+    constexpr uint8_t kStock[7] = {0x4C, 0x8D, 0x85, 0xF0, 0x04, 0, 0};
+    const uint64_t site = memory::ResolveNear("cg.toon.flat", "4C 8D 85 F0 04 00 00 4C 8D 8D B0 0C 00 00 E8 ?? ?? ?? ?? 90", kSite);
+    if (!site || std::memcmp(reinterpret_cast<const void*>(site - 7), "\x48\x8D\x8D\xE0\x0A\0\0", 7) != 0) {
+        Log("toon: the flat pieces are not where it knows them, see-through HUD parts take outlines and glow away");
+        return;
+    }
+    // mov rcx,rdx; mov edx,[rsp+20h]; mov rax,Flat; call rax; mov [rsp+20h],eax; lea rcx,[rbp+0AE0h]; mov rdx,[rbp+0CA8h];
+    // the moved lea; jmp back
+    uint8_t code[64] = {0x48, 0x89, 0xD1, 0x8B, 0x54, 0x24, 0x20, 0x48, 0xB8};
+    size_t n = 9;
+    const auto put = [&](const void* bytes, size_t size) {
+        std::memcpy(code + n, bytes, size);
+        n += size;
+    };
+    const uint64_t target = uint64_t(&Flat);
+    put(&target, 8);
+    constexpr uint8_t kRest[] = {0xFF, 0xD0, 0x89, 0x44, 0x24, 0x20, 0x48, 0x8D, 0x8D, 0xE0, 0x0A, 0, 0, 0x48, 0x8B, 0x95, 0xA8, 0x0C, 0, 0};
+    put(kRest, sizeof kRest);
+    put(kStock, sizeof kStock);
+    const uint64_t at = codewrite::CaveAt("toon.flat", sizeof code, 0);
+    code[n++] = 0xE9;
+    const int32_t back = Rel(site + sizeof kStock, at + n + 4);
+    put(&back, 4);
+    uint8_t jump[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+    const int32_t to = Rel(at, site + 5);
+    std::memcpy(jump + 1, &to, 4);
+    if (!at || codewrite::CaveWrite("toon.flat", at, sizeof code, code, uint32_t(n)) != codewrite::kDone ||
+        codewrite::Swap(site, sizeof jump, kStock, jump, 0) != codewrite::kDone)
+        Log("toon: the flat pieces could not be reached, see-through HUD parts take outlines and glow away");
+}
+
 bool Hook(uint64_t image, std::string& why)
 {
     const auto calls = [&](uint32_t site, uint32_t target) {
@@ -924,6 +995,7 @@ void Install(bool vulkan)
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
     g_ready = true;
     g_state = kReady;
+    HookFlat(uint64_t(image));
     scenery::SetReady();
     shadow::Install(uint64_t(image));
     spell::Install(uint64_t(image));
