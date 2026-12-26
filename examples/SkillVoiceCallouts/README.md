@@ -1,4 +1,4 @@
-# Skill Voice Callouts 1.0.0
+# Skill Voice Callouts 1.0.1
 
 Optional English and Japanese voice callouts when a player's named weapon
 skill or spell executes. The local character's class determines which voices
@@ -12,12 +12,22 @@ experimental.
 
 ## Installation
 
-The plugin requires an existing compatible **Quarantine-Skill-Voices-Lossless.zip**
-archive in `data/pluginConfigs/SkillVoiceCallouts/`. The voice archive must
-remain zipped. Audio is not included in this public source repository or
-submission; use only a compatible voice archive you are authorized to use.
-Without it, the plugin settings report that the pack is missing and allow retry.
-No ISO loader, network downloader, or asset distribution is included.
+The plugin requires the compatible **Quarantine-Skill-Voices-Lossless.zip**
+archive in `data/pluginConfigs/SkillVoiceCallouts/`. If missing or invalid,
+open the plugin settings and select **Download voice pack**. The optional
+download is initiated only by the user, uses a fixed HTTPS release URL, and
+checks the exact byte length, SHA-256, and expected FLAC archive layout
+before installing. The archive remains zipped. Cancel or retry a download
+without replacing an existing pack if verification fails.
+
+Manual installation is supported from the same release:
+https://github.com/HaseoSora/Skill-Voice-Callouts/releases/download/voice-pack-v1/Quarantine-Skill-Voices-Lossless.zip
+
+- Size: 343398386 bytes
+- SHA-256: `E8ED0E49B121A15CED384CB8AD5D19C3F22E8F5BC4DD837449583074AAF02CD1`
+
+The audio is hosted separately from the plugin source and catalog. No ISO
+loader is included.
 
 The current compatible client executable has SHA-256
 `E70766ED4BB0A969A14AC7FF4F3508C6E336C91A54A72740D977DA1E65D63655`.
@@ -47,18 +57,17 @@ To also check the full compatible FLAC archive locally:
 The tests include native layout decoders, local and remote skill execution
 deduplication, scene transitions, model routing, invalid/foreign actor and
 weapon-skill rejection, 41 standard character types in both languages, and
-full decoding of the 6,501 recordings with a supplied archive.
+full decoding of the 6,501 recordings with a supplied archive. Download tests cover checksum, length, layout, cancellation and preserving an existing archive on failure.
 
 ## Scope and safety
 
 Playback only: no automation, input simulation, gameplay memory writes,
-network connections, or login/server-address reads, logging or storage.
-The verified client's session pointer is obtained through one short-lived
-ChaosGate root watch and the watch is released immediately. Permanent watch
+game server connections, or login/server-address reads, logging or storage. The only network request is the optional user-initiated voice pack download.
+The verified client's session pointer is obtained through one ChaosGate root watch, held across login and character selection until a valid playable session is found, then released immediately. Permanent watch
 failures stop automatic detection. Native read access is guarded by a client
 hash, signature, stable scene snapshots and bounded record/table reads.
 Only known named skill execution and the corresponding caster's class/model
-are used to route audio. Remote diagnostics are off by default and do not log
+are used to route audio. Remote diagnostics (including periodic probe summaries) are off by default and do not log
 raw player IDs, account names or positions. Existing player choices are saved
 through the standard plugin ConfigDirectory.
 

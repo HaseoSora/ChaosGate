@@ -71,7 +71,7 @@ public static class LocalCharacterClass
 // session+0x21060: 11 => town (session+0x6F50), 12 => field
 // (session+0xEBF0). Each embedded scene's first dword is an Option tag
 // (2 = absent). The native wrappers increment their own tick counters,
-// independently of our plugin. No root needs to remain armed after capture.
+// independently of our plugin. Keep one root armed until a playable session is captured; release during play.
 public readonly record struct SceneStamp(byte Mode,ulong Counter)
 {
     public const byte Town=11,Field=12;
@@ -102,17 +102,17 @@ internal sealed class LiveCastSource : IDisposable
 {
     public const string VerifiedHash="E70766ED4BB0A969A14AC7FF4F3508C6E336C91A54A72740D977DA1E65D63655";
     const int SessionTickRva=0x4B14C0;
-    const long CaptureTimeoutMs=250, RetryMs=1500;
+    const long RetryMs=1500, CapturePollMs=50;
     static readonly byte[] Prologue=Convert.FromHexString("554157415641554154565753B8C82B0000E8CA3EFF004829C4488DAC2480000000");
     readonly PluginContext context;
     readonly LocalCastDetector detector=new();
     readonly ScenePulse pulse=new();
     readonly RemoteIncidentProbe remote;
     readonly Task<bool> compatible;
-    // Only one transient RootWatch is ever held. During normal play, zero.
+    // Hold one RootWatch while waiting for a playable session. During normal play, zero.
     RootWatch? capture;
     ulong session;
-    long nextAttempt,armedAt;
+    long nextAttempt,nextCapturePoll;
     int detectedClass=-1;
     public int CurrentClass=>detectedClass;
     public int ActiveWatchCount=>capture==null?0:1;
@@ -195,22 +195,22 @@ internal sealed class LiveCastSource : IDisposable
     void CaptureSession(long now)
     {
         if(capture!=null){
-            // A root is needed only to obtain RDX. Dispose it immediately,
-            // including when it times out or captures a non-playable scene.
+            // Login/character selection may last indefinitely. Do not churn
+            // hooks or dispose a watch merely because a hit is not playable.
+            // Check the latest capture at a bounded rate and release only when
+            // the candidate has a valid town/field scene.
+            if(now<nextCapturePoll)return;
+            nextCapturePoll=now+CapturePollMs;
             if(capture.Latest(out RootArgs args,out ulong hits)&&hits>0){
                 ulong candidate=args.Arg2;
-                ReleaseCapture("captured session address");
                 if(TryReadScene(candidate,out _)){
                     session=candidate;pulse.Reset();
+                    ReleaseCapture("captured playable session address");
                     Status="Session captured; waiting for advancing scene tick";
                     return;
                 }
-                nextAttempt=now+RetryMs;
-                Status="Waiting for a logged-in character; no root watch held";
-            }else if(now-armedAt>=CaptureTimeoutMs){
-                ReleaseCapture("capture timed out");nextAttempt=now+RetryMs;
-                Status="Waiting for session; no root watch held";
             }
+            Status="Waiting for a logged-in character (1 session watch armed)";
             return;
         }
         if(now<nextAttempt)return;
@@ -234,9 +234,9 @@ internal sealed class LiveCastSource : IDisposable
             if(failure.IsPermanent()){Block("Root watch unavailable: "+failure);return;}
             Status="Waiting for an available root watch: "+failure;return;
         }
-        armedAt=now;
-        Status="Briefly capturing session address";
-        context.Log.Info("Skill voice one-shot session root armed at RVA 0x4B14C0; slot="+capture.Slot);
+        nextCapturePoll=now;
+        Status="Waiting for session (1 session watch armed)";
+        context.Log.Info("Skill voice session root armed at RVA 0x4B14C0; slot="+capture.Slot);
     }
     bool TryReadScene(ulong root,out SceneStamp stamp)
     {
@@ -268,7 +268,7 @@ internal sealed class LiveCastSource : IDisposable
     {
         if(capture==null)return;
         int slot=capture.Slot;capture.Dispose();capture=null;
-        context.Log.Info("Skill voice one-shot root released; slot="+slot+"; "+reason+"; 0 active watches");
+        context.Log.Info("Skill voice session root released; slot="+slot+"; "+reason+"; 0 active watches");
     }
     void ForgetSession(long now,string reason){
         SceneGeneration++;ReleaseCapture(reason);session=0;pulse.Reset();detector.Reset();remote.Reset();lastObserved=null;SetClass(-1);

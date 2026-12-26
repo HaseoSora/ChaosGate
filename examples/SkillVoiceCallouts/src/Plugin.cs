@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using System.Threading;
 using ChaosGate;
 
 namespace SkillVoiceCallouts;
@@ -44,6 +45,9 @@ public sealed class Plugin : IChaosPlugin
     VoiceConfig config=new();
     VoiceCatalog? catalog;
     Task<VoiceCatalog>? loading;
+    Task? downloading;
+    CancellationTokenSource? downloadCancellation;
+    string downloadStatus="";
     readonly VoicePlayer player=new();
     readonly Dictionary<uint,(VoicePlayer Player,long LastUse)> remotePlayers=new();
     int remoteScene=-1;
@@ -61,12 +65,12 @@ public sealed class Plugin : IChaosPlugin
         live=new LiveCastSource(ctx);
         ctx.Update+=Update;
         LoadPack();
-        ctx.Log.Info("Skill Voice Callouts 1.0.0 loaded; one-shot session capture, no permanent root watches.");
+        ctx.Log.Info("Skill Voice Callouts 1.0.1 loaded; session capture waits until a playable scene, no root watch during normal play.");
     }
     void Save(){try{context?.SaveConfig(config);}catch(Exception e){context?.Log.Error(e,"Could not save voice settings");}}
     void LoadPack()
     {
-        if(loading!=null||context==null)return;
+        if(loading!=null||downloading!=null||context==null)return;
         player.Stop();StopRemote();catalog?.Dispose();catalog=null;
         string preferred=Path.Combine(context.ConfigDirectory,VoiceCatalog.PackFileName);
         string legacy=Path.Combine(context.ConfigDirectory,VoiceCatalog.LegacyPackFileName);
@@ -78,9 +82,36 @@ public sealed class Plugin : IChaosPlugin
         sourceStatus="Loading voice pack...";
         loading=Task.Run(()=>VoiceCatalog.FromPack(path));
     }
+    void StartDownload()
+    {
+        if(disposed||context==null||loading!=null||downloading!=null||catalog!=null)return;
+        string directory=context.ConfigDirectory;
+        downloadCancellation=new CancellationTokenSource();
+        var token=downloadCancellation.Token;
+        Volatile.Write(ref downloadStatus,"Preparing voice pack download...");
+        downloading=Task.Run(()=>VoicePackDownload.DownloadAsync(directory,message=>Volatile.Write(ref downloadStatus,message),token));
+    }
     void Update()
     {
         if(disposed)return;
+        if(downloading!=null&&downloading.IsCompleted){
+            bool installed=false;
+            try{
+                downloading.GetAwaiter().GetResult();
+                Volatile.Write(ref downloadStatus,"Voice pack verified and installed.");
+                installed=true;
+            }catch(OperationCanceledException){
+                sourceStatus=downloadCancellation?.IsCancellationRequested==true?"Voice pack download cancelled.":"Voice pack download timed out.";
+                Volatile.Write(ref downloadStatus,sourceStatus);
+            }catch(Exception e){
+                sourceStatus="Voice pack download failed: "+e.Message;
+                Volatile.Write(ref downloadStatus,sourceStatus);
+                context?.Log.Error(e,"Voice pack download failed; existing pack unchanged");
+            }
+            downloading=null;
+            downloadCancellation?.Dispose();downloadCancellation=null;
+            if(installed)LoadPack();
+        }
         if(loading!=null&&loading.IsCompleted){
             try{
                 catalog=loading.GetAwaiter().GetResult();
@@ -167,8 +198,18 @@ public sealed class Plugin : IChaosPlugin
         int cls=lastClass;
         Ui.TextWrapped(cls>=0?"Detected class: "+VoiceCatalog.Classes[cls]:"Detected class: Waiting for your character");
         if(catalog==null){
-            Ui.TextWrapped(sourceStatus);
-            if(loading==null&&Ui.Button("Retry voice pack"))LoadPack();
+            if(downloading!=null){
+                Ui.TextWrapped(Volatile.Read(ref downloadStatus));
+                if(Ui.Button("Cancel download"))downloadCancellation?.Cancel();
+            }else{
+                Ui.TextWrapped(sourceStatus);
+                if(loading==null){
+                    Ui.TextWrapped("Download the lossless English/Japanese voice pack (327.5 MiB). The release is checked against a pinned SHA-256 before installation.");
+                    if(Ui.Button("Download voice pack"))StartDownload();
+                    Ui.SameLine();
+                    if(Ui.Button("Retry voice pack"))LoadPack();
+                }
+            }
         }else if(cls>=0){
             int[] voices=catalog.Voices(config.Language,cls);
             int voice=config.VoiceFor(catalog,cls);
@@ -213,6 +254,11 @@ public sealed class Plugin : IChaosPlugin
     {
         if(disposed)return;disposed=true;
         if(context!=null)context.Update-=Update;
+        if(downloading!=null){
+            var cancel=downloadCancellation;cancel?.Cancel();
+            _=downloading.ContinueWith(t=>{_ = t.Exception;cancel?.Dispose();},TaskScheduler.Default);
+            downloading=null;downloadCancellation=null;
+        }else downloadCancellation?.Dispose();
         live?.Dispose();player.Dispose();StopRemote();catalog?.Dispose();catalog=null;
         if(loading!=null){_=loading.ContinueWith(t=>{
             if(t.Status==TaskStatus.RanToCompletion)t.Result.Dispose();else _=t.Exception;

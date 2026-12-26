@@ -251,7 +251,7 @@ internal sealed class RemoteIncidentProbe
         nextPoll=now+33;
         if(now-logWindow>=1000){logWindow=now;motionLogs=eventLogs=0;}
         try{
-            if(!ReadAvatars(field,out var avatars,out var motion)){Status="Waiting for a stable avatar table";Report(now);return;}
+            if(!ReadAvatars(field,out var avatars,out var motion)){Status="Waiting for a stable avatar table";Report(now,diagnostics);return;}
             if(!validScene())return;
             // Only anonymous, per-scene labels and appearance bytes are logged.
             // No names, account IDs, character GUIDs, coordinates or raw addresses.
@@ -272,13 +272,13 @@ internal sealed class RemoteIncidentProbe
             ulong addr=field+RemoteProbeLayout.IncidentTree;
             var h=Stable(addr,24);
             if(h==null||!RemoteProbeLayout.TreeHeader(h,out ulong root,out int height,out int count)){
-                Status=$"Avatars: {avatars.Count}; incident tree not validated";Report(now);return;
+                Status=$"Avatars: {avatars.Count}; incident tree not validated";Report(now,diagnostics);return;
             }
             var matches=new List<CandidateEvent>();
             int outerTotal=0,innerTotal=0;
             nodeBudget=48;
             if(!WalkOuter(root,height,count,avatars,matches,ref outerTotal,ref innerTotal,new())||outerTotal!=count||!Same(addr,h)||!validScene()){
-                Status=$"Avatars: {avatars.Count}; unstable/oversize incident snapshot";Report(now);return;
+                Status=$"Avatars: {avatars.Count}; unstable/oversize incident snapshot";Report(now,diagnostics);return;
             }
             if(play!=null){
                 var casts=new List<RemoteSkill>();
@@ -293,14 +293,14 @@ internal sealed class RemoteIncidentProbe
                 if(eventLogs++<16)context.Log.Info($"Remote voice probe: incident tag 0x{m.Tag:X2}; candidate code {m.Code}; entity-word matches: {(m.Matches.Length>0?m.Matches:"none")} ({(m.Cast!=null?"eligible remote skill":"unverified")})");
             }
             Status=$"Avatars: {avatars.Count}; incidents now: {innerTotal}; eligible new casts: {playedEvents}; "+(play!=null?"remote playback enabled":"remote playback off")+(diagnostics?$"; captured unique: {totalEvents}; with avatar-word matches: {matchedEvents}":"");
-            Report(now);
+            Report(now,diagnostics);
         }catch{
-            Status="Probe read rejected; local callouts unaffected";Report(now);
+            Status="Probe read rejected; local callouts unaffected";Report(now,diagnostics);
         }
     }
-    void Report(long now)
+    void Report(long now,bool diagnostics)
     {
-        if(now<nextReport)return;
+        if(!diagnostics||now<nextReport)return;
         nextReport=now+5000;
         context.Log.Info("Remote voice probe: "+Status);
     }

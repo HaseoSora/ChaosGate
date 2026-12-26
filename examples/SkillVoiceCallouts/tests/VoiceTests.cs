@@ -11,7 +11,47 @@ using ChaosGate;
 class Tests
 {
     static void Require(bool test,string message){if(!test)throw new Exception(message);}
+    static async Task DownloadTests()
+    {
+        string directory=Path.Combine(Path.GetTempPath(),"SkillVoiceDownloadTests-"+Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        string dest=Path.Combine(directory,VoiceCatalog.PackFileName);
+        byte[] expected=Encoding.UTF8.GetBytes("synthetic download test payload");
+        byte[] existing=Encoding.UTF8.GetBytes("existing archive must survive a failed download");
+        var sha=System.Security.Cryptography.SHA256.HashData(expected);
+        try{
+            File.WriteAllBytes(dest,existing);
+            foreach(var rejected in new[]{(bytes:expected,length:(long)expected.Length,hash:new byte[32]),
+                (bytes:expected,length:(long)expected.Length+1,hash:sha),
+                (bytes:expected,length:(long)expected.Length-1,hash:sha)}){
+                bool failed=false;
+                try{await VoicePackDownload.VerifyAndInstallAsync(new MemoryStream(rejected.bytes),directory,rejected.length,rejected.hash,_=>{},_=>throw new Exception("Invalid payload reached layout validator"),CancellationToken.None);}
+                catch(InvalidDataException){failed=true;}
+                Require(failed&&File.ReadAllBytes(dest).SequenceEqual(existing)&&!Directory.GetFiles(directory,"*.part").Any(),"Reject invalid/short/oversize download, preserve existing archive");
+            }
+            bool badLayout=false;
+            try{await VoicePackDownload.VerifyAndInstallAsync(new MemoryStream(expected),directory,expected.Length,sha,_=>{},_=>throw new InvalidDataException("Synthetic layout failure"),CancellationToken.None);}
+            catch(InvalidDataException){badLayout=true;}
+            Require(badLayout&&File.ReadAllBytes(dest).SequenceEqual(existing)&&!Directory.GetFiles(directory,"*.part").Any(),"Reject invalid layout and clean partial");
+            bool cancelled=false;
+            using(var cancel=new CancellationTokenSource()){
+                cancel.Cancel();
+                try{await VoicePackDownload.VerifyAndInstallAsync(new MemoryStream(expected),directory,expected.Length,sha,_=>{},_=>{},cancel.Token);}
+                catch(OperationCanceledException){cancelled=true;}
+            }
+            Require(cancelled&&File.ReadAllBytes(dest).SequenceEqual(existing)&&!Directory.GetFiles(directory,"*.part").Any(),"Cancelled download leaves old archive intact");
+            bool validated=false;
+            await VoicePackDownload.VerifyAndInstallAsync(new MemoryStream(expected),directory,expected.Length,sha,_=>{},p=>{Require(File.ReadAllBytes(p).SequenceEqual(expected),"Validator sees staged bytes");validated=true;},CancellationToken.None);
+            Require(validated&&File.ReadAllBytes(dest).SequenceEqual(expected)&&!Directory.GetFiles(directory,"*.part").Any(),"Verified download installed atomically");
+            Console.WriteLine("PASS: valid staged installation, SHA mismatch, short/oversize, rejected layout and cancellation; existing archive preserved on failures.");
+        }finally{
+            // Cleanup only the uniquely created test folder and known files.
+            foreach(string path in Directory.GetFiles(directory))File.Delete(path);
+            Directory.Delete(directory);
+        }
+    }
     public static async Task Main(string[] args){
+        await DownloadTests();
         // Real native structure offsets, no live process required here.
         var bytes=new byte[LocalAction.Size];
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0x20),42);
@@ -147,6 +187,7 @@ class Tests
         Console.WriteLine("PASS: confirmed remote tag and actor field, class and model routing, baseline, four consecutive Saber Dance casts, no duplicate or ordinary attacks.");
         if(args.Length==1&&args[0]=="--layout-only")return;
         if(args.Length!=2||args[0]!="--pack-only")throw new ArgumentException("Use --pack-only path");
+        using(var supplied=File.OpenRead(args[1]))Require(supplied.Length==VoicePackDownload.Size&&Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(supplied))==VoicePackDownload.Sha256,"Release pack pinned size and SHA-256");
         using var cat=VoiceCatalog.FromPack(args[1]);
         for(int lang=0;lang<2;lang++){
             Require(RemoteVoiceSelection.VoiceFor(cat,lang,0,2,7,false)==0,"Kite for confirmed male Twinblade C");

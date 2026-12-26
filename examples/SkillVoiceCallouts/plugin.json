@@ -5,11 +5,11 @@
     "voice",
     "qol"
   ],
-  "Changelog": "1.0.0: initial release. English/Japanese, class-filtered local voices with no gender lock, weapon skill and spell execution, voice preview and independent volume, lossless FLAC support, optional other-player callouts with all 41 standard model genders mapped, separate remote volume, shared watch compatibility via one-shot capture. Remote voices are local defaults; selected voices are not synchronized.",
+  "Changelog": "1.0.1: keep the session capture watch armed on login/character selection until a playable session is captured, release during gameplay. Remote probe reports only with diagnostics enabled. Optional in-settings download of the fixed lossless voice pack release, pinned SHA-256 and exact size validation, cancellation and safe staged installation. English/Japanese, class-filtered selectable personal voices, optional local class/gender defaults for 41 other-player character types.",
   "Author": "Haseo Sora",
   "Assembly": "SkillVoiceCallouts.dll",
   "Description": "Bilingual skill and spell voice callouts, automatic class detection, selectable character voices and preview, independent volume, and optional class/gender-based other-player voices.",
-  "Version": "1.0.0",
+  "Version": "1.0.1",
   "ApiLevel": 18,
   "Name": "Skill Voice Callouts",
   "Clients": [
