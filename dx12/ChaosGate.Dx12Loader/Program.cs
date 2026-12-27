@@ -20,9 +20,7 @@ internal static class Program
     internal const int Ok = 0, Failed = 1, Inactive = 2;
 
     private static readonly TimeSpan FindTimeout = TimeSpan.FromMinutes(4);
-    // The window shows before the renderer is up; a short pause keeps the hook setup off its device creation.
-    private static readonly TimeSpan SettleDelay = TimeSpan.FromMilliseconds(500);
-    private const int FindPollMs = 100, EarlyPollMs = 10, WindowWaitMs = 1000;
+    private const int FindPollMs = 100, WindowPollMs = 10, WindowWaitMs = 1000;
     // The official launcher may restart itself, for example after it updated.
     private static readonly TimeSpan LauncherGone = TimeSpan.FromSeconds(15);
     private const uint LoadTimeoutMs = 15000;
@@ -95,7 +93,7 @@ internal static class Program
                 return Fail("The game closed before the overlay loaded.", "client exited before its window appeared");
             game = Pick(root, names, pid, since, launcher, out var starting, out var launcherRuns);
             if (game == null && starting.Count > 0)
-                game = WaitForWindow(starting, early ? EarlyPollMs : FindPollMs);
+                game = WaitForWindow(starting, WindowPollMs);
             else if (game == null)
             {
                 if (launcherRuns)
@@ -107,8 +105,6 @@ internal static class Program
         }
         using (game)
         {
-            if (!early)
-                Thread.Sleep(SettleDelay);
             if (Exited(game.Id))
                 return Fail("The game closed before the overlay loaded.", "client exited before injection");
             // The renderer can be changed in the official launcher after ChaosGate's Play.
@@ -116,7 +112,7 @@ internal static class Program
             if (backend != null && !backend.Equals("dx12", StringComparison.OrdinalIgnoreCase))
                 return Fail("The game started with another renderer, so the DX12 overlay was not loaded. Start the game again from ChaosGate to use the overlay.",
                             $"renderer is '{backend}' at game start, not dx12; not loaded", Inactive);
-            return Inject(game.Id, dll);
+            return Inject(game.Id, dll, !early);
         }
     }
 
@@ -320,8 +316,10 @@ internal static class Program
 
     // The overlay starts its DX12 entry when it finds the request event. Its init thread sets the started event first, then
     // ready once its hooks are in, failed when they could not go in, or inert when the Vulkan layer has this process.
-    private static int Inject(int pid, string dll)
+    // settle: the overlay waits a moment before its hooks. It changes the shaders at once.
+    private static int Inject(int pid, string dll, bool settle)
     {
+        using (settle ? new EventWaitHandle(true, EventResetMode.ManualReset, @"Local\ChaosGateDx12Settle." + pid) : null)
         using (var request = new EventWaitHandle(true, EventResetMode.ManualReset, @"Local\ChaosGateDx12Request." + pid))
         using (var started = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\ChaosGateDx12Started." + pid))
         using (var ready = new EventWaitHandle(false, EventResetMode.ManualReset, @"Local\ChaosGateDx12Ready." + pid))

@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "ink.h"
+#include "spell.h"
 #include "steady.h"
 
 #ifndef CG_INK_STANDALONE
@@ -21,6 +22,7 @@
 #include "place.h"
 #include "scenery.h"
 #include "shadow.h"
+#include "shapes.h"
 #include "ultrawide.h"
 #endif
 
@@ -32,27 +34,43 @@ constexpr std::string_view kLast = "o.depth = floor(i.pos.z * 4294967296.0) / 42
 constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
 constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
+constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
+constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), select(2 - i32((p >> 29u) & 1u), 3, i.pos.w == 1.0 && (p & 0x40C00000u) == 0u)));\n"
+                                          "if ((p & 0x10000000u) != 0u && a < 0.75) { discard; }";
 constexpr size_t kMaxText = 0x4000;
 
-// Params bit 25 is free in the client. Marked vertices carry the light angle in colour.r, the view angle in colour.g, the
-// lit colour in region, and the style in pattern_blend, which the client reads only when z > 0. z < 0 is an outline.
+// The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
+// angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
+// reads only when z > 0. z is -1 on an outline, else -4 minus the colour of the shadow.
+// The two lowest bits of the picture's alpha say scene (2), a sprite in the scene (1: glows, but its depth is no edge to
+// outline) or flat drawing over it (3, so that opaque stays 255); the present shader reads them. Blending reads this alpha
+// too, so it moves by the least that gives those bits.
 constexpr uint32_t kMarked = 1u << 25;
-constexpr std::string_view kToon = R"(fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
+// Set by Flat, unused by the client: nothing to see where alpha is 0, a sprite that writes depth, part of the scene.
+constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
+constexpr std::string_view kToon = R"(fn scene_mark(a: f32, m: i32) -> f32 { return f32(max((i32(a * 255.0 + 0.5) - m + 1) >> 2u, 0) * 4 + m) / 255.0; }
+fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
 let k = i.colour.r;
 let e = abs(i.colour.g);
 let w = fwidth(k) + 0.005;
 let v = fwidth(e) + 0.01;
-if ((i.params & (1u << 25u)) == 0u) { return i.colour; }
+if ((i.params & 0x2800000u) != 0x2000000u) { return i.colour; }
 let c = unpack4x8unorm(i.region);
 let s = i.pattern_blend;
-if (s.z < 0.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
+if (s.z == -1.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
 let edge = part(s.y, 14u) * 2.0 - 1.0;
 let soft = part(s.x, 14u) * 0.5 + w;
 let lit = smoothstep(edge - soft, edge + soft, k);
 let far = smoothstep(edge - 0.45 - soft, edge - 0.45 + soft, k);
 let hue = mix(vec3<f32>(1.0), t / max(max(t.r, max(t.g, t.b)), 0.01), f32(u32(s.x) >> 21u) / 7.0);
-let dark = hue * (vec3<f32>(1.0) - part(s.x, 0u) * vec3<f32>(1.0, 1.0, 0.92)) * (1.0 - (1.0 - far) * part(s.x, 7u));
+let m = f32(u32(s.y) >> 21u) / 7.0;
+let deep = part(s.x, 0u) * mix(1.0, mix(1.3, 0.62, dot(t, vec3<f32>(0.3, 0.59, 0.11))), m);
+let warm = smoothstep(-0.02, 0.18, t.r - t.b);
+let kind = mix(vec3<f32>(0.84, 0.94, 1.12), vec3<f32>(1.03, 0.92, 0.82), warm);
+let n = -4.0 - s.z;
+let area = mix(vec3<f32>(part(n, 0u), part(n, 7u), part(n, 14u)) * (127.0 / 63.0), vec3<f32>(1.0), 0.6 * warm * m);
+let dark = hue * mix(vec3<f32>(1.0), kind, m) * area * (vec3<f32>(1.0) - deep * vec3<f32>(1.0, 1.0, 0.92)) * (1.0 - (1.0 - far) * part(s.x, 7u));
 let rim = lit * (1.0 - smoothstep(0.3 - v, 0.3 + v, e)) * part(s.y, 0u);
 let h = (k + e) / (c.a * 2.0 + 0.01);
 let shine = lit * smoothstep(0.95 - w, 0.95 + w, h) * part(s.y, 7u);
@@ -99,11 +117,12 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
     }
     std::string out = ink::Compact(source);
     if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
-        Count(out, "25u") != 0 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
+        Count(out, "25u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
         why = "the shader changed";
         return false;
     }
     out.replace(out.find(kColour), kColour.size(), kColourToon);
+    out.replace(out.find(kAlpha), kAlpha.size(), kAlphaMarked);
     out.insert(out.find(kFragment), kToon);
     if (wide) {
         constexpr std::string_view pos = "o.pos = v.clip;";
@@ -112,7 +131,7 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
         out.insert(out.find(pos) + pos.size(), R"(
 let x = v.clip.x;
 let y = v.clip.y;
-let chat = v.colour.b >= v.colour.r && v.colour.b >= v.colour.g && v.clip.w == 1.0 && all(v.uv == vec2<f32>(0.001953125)) && v.params == 0u &&
+let chat = v.colour.b >= v.colour.r && v.colour.b >= v.colour.g && v.clip.w == 1.0 && all(v.uv == vec2<f32>(0.001953125)) && (v.params & 0xAFFFFFFFu) == 0u &&
     x > -1.0001 && x < -0.490013 && y > -0.630013 && y < -0.222013 &&
     ((y > -0.650 && (y < 0.533 || y > 0.547)) || x < -0.4739 || (x > -0.464 && x < -0.0635) || x > -0.0535 || y < -0.565013);
 o.pos.x = x * 1.000017 + select(0.0, 0.000017, chat);)");
@@ -253,7 +272,19 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     const float cast = std::clamp(0.5f * power / 0.12f, 0.0f, 1.0f);
     d.shade = float(Bits(style.shadow * cast) | Bits(style.deep * cast) << 7 | Bits(style.soft) << 14 |
                     uint32_t(std::clamp(style.rich * cast, 0.0f, 1.0f) * 7.0f + 0.5f) << 21);
-    d.shine = float(Bits(style.rim * cast) | Bits(style.highlight * cast) << 7 | Bits(style.edge * 0.5f + 0.5f) << 14);
+    d.shine = float(Bits(style.rim * cast) | Bits(style.highlight * cast) << 7 | Bits(style.edge * 0.5f + 0.5f) << 14 |
+                    uint32_t(std::clamp(style.material, 0.0f, 1.0f) * 7.0f + 0.5f) << 21);
+    // What the main light does not reach has the colour of the ambient light, at the same brightness. 63 is 1.
+    float all[3];
+    for (int c = 0; c < 3; c++)
+        all[c] = float(d.lit >> (8 * c) & 255u);
+    const float dim = Bright(l.ambient), much = dim > 0.02f ? std::clamp(style.place, 0.0f, 1.0f) : 0.0f;
+    uint32_t tone = 0;
+    for (int c = 0; c < 3; c++) {
+        const float turned = much > 0.0f ? std::pow(l.ambient[c] / dim * Bright(all) / std::max(all[c], 1.0f), 1.5f) : 1.0f;
+        tone |= Bits((1.0f + (std::clamp(turned, 0.7f, 1.25f) - 1.0f) * much) * (63.0f / 127.0f)) << (7 * c);
+    }
+    d.tint = -4.0f - float(tone);
     return d;
 }
 
@@ -297,6 +328,7 @@ void Mark(const Draw& d, uint8_t* vertex, size_t count)
         std::memcpy(vertex + 0x34, &d.lit, 4);
         std::memcpy(vertex + 0x38, &d.shade, 4);
         std::memcpy(vertex + 0x3C, &d.shine, 4);
+        std::memcpy(vertex + 0x40, &d.tint, 4);
     }
 }
 
@@ -504,14 +536,25 @@ void* LookAt(float* view, const float* eye, const float* target)
 
 void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag)
 {
-    void* r = g_build(out, set, matrix, flag);
     const bool cel = g_on.load(std::memory_order_relaxed), map = scenery::On();
     if (!(cel || map || shadow::On()) || set->tag == -1 || !set->count)
-        return r;
+        return g_build(out, set, matrix, flag);
     LARGE_INTEGER now, hz;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&hz);
     const double seconds = double(now.QuadPart) / double(hz.QuadPart);
+    LightSet more;
+    const LightSet* given = set;
+    inklog::SceneLight lights[32];
+    if (map && set->count <= 24)
+        if (const int glows = area::Glows(seconds, scenery::Flames(), lights + set->count, 8)) {
+            std::memcpy(static_cast<void*>(lights), set->lights, set->count * sizeof *lights);
+            more = *set;
+            more.lights = lights;
+            more.count += glows;
+            given = &more;
+        }
+    void* r = g_build(out, given, matrix, flag);
     if (map || shadow::On())
         area::Seen(set->lights, set->count, set->ambient, seconds);
     if (cel)
@@ -563,6 +606,9 @@ void Shade(const Context& c, float* colour, size_t count)
     const Style& style = g_styles[g_style.load(std::memory_order_acquire)];
     Angles(**c.lights, reinterpret_cast<const float*>(slot[-3]), reinterpret_cast<const float*>(c.normals->data) + c.begin * 3,
            colour, count, t_head ? HeadStyle(style).side : style.side);
+    // Too far away to see. The matrix' last part of w is the distance.
+    if (!c.begin && count == c.normals->size && slot[-3] && reinterpret_cast<const float*>(slot[-3])[15] < 5000.0f)
+        shapes::Smooth(c.mesh, reinterpret_cast<const float*>(c.normals->data), colour, count);
 }
 
 // The converter keeps the points on screen, 4 floats each, in a Vec 0x2C0 below its lights argument.
@@ -706,6 +752,75 @@ void* Baked(void* a, void* b, void* c, uint64_t d, void* e, uint64_t f)
 }
 
 int32_t Rel(uint64_t to, uint64_t next) { return int32_t(int64_t(to - next)); }
+
+// A flat piece of the picture as the client is about to write it: HUD, fades and sprites that stand in the scene.
+// 0x08 points of 0x18 bytes (x, y on a 512x448 canvas, colour at 0x14), 0x10 their number, 0x60 depth write, 0x61 depth
+// test (1 always), 0x67 blend (A - B) * C + D (A 0xFF none, C 0 source alpha, D 1 picture), 0x6D alpha test (fail 0xFF none).
+uint32_t Flat(uint8_t* draw, uint32_t params)
+{
+    const bool over = draw[0x67] != 0xFF && draw[0x69] == 0 && draw[0x6A] == 1 && !draw[0x60];
+    const bool scene = draw[0x61] != 1;
+    if (over)
+        params |= kClear;
+    if (scene)
+        params |= draw[0x60] ? kInScene | kSprite : kInScene;
+    const uint8_t* points;
+    size_t count;
+    std::memcpy(&points, draw + 0x08, 8);
+    std::memcpy(&count, draw + 0x10, 8);
+    const bool textured = params & 8;
+    if (!over || (textured && !scene) || draw[0x6D] != 0xFF || (count != 2 && count != 4))
+        return params;
+    const uint8_t* last = points + (count - 1) * 0x18;
+    float a[2], b[2];
+    std::memcpy(a, points, 8);
+    std::memcpy(b, last, 8);
+    if (std::abs(b[0] - a[0]) < 500.0f || std::abs(b[1] - a[1]) < 440.0f)
+        return params;
+    // A fade or a blur over everything keeps the marks below it: "never pass, on fail write colour only". A bright fade
+    // hides the scene, so it counts as HUD until half of it is gone.
+    if (scene || last[0x17] <= 64 || std::max({last[0x14], last[0x15], last[0x16]}) < 64) {
+        draw[0x6D] = 3;
+        draw[0x6E] = 0;
+    }
+    return params;
+}
+
+// Without it HUD pieces that show nothing still take the outlines and the glow away.
+void HookFlat(uint64_t image)
+{
+    // lea r8,[rbp+4F0h]; lea r9,[rbp+0CB0h]; call the writer. rdx holds the piece, [rsp+20h] the params.
+    constexpr uint32_t kSite = 0xAFEE68;
+    constexpr uint8_t kStock[7] = {0x4C, 0x8D, 0x85, 0xF0, 0x04, 0, 0};
+    const uint64_t site = memory::ResolveNear("cg.toon.flat", "4C 8D 85 F0 04 00 00 4C 8D 8D B0 0C 00 00 E8 ?? ?? ?? ?? 90", kSite);
+    if (!site || std::memcmp(reinterpret_cast<const void*>(site - 7), "\x48\x8D\x8D\xE0\x0A\0\0", 7) != 0) {
+        Log("toon: the flat pieces are not where it knows them, see-through HUD parts take outlines and glow away");
+        return;
+    }
+    // mov rcx,rdx; mov edx,[rsp+20h]; mov rax,Flat; call rax; mov [rsp+20h],eax; lea rcx,[rbp+0AE0h]; mov rdx,[rbp+0CA8h];
+    // the moved lea; jmp back
+    uint8_t code[64] = {0x48, 0x89, 0xD1, 0x8B, 0x54, 0x24, 0x20, 0x48, 0xB8};
+    size_t n = 9;
+    const auto put = [&](const void* bytes, size_t size) {
+        std::memcpy(code + n, bytes, size);
+        n += size;
+    };
+    const uint64_t target = uint64_t(&Flat);
+    put(&target, 8);
+    constexpr uint8_t kRest[] = {0xFF, 0xD0, 0x89, 0x44, 0x24, 0x20, 0x48, 0x8D, 0x8D, 0xE0, 0x0A, 0, 0, 0x48, 0x8B, 0x95, 0xA8, 0x0C, 0, 0};
+    put(kRest, sizeof kRest);
+    put(kStock, sizeof kStock);
+    const uint64_t at = codewrite::CaveAt("toon.flat", sizeof code, 0);
+    code[n++] = 0xE9;
+    const int32_t back = Rel(site + sizeof kStock, at + n + 4);
+    put(&back, 4);
+    uint8_t jump[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
+    const int32_t to = Rel(at, site + 5);
+    std::memcpy(jump + 1, &to, 4);
+    if (!at || codewrite::CaveWrite("toon.flat", at, sizeof code, code, uint32_t(n)) != codewrite::kDone ||
+        codewrite::Swap(site, sizeof jump, kStock, jump, 0) != codewrite::kDone)
+        Log("toon: the flat pieces could not be reached, see-through HUD parts take outlines and glow away");
+}
 
 bool Hook(uint64_t image, std::string& why)
 {
@@ -880,8 +995,10 @@ void Install(bool vulkan)
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
     g_ready = true;
     g_state = kReady;
+    HookFlat(uint64_t(image));
     scenery::SetReady();
     shadow::Install(uint64_t(image));
+    spell::Install(uint64_t(image));
 }
 
 #endif
@@ -896,8 +1013,12 @@ extern "C" int CgToonState() { return cg::toon::g_state; }
 extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
 {
     using namespace cg::toon;
-    if (!g_ready || !style || size != sizeof(Style))
+    if (!g_ready || !style || (size != sizeof(Style) && size != offsetof(Style, material)))
         return 0;
+    // Inkwell up to 0.9.2 sends the style without the last two.
+    Style given{};
+    std::memcpy(&given, style, size);
+    style = &given;
     if (std::memcmp(&g_styles[g_style.load()], style, sizeof(Style)) != 0)
         cg::scenery::Redo();
     const uint32_t next = (g_style.load() + 1) % 8;
@@ -905,8 +1026,8 @@ extern "C" int CgToonStyle(const cg::toon::Style* style, uint32_t size)
     g_style.store(next, std::memory_order_release);
     g_on = style->cel != 0;
     cg::inklog::Line("settings: cel %u, outline %u, shadow %.2f, second %.2f, soft %.2f, colour %.2f, size %.2f, highlight %.2f, rim %.2f, "
-                     "side light %.2f, face %.2f", style->cel, style->line, style->shadow, style->deep, style->soft, style->rich, style->edge,
-                     style->highlight, style->rim, style->side, style->face);
+                     "side light %.2f, face %.2f, material %.2f, place %.2f", style->cel, style->line, style->shadow, style->deep, style->soft, style->rich, style->edge,
+                     style->highlight, style->rim, style->side, style->face, style->material, style->place);
     return 1;
 }
 #endif

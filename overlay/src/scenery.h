@@ -26,6 +26,8 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
 // The client lights the pieces of a new field.
 void FieldLoaded();
 bool On();
+// The strength set for flames and spells, 0 to 1.
+float Flames();
 void SetReady();
 
 // The client keeps a finished part while nothing about it changes, and our light would stand still with it. True when the part

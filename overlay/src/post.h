@@ -52,6 +52,20 @@ struct FrameFacts {
     bool srgb;
     uint32_t width, height;
 };
+// The soft glow, under the filter and the overlay's windows. strength 0 (off) to 1.
+void SetGlow(float strength);
+struct GlowPlan {
+    bool active = false;
+    bool srgb = false;
+    // The picture in whole framebuffer pixels, and the size of the two small images.
+    float px = 0, py = 0, pw = 0, ph = 0;
+    uint32_t w = 0, h = 0;
+    float strength = 0;
+    // The part CopyPicture copies.
+    Plan Picture() const;
+};
+const GlowPlan& Glow();
+
 // After ImGui::Render, with the game's CRT state of this frame already read.
 void Build(const FrameFacts& f);
 const Plan& Current();
@@ -70,6 +84,9 @@ struct Constants {
     float picture[4], source[4], grid[4], lottes[4], tone[4], look[4], warp[4];
 };
 void Fill(Constants& c, const Plan& plan, uint32_t width, uint32_t height);
+
+// The glow's passes: shrink and add (dx = dy = 0), or a blur along (dx, dy).
+void Fill(Constants& c, const GlowPlan& plan, uint32_t width, uint32_t height, float dx, float dy);
 
 // Lottes tone constants (CrtsTone with contrast 1, saturation 0) for the backends.
 void LottesTone(float thin, float mask, float out[4]);

@@ -1108,8 +1108,8 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
     perf::managed.Add(g_managedUs);
     perf::platform.Add(platformUs);
 
-    // The post filter draws over the game's frame even when no overlay window does.
-    if (dd && (dd->TotalVtxCount != 0 || post::Current().active) && dd->DisplaySize.x > 0.0f && dd->DisplaySize.y > 0.0f) {
+    // The post filter and the glow draw over the game's frame even when no overlay window does.
+    if (dd && (dd->TotalVtxCount != 0 || post::Current().active || post::Glow().active) && dd->DisplaySize.x > 0.0f && dd->DisplaySize.y > 0.0f) {
         const int64_t submitStart = perf::Now();
         const bool ok = submit(dd);
         perf::submit.Add(perf::Since(submitStart));

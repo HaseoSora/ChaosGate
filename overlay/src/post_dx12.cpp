@@ -24,7 +24,8 @@ namespace cg::post::dx12 {
 namespace {
 
 constexpr int kMaxRing = 8;
-constexpr UINT kQueries = 3;
+// Per slot: three for the filter, two for the glow.
+constexpr UINT kQueries = 5, kGlowQuery = 3;
 constexpr DXGI_FORMAT kGridFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 // Preset input and output, as on Vulkan.
 constexpr DXGI_FORMAT kPresetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -81,6 +82,19 @@ struct Preset {
     uint64_t frames = 0;
 };
 
+// The glow's two small images and its pipelines; made when the glow is first on.
+struct GlowPass {
+    bool failed = false;
+    ID3D12PipelineState* down = nullptr;
+    ID3D12PipelineState* blur = nullptr;
+    ID3D12PipelineState* add = nullptr;
+    ID3D12DescriptorHeap* rtvHeap = nullptr;
+    PresetImage img[2];
+    bool srv[2] = {};
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu[2]{}, rtv[2]{};
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu[2]{};
+};
+
 struct State {
     ID3D12Device* device = nullptr;
     DXGI_FORMAT rtvFormat = DXGI_FORMAT_UNKNOWN, copyFormat = DXGI_FORMAT_UNKNOWN;
@@ -113,6 +127,8 @@ struct State {
     double nsPerTick = 0;
     bool timingTried = false;
     bool timed[kMaxRing] = {};
+    bool glowTimed[kMaxRing] = {};
+    GlowPass glow;
     std::unique_ptr<Preset> preset;
 };
 State g;
@@ -154,11 +170,22 @@ void ReleaseCopy()
 
 void ReleasePreset();
 void Bind(const Target& t, ID3D12GraphicsCommandList* list);
+bool BindSamplers(const Target& t, ID3D12GraphicsCommandList* list);
+void SetRoot(ID3D12GraphicsCommandList* list);
 
 void ReleaseAll()
 {
     ReleasePreset();
     ReleaseCopy();
+    SafeRelease(g.glow.down);
+    SafeRelease(g.glow.blur);
+    SafeRelease(g.glow.add);
+    SafeRelease(g.glow.rtvHeap);
+    for (int i = 0; i < 2; i++) {
+        SafeRelease(g.glow.img[i].res);
+        if (g.glow.srv[i])
+            cg::dx12::SrvFree(g.glow.srvCpu[i]);
+    }
     SafeRelease(g.grid);
     if (g.srv)
         cg::dx12::SrvFree(g.srvCpu);
@@ -193,13 +220,15 @@ bool MakeRoot()
     auto serialize = d3d12 ? (SerializeFn)(void*)GetProcAddress(d3d12, "D3D12SerializeRootSignature") : nullptr;
     if (!serialize)
         return false;
-    D3D12_DESCRIPTOR_RANGE range[2]{};
+    D3D12_DESCRIPTOR_RANGE range[3]{};
     for (UINT i = 0; i < 2; i++) {
         range[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         range[i].NumDescriptors = 1;
         range[i].BaseShaderRegister = i;
     }
-    D3D12_ROOT_PARAMETER params[3]{};
+    range[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    range[2].NumDescriptors = 2;
+    D3D12_ROOT_PARAMETER params[4]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -209,22 +238,11 @@ bool MakeRoot()
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[2] = params[1];
     params[2].DescriptorTable.pDescriptorRanges = &range[1];
-    // s0 for the copy, s1 for the grid (black border), as spirv-cross names them.
-    D3D12_STATIC_SAMPLER_DESC sampler[2]{};
-    for (UINT i = 0; i < 2; i++) {
-        sampler[i].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        sampler[i].AddressU = sampler[i].AddressV = sampler[i].AddressW = i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_BORDER;
-        sampler[i].BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
-        sampler[i].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        sampler[i].MaxLOD = 0.0f;
-        sampler[i].ShaderRegister = i;
-        sampler[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    }
+    params[3] = params[1];
+    params[3].DescriptorTable.pDescriptorRanges = &range[2];
     D3D12_ROOT_SIGNATURE_DESC desc{};
-    desc.NumParameters = 3;
+    desc.NumParameters = 4;
     desc.pParameters = params;
-    desc.NumStaticSamplers = 2;
-    desc.pStaticSamplers = sampler;
     ID3DBlob* blob = nullptr;
     if (FAILED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) || !blob)
         return false;
@@ -634,18 +652,23 @@ bool MakeSamplers(ID3D12Device* d)
         return g_samplerDevice == d;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-    hd.NumDescriptors = 1;
+    hd.NumDescriptors = 2;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_samplers)))) {
         g_samplers = nullptr;
         return false;
     }
     g_samplerDevice = d;
-    D3D12_SAMPLER_DESC sd{};
-    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sd.MaxLOD = D3D12_FLOAT32_MAX;
-    d->CreateSampler(&sd, g_samplers->GetCPUDescriptorHandleForHeapStart());
+    // s0 for the copy, s1 for the grid (black border), as spirv-cross names them.
+    D3D12_CPU_DESCRIPTOR_HANDLE at = g_samplers->GetCPUDescriptorHandleForHeapStart();
+    for (int i = 0; i < 2; i++) {
+        D3D12_SAMPLER_DESC sd{};
+        sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        sd.MaxLOD = D3D12_FLOAT32_MAX;
+        d->CreateSampler(&sd, at);
+        at.ptr += d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    }
     return true;
 }
 
@@ -771,7 +794,7 @@ bool ReadyChain(const Target& t)
     return true;
 }
 
-bool EnsureImage(const Target& t, PresetImage& img, UINT w, UINT h)
+bool EnsureImage(const Target& t, PresetImage& img, UINT w, UINT h, DXGI_FORMAT format = kPresetFormat)
 {
     if (img.res && img.w == w && img.h == h)
         return true;
@@ -790,7 +813,7 @@ bool EnsureImage(const Target& t, PresetImage& img, UINT w, UINT h)
     d.Height = h;
     d.DepthOrArraySize = 1;
     d.MipLevels = 1;
-    d.Format = kPresetFormat;
+    d.Format = format;
     d.SampleDesc.Count = 1;
     d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     img.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -864,7 +887,7 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     }
     Constants c;
     Fill(c, plan, t.width, t.height);
-    list->SetGraphicsRootSignature(g.root);
+    SetRoot(list);
     list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
     list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -929,7 +952,7 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     p.frames++;
     Move(list, p.dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-    list->SetGraphicsRootSignature(g.root);
+    SetRoot(list);
     list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
     list->SetGraphicsRootDescriptorTable(1, p.dstSrvGpu);
     list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
@@ -945,18 +968,117 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     list->DrawInstanced(3, 1, 0, 0);
     if (timing) {
         list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 2);
-        list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, kQueries, g.readback, (UINT64)q * sizeof(uint64_t));
+        list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, kGlowQuery, g.readback, (UINT64)q * sizeof(uint64_t));
         g.timed[slot] = true;
     }
 }
 
+bool BindSamplers(const Target& t, ID3D12GraphicsCommandList* list)
+{
+    if (!MakeSamplers(t.device))
+        return false;
+    ID3D12DescriptorHeap* heaps[] = {t.srvHeap, g_samplers};
+    list->SetDescriptorHeaps(2, heaps);
+    return true;
+}
+
 void Bind(const Target& t, ID3D12GraphicsCommandList* list)
 {
-    if (t.device == g_chainDrewOn && g_frame - g_chainFrame <= (uint64_t)t.ring + kBindMargin && MakeSamplers(t.device)) {
-        ID3D12DescriptorHeap* heaps[] = {t.srvHeap, g_samplers};
-        list->SetDescriptorHeaps(2, heaps);
-    } else
+    if (t.device != g_chainDrewOn || g_frame - g_chainFrame > (uint64_t)t.ring + kBindMargin || !BindSamplers(t, list))
         list->SetDescriptorHeaps(1, &t.srvHeap);
+}
+
+void SetRoot(ID3D12GraphicsCommandList* list)
+{
+    list->SetGraphicsRootSignature(g.root);
+    list->SetGraphicsRootDescriptorTable(3, g_samplers->GetGPUDescriptorHandleForHeapStart());
+}
+
+bool MakeGlow(const Target& t, const GlowPlan& plan)
+{
+    GlowPass& p = g.glow;
+    if (!p.down) {
+        p.down = MakePipeline(kPostGlowDownPs, sizeof(kPostGlowDownPs), false, kGridFormat);
+        p.blur = MakePipeline(kPostGlowBlurPs, sizeof(kPostGlowBlurPs), false, kGridFormat);
+        p.add = MakePipeline(kPostGlowAddPs, sizeof(kPostGlowAddPs), false, g.rtvFormat);
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 2;
+        if (!p.down || !p.blur || !p.add || FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p.rtvHeap))))
+            return false;
+        for (int i = 0; i < 2; i++) {
+            p.rtv[i] = p.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            p.rtv[i].ptr += (SIZE_T)i * g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            if (!(p.srv[i] = cg::dx12::SrvAlloc(&p.srvCpu[i], &p.srvGpu[i], false)))
+                return false;
+        }
+        Log("glow: DX12 passes made, %ux%u", plan.w, plan.h);
+    }
+    for (int i = 0; i < 2; i++) {
+        if (p.img[i].res && p.img[i].w == plan.w && p.img[i].h == plan.h)
+            continue;
+        if (!EnsureImage(t, p.img[i], plan.w, plan.h, kGridFormat))
+            return false;
+        g.device->CreateRenderTargetView(p.img[i].res, nullptr, p.rtv[i]);
+        g.device->CreateShaderResourceView(p.img[i].res, nullptr, p.srvCpu[i]);
+    }
+    return true;
+}
+
+void DrawInto(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const D3D12_RECT& area, ID3D12PipelineState* pipeline,
+              D3D12_GPU_DESCRIPTOR_HANDLE first, const Constants& c)
+{
+    const D3D12_VIEWPORT vp{(float)area.left, (float)area.top, (float)(area.right - area.left), (float)(area.bottom - area.top), 0.0f, 1.0f};
+    list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
+    list->SetGraphicsRootDescriptorTable(1, first);
+    list->SetPipelineState(pipeline);
+    list->RSSetViewports(1, &vp);
+    list->RSSetScissorRects(1, &area);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    list->DrawInstanced(3, 1, 0, 0);
+}
+
+// Bright parts into image 0, blurred across into 1 and down into 0, then over the scene.
+void RecordGlow(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE rtv, int slot,
+                const GlowPlan& plan)
+{
+    GlowPass& p = g.glow;
+    if (p.failed || !EnsureCopy(t))
+        return;
+    if (!MakeGlow(t, plan)) {
+        p.failed = true;
+        Log("glow: off, its DX12 objects could not be made");
+        return;
+    }
+    const UINT q = (UINT)slot * kQueries + kGlowQuery;
+    if (g.queries)
+        list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q);
+    if (CopyPicture(t, list, bb, plan.Picture())) {
+        const D3D12_RECT all{0, 0, (LONG)plan.w, (LONG)plan.h};
+        Constants c;
+        SetRoot(list);
+        list->SetGraphicsRootDescriptorTable(2, p.srvGpu[0]);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        Fill(c, plan, t.width, t.height, 0.0f, 0.0f);
+        Move(list, p.img[0], D3D12_RESOURCE_STATE_RENDER_TARGET);
+        DrawInto(list, p.rtv[0], all, p.down, g.srvGpu, c);
+        Fill(c, plan, t.width, t.height, 1.0f, 0.0f);
+        Move(list, p.img[0], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Move(list, p.img[1], D3D12_RESOURCE_STATE_RENDER_TARGET);
+        DrawInto(list, p.rtv[1], all, p.blur, p.srvGpu[0], c);
+        Fill(c, plan, t.width, t.height, 0.0f, 1.0f);
+        Move(list, p.img[1], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Move(list, p.img[0], D3D12_RESOURCE_STATE_RENDER_TARGET);
+        DrawInto(list, p.rtv[0], all, p.blur, p.srvGpu[1], c);
+        Move(list, p.img[0], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const D3D12_RECT picture{(LONG)plan.px, (LONG)plan.py, (LONG)(plan.px + plan.pw), (LONG)(plan.py + plan.ph)};
+        DrawInto(list, rtv, picture, p.add, g.srvGpu, c);
+    }
+    if (g.queries) {
+        list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
+        list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, 2, g.readback, (UINT64)q * sizeof(uint64_t));
+        g.glowTimed[slot] = true;
+    }
 }
 
 } // namespace
@@ -974,9 +1096,18 @@ void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb
     const Plan& plan = post::Current();
     if (g.preset && !(plan.active && plan.kind == kPreset) && (g.preset->chain || g.preset->job || g.preset->src.res || !g_parked.empty()))
         DropPresetWork(t);
-    if (!plan.active || slot < 0 || slot >= kMaxRing)
+    const GlowPlan& glow = post::Glow();
+    if ((!plan.active && !glow.active) || slot < 0 || slot >= kMaxRing)
         return;
     if (!Ensure(t))
+        return;
+    if (!BindSamplers(t, list)) {
+        Fail("The DX12 sampler heap could not be made.");
+        return;
+    }
+    if (glow.active)
+        RecordGlow(t, list, bb, rtv, slot, glow);
+    if (!plan.active)
         return;
     if (plan.kind == kPreset) {
         RecordPreset(t, list, bb, rtv, slot, plan);
@@ -1005,7 +1136,7 @@ void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb
         list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
     Constants c;
     Fill(c, plan, t.width, t.height);
-    list->SetGraphicsRootSignature(g.root);
+    SetRoot(list);
     list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
     list->SetGraphicsRootDescriptorTable(1, g.srvGpu);
     list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
@@ -1052,7 +1183,7 @@ void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb
     list->DrawInstanced(3, 1, 0, 0);
     if (timing) {
         list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 2);
-        list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, kQueries, g.readback, (UINT64)q * sizeof(uint64_t));
+        list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q, kGlowQuery, g.readback, (UINT64)q * sizeof(uint64_t));
         g.timed[slot] = true;
     }
 }
@@ -1089,11 +1220,16 @@ void SlotDone(int slot)
 #ifdef CG_TEST
     DrainMessages();
 #endif
-    if (slot < 0 || slot >= kMaxRing || !g.timed[slot] || !g.stamps)
+    if (slot < 0 || slot >= kMaxRing || !g.stamps)
         return;
-    g.timed[slot] = false;
     const uint64_t* s = g.stamps + (size_t)slot * kQueries;
     auto ns = [](uint64_t a, uint64_t b) { return b >= a ? (uint64_t)((double)(b - a) * g.nsPerTick) : 0; };
+    if (g.glowTimed[slot])
+        perf::glowNs.Add(ns(s[kGlowQuery], s[kGlowQuery + 1]));
+    g.glowTimed[slot] = false;
+    if (!g.timed[slot])
+        return;
+    g.timed[slot] = false;
     perf::postCopyNs.Add(ns(s[0], s[1]));
     perf::postFilterNs.Add(ns(s[1], s[2]));
     perf::postTotalNs.Add(ns(s[0], s[2]));

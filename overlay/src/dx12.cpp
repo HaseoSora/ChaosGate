@@ -1806,6 +1806,13 @@ DWORD WINAPI InitThread(void*)
     if (!LayerRequested()) {
         ink::EditShader();
         toon::Install();
+        // The client reads its shaders soon after its window shows. The hooks wait, to stay off its device creation.
+        wchar_t settle[64];
+        ObjectName(settle, 64, L"Settle");
+        if (HANDLE h = OpenEventW(SYNCHRONIZE, FALSE, settle)) {
+            CloseHandle(h);
+            Sleep(500);
+        }
     }
     LogEnvironment();
     Log(g_byRequest ? "dx12: started by the ChaosGate DX12 loader" : "dx12: started by CHAOSGATE_RENDERER=dx12");

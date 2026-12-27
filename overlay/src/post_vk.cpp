@@ -41,8 +41,9 @@ struct Fns {
 #undef CG_DECL
 };
 
-constexpr uint32_t kQueries = 3;
-constexpr uint32_t kSets = 8;
+// Per image: three for the filter, two for the glow.
+constexpr uint32_t kQueries = 5, kGlowQuery = 3;
+constexpr uint32_t kSets = 11;
 // Grids of different sizes kept at once; more frees them all after the overlay's earlier frames have finished.
 constexpr uint32_t kMaxGrids = 4;
 constexpr uint32_t kMaxImages = 16;
@@ -151,6 +152,15 @@ struct PresetPass {
 #endif
 };
 
+// The glow's two small images and its pipelines; made when the glow is first on.
+struct GlowPass {
+    bool failed = false;
+    VkPipeline down = VK_NULL_HANDLE, blur = VK_NULL_HANDLE, add = VK_NULL_HANDLE;
+    PresetImage a, b;
+    // Reads the copy and a, for the last pass.
+    VkDescriptorSet both = VK_NULL_HANDLE;
+};
+
 } // namespace
 
 struct Swap {
@@ -199,6 +209,8 @@ struct Swap {
     uint32_t armed = UINT32_MAX;
 
     std::unique_ptr<PresetPass> preset;
+    GlowPass glow;
+    std::vector<uint8_t> glowTimed;
 };
 
 namespace {
@@ -226,10 +238,26 @@ void DestroyGrids(Swap& s)
     s.grids.clear();
 }
 
+void DestroyImage(Swap& s, PresetImage& img);
+
+void DestroyGlow(Swap& s)
+{
+    GlowPass& p = s.glow;
+    if (p.down) s.f.DestroyPipeline(s.device, p.down, nullptr);
+    if (p.blur) s.f.DestroyPipeline(s.device, p.blur, nullptr);
+    if (p.add) s.f.DestroyPipeline(s.device, p.add, nullptr);
+    DestroyImage(s, p.a);
+    DestroyImage(s, p.b);
+    if (p.both && s.f.FreeDescriptorSets(s.device, s.pool, 1, &p.both) == VK_SUCCESS)
+        s.setsUsed--;
+    p = GlowPass{};
+}
+
 void DestroyObjects(Swap& s)
 {
     const Fns& f = s.f;
     VkDevice d = s.device;
+    DestroyGlow(s);
     if (s.scanlines) f.DestroyPipeline(d, s.scanlines, nullptr);
     if (s.lottes) f.DestroyPipeline(d, s.lottes, nullptr);
     if (s.scanmul) f.DestroyPipeline(d, s.scanmul, nullptr);
@@ -258,6 +286,7 @@ void DestroyObjects(Swap& s)
     s.memory = VK_NULL_HANDLE;
     s.queries = VK_NULL_HANDLE;
     s.timed.clear();
+    s.glowTimed.clear();
 }
 
 bool BindMemory(Swap& s, VkPhysicalDevice physical, VkImage image, VkDeviceMemory* memory)
@@ -658,6 +687,7 @@ void MakeQueries(Swap& s, VkPhysicalDevice physical, uint32_t family)
     s.validMask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
     s.period = props.limits.timestampPeriod;
     s.timed.assign(s.images, 0);
+    s.glowTimed.assign(s.images, 0);
 }
 
 void Fail(Swap& s, const char* why)
@@ -711,14 +741,20 @@ Swap* Ensure(Swap*& s, const Target& t)
 
 void ReadTimes(Swap& s, uint32_t index)
 {
-    if (!s.queries || index >= s.timed.size() || !s.timed[index])
-        return;
-    s.timed[index] = 0;
-    uint64_t q[kQueries] = {};
-    if (s.f.GetQueryPoolResults(s.device, s.queries, index * kQueries, kQueries, sizeof(q), q, sizeof(uint64_t),
-                                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+    if (!s.queries || index >= s.timed.size())
         return;
     auto ns = [&](uint64_t a, uint64_t b) { return (uint64_t)((double)((b - a) & s.validMask) * s.period); };
+    uint64_t q[kGlowQuery] = {};
+    if (s.glowTimed[index] && s.f.GetQueryPoolResults(s.device, s.queries, index * kQueries + kGlowQuery, 2, sizeof(uint64_t) * 2, q,
+                                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        perf::glowNs.Add(ns(q[0], q[1]));
+    s.glowTimed[index] = 0;
+    if (!s.timed[index])
+        return;
+    s.timed[index] = 0;
+    if (s.f.GetQueryPoolResults(s.device, s.queries, index * kQueries, kGlowQuery, sizeof(q), q, sizeof(uint64_t),
+                                VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
     perf::postCopyNs.Add(ns(q[0], q[1]));
     perf::postFilterNs.Add(ns(q[1], q[2]));
     perf::postTotalNs.Add(ns(q[0], q[2]));
@@ -1075,7 +1111,7 @@ bool MakePresetObjects(Swap& s, PresetPass& p)
 
 // pass: the image is drawn to through it. set: the show pass reads it.
 bool EnsureImage(Swap& s, const Target& t, uint32_t index, PresetImage& img, uint32_t w, uint32_t h, VkImageUsageFlags usage,
-                 VkRenderPass pass, bool set)
+                 VkRenderPass pass, bool set, VkFormat format = kPresetFormat)
 {
     if (img.image && img.w == w && img.h == h)
         return true;
@@ -1089,7 +1125,7 @@ bool EnsureImage(Swap& s, const Target& t, uint32_t index, PresetImage& img, uin
     img.h = h;
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.format = kPresetFormat;
+    ii.format = format;
     ii.extent = {w, h, 1};
     ii.mipLevels = 1;
     ii.arrayLayers = 1;
@@ -1105,7 +1141,7 @@ bool EnsureImage(Swap& s, const Target& t, uint32_t index, PresetImage& img, uin
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = img.image;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = kPresetFormat;
+        vi.format = format;
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         ok = f.CreateImageView(s.device, &vi, nullptr, &img.view) == VK_SUCCESS;
         if (!ok)
@@ -1233,7 +1269,7 @@ void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index,
 
     const bool timing = s.queries != VK_NULL_HANDLE;
     if (timing) {
-        f.CmdResetQueryPool(cmd, s.queries, index * kQueries, kQueries);
+        f.CmdResetQueryPool(cmd, s.queries, index * kQueries, kGlowQuery);
         Stamp(s, cmd, index, 0);
         s.timed[index] = 1;
         s.armed = index;
@@ -1333,6 +1369,87 @@ void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index,
         Stamp(s, cmd, index, 2);
 }
 
+void DrawInto(Swap& s, VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer fb, VkExtent2D size, VkRect2D area, VkPipeline pipeline,
+              const VkDescriptorSet& set, const Constants& push)
+{
+    const Fns& f = s.f;
+    VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    bi.renderPass = pass;
+    bi.framebuffer = fb;
+    bi.renderArea.extent = size;
+    f.CmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    f.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, 1, &set, 0, nullptr);
+    f.CmdPushConstants(cmd, s.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants), &push);
+    const VkViewport vp{(float)area.offset.x, (float)area.offset.y, (float)area.extent.width, (float)area.extent.height, 0.0f, 1.0f};
+    f.CmdSetViewport(cmd, 0, 1, &vp);
+    f.CmdSetScissor(cmd, 0, 1, &area);
+    f.CmdDraw(cmd, 3, 1, 0, 0);
+    f.CmdEndRenderPass(cmd);
+}
+
+bool MakeGlow(Swap& s, const Target& t, uint32_t index, const GlowPlan& plan)
+{
+    GlowPass& p = s.glow;
+    if (!p.down) {
+        p.down = MakePipeline(s, kPostGlowDownFrag, sizeof(kPostGlowDownFrag), s.gridPass);
+        p.blur = MakePipeline(s, kPostGlowBlurFrag, sizeof(kPostGlowBlurFrag), s.gridPass);
+        p.add = MakePipeline(s, kPostGlowAddFrag, sizeof(kPostGlowAddFrag), s.mainPass);
+        if (!p.down || !p.blur || !p.add)
+            return false;
+        Log("glow: Vulkan passes made, %ux%u", plan.w, plan.h);
+    }
+    if (p.both && p.a.w == plan.w && p.a.h == plan.h && p.b.image)
+        return true;
+    if (p.both) {
+        if (!WaitOthers(s, t, index))
+            return false;
+        if (s.f.FreeDescriptorSets(s.device, s.pool, 1, &p.both) == VK_SUCCESS)
+            s.setsUsed--;
+        p.both = VK_NULL_HANDLE;
+    }
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    return EnsureImage(s, t, index, p.a, plan.w, plan.h, usage, s.gridPass, true, kGridFormat) &&
+           EnsureImage(s, t, index, p.b, plan.w, plan.h, usage, s.gridPass, true, kGridFormat) && NewSet(s, p.a.view, &p.both);
+}
+
+// Bright parts into a, blurred across into b and down into a, then over the scene.
+void RecordGlow(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer,
+                const GlowPlan& plan)
+{
+    GlowPass& p = s.glow;
+    if (p.failed)
+        return;
+    if (!MakeGlow(s, t, index, plan)) {
+        p.failed = true;
+        Log("glow: off, its Vulkan objects could not be made");
+        return;
+    }
+    const bool timing = s.queries != VK_NULL_HANDLE;
+    if (timing) {
+        s.f.CmdResetQueryPool(cmd, s.queries, index * kQueries + kGlowQuery, 2);
+        Stamp(s, cmd, index, kGlowQuery);
+    }
+    if (CopyPicture(s, cmd, image, plan.Picture())) {
+        const VkExtent2D small{plan.w, plan.h};
+        const VkRect2D all{{0, 0}, small};
+        Constants c;
+        Fill(c, plan, s.extent.width, s.extent.height, 0.0f, 0.0f);
+        DrawInto(s, cmd, s.gridPass, p.a.fb, small, all, p.down, s.set, c);
+        Fill(c, plan, s.extent.width, s.extent.height, 1.0f, 0.0f);
+        DrawInto(s, cmd, s.gridPass, p.b.fb, small, all, p.blur, p.a.set, c);
+        Fill(c, plan, s.extent.width, s.extent.height, 0.0f, 1.0f);
+        DrawInto(s, cmd, s.gridPass, p.a.fb, small, all, p.blur, p.b.set, c);
+        const VkRect2D picture{{(int32_t)plan.px, (int32_t)plan.py}, {(uint32_t)plan.pw, (uint32_t)plan.ph}};
+        DrawInto(s, cmd, s.mainPass, framebuffer, s.extent, picture, p.add, p.both, c);
+    }
+    if (timing) {
+        Stamp(s, cmd, index, kGlowQuery + 1);
+        s.glowTimed[index] = 1;
+        s.armed = index;
+    }
+}
+
 } // namespace
 
 void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer)
@@ -1343,7 +1460,8 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     const Plan& plan = post::Current();
     if (slot && slot->preset && !(plan.active && plan.kind == kPreset))
         ReleasePreset(*slot, t, index);
-    if (!plan.active)
+    const GlowPlan& glow = post::Glow();
+    if (!plan.active && !glow.active)
         return;
     if (slot && slot->failed && slot->gen != post::Generation()) {
         // A retry: earlier frames that used its objects finish first.
@@ -1357,6 +1475,10 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     if (!s->timingTried)
         MakeQueries(*s, t.physical, t.family);
     ReadTimes(*s, index);
+    if (glow.active)
+        RecordGlow(*s, t, cmd, index, image, framebuffer, glow);
+    if (!plan.active)
+        return;
     if (plan.kind == kPreset) {
         RecordPreset(*s, t, cmd, index, image, framebuffer, plan);
         return;
@@ -1364,7 +1486,7 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
     const bool timing = s->queries != VK_NULL_HANDLE;
     const Fns& f = s->f;
     if (timing) {
-        f.CmdResetQueryPool(cmd, s->queries, index * kQueries, kQueries);
+        f.CmdResetQueryPool(cmd, s->queries, index * kQueries, kGlowQuery);
         Stamp(*s, cmd, index, 0);
         s->timed[index] = 1;
         s->armed = index;
@@ -1450,7 +1572,7 @@ void Record(Swap*& slot, const Target& t, VkCommandBuffer cmd, uint32_t index, V
 void Disarm(Swap* s, uint32_t index)
 {
     if (s && s->armed == index && index < s->timed.size())
-        s->timed[index] = 0;
+        s->timed[index] = s->glowTimed[index] = 0;
 }
 
 void Destroy(Swap*& s)

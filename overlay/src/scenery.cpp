@@ -350,7 +350,10 @@ void Shade(const Table& t, const Rays& r, const float* normals, float* colour, s
     // Flat ground is the middle: brightening it would burn out snow and sand.
     const float more = 0.16f * t.direction / (1.0f - r.level), less = 0.50f * t.direction / (1.0f + r.level);
     for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
-        const int light = int(std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f));
+        const float top = std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f);
+        const int light = int(top);
+        // Paint with a colour of its own is the glow of a lamp and keeps it.
+        const float plain = 1.0f - 0.85f * Smooth(0.10f, 0.45f, (top - std::min({colour[0], colour[1], colour[2]})) / std::max(top, 1.0f));
         const float n = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2];
         const float s = std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
         const bool turned = n >= 0.25f;
@@ -362,7 +365,7 @@ void Shade(const Table& t, const Rays& r, const float* normals, float* colour, s
             up *= 1.0f + (s - r.level) * (s > r.level ? more : less);
         up *= 1.0f + t.glow * (1.0f - lit);
         for (int c = 0; c < 3; c++)
-            colour[c] = std::min(colour[c] * up * (t.cold[c] + (t.warm[c] - t.cold[c]) * lit), 255.0f);
+            colour[c] = std::min(colour[c] * up * (1.0f + (t.cold[c] + (t.warm[c] - t.cold[c]) * lit - 1.0f) * plain), 255.0f);
     }
 }
 
@@ -483,8 +486,7 @@ void Report(size_t count, uint32_t params, int sun, uint64_t ticks)
 
 } // namespace
 
-// Index in kSuns, or -1.
-static int Find(const uint8_t* normals, size_t count)
+static uint32_t Hash(const uint8_t* normals, size_t count)
 {
     uint32_t h = 0x811C9DC5;
     const auto add = [&](uint8_t v) { h = (h ^ v) * 0x1000193; };
@@ -493,6 +495,13 @@ static int Find(const uint8_t* normals, size_t count)
     for (size_t i = 0; i < 16; i++)
         for (size_t c = 0; c < 3; c++)
             add(normals[i * count / 16 * 3 + c]);
+    return h;
+}
+
+// Index in kSuns, or -1.
+static int Find(const uint8_t* normals, size_t count)
+{
+    const uint32_t h = Hash(normals, count);
     const Sun* s = std::lower_bound(std::begin(kSuns), std::end(kSuns), h, [](const Sun& a, uint32_t key) { return a.key < key; });
     return s != std::end(kSuns) && s->key == h ? int(s - kSuns) : -1;
 }
@@ -504,6 +513,7 @@ int SunOf(const uint8_t* normals, size_t count)
 }
 
 bool On() { return g_on.load(std::memory_order_relaxed); }
+float Flames() { return g_tables[g_table.load(std::memory_order_acquire)].flames; }
 
 void FieldLoaded()
 {
@@ -519,6 +529,14 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     if (!On())
         return;
     if (params & (1u << 22 | 1u << 23) || !(params & 1u << 18)) {
+        // OBJ_sr2clo_1_2 of Dun Loireag. The client leaves out the solid layer under it, so it becomes the solid one.
+        if (count == 5392) {
+            uint64_t at[2];
+            std::memcpy(at, mesh + 0x20, sizeof at);
+            if (at[0] && at[1] == count && Hash(reinterpret_cast<const uint8_t*>(at[0]), count) == 0x402B2746)
+                for (size_t i = 0; i < count; i++)
+                    colour[i * 4 + 3] = 640.0f;
+        }
         const double now = Seconds();
         const float none[3] = {};
         if (now - g_burned.load(std::memory_order_relaxed) < 0.5)
@@ -630,8 +648,7 @@ bool Stale(const float* clip)
         return false;
     if (Changed(tick))
         return true;
-    const float strength = g_tables[g_table.load(std::memory_order_acquire)].flames;
-    if (!(strength > 0.0f) || place::Now().age < 0)
+    if (!(Flames() > 0.0f) || place::Now().age < 0)
         return false;
     thread_local area::Lamps lamps{};
     thread_local double read = -10.0;
