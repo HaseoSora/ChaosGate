@@ -57,15 +57,13 @@ constexpr uint32_t kMarked = 1u << 25;
 constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
 // A character or a monster. Unused by the client.
 constexpr uint32_t kBody = 1u << 31;
-// The client draws every part twice, the second time (bit 19) only for the points that fail the alpha test, and drops all
-// others at the end of its shader. This drops them right after the texture is read, for the test nearly all parts have (0xBC:
-// texture times colour, at least the limit).
-// A slope needs the points beside it, and fxc moves it into a branch that alone uses it. So the slopes are taken before any
-// point is dropped, and the tests that differ between points use them.
 constexpr std::string_view kAfterTexture = "if ((i.params & (1u << 21u)) != 0u) {";
-constexpr std::string_view kEarly = R"(var slope = vec2f();
+// fxc moves a slope into the only branch that uses it, so every test that differs between points uses the slopes too.
+constexpr std::string_view kSlope = R"(var slope = vec2f();
 if ((i.params & 0x2800000u) == 0x2000000u) { slope = fwidth(vec2f(i.colour.r, abs(i.colour.g))); }
-if ((i.params & 0x6800FFu) == 0x800BCu) {
+)";
+// The client draws every part twice, the second time (bit 19) only to keep the points that fail the alpha test.
+constexpr std::string_view kDrop = R"(if ((i.params & 0x6800FFu) == 0x800BCu) {
 if ((select(t.a * 127.5, 128.0, t.a >= 1.0) * floor(i.colour.a + 0.03125) >= f32((i.params >> 1u) & 0x7F80u)) & (slope.x + slope.y >= 0.0)) { discard; return FOut(); }
 }
 )";
@@ -104,6 +102,18 @@ if (lit > 0.0) { much = much + lit * smoothstep(0.95 - w, 0.95 + w, (k + e) / (c
 return vec4f(c.rgb * 128.0 * much, i.colour.a);
 }
 )";
+
+// The client's text from kAfterTexture to the end of its alpha test in 0.1.825a. kDrop repeats that test.
+constexpr std::string_view kResult = "var o: FOut;";
+constexpr uint64_t kKnownTest = 0x6AB491463A8ACFEC;
+
+uint64_t Hash(std::string_view text)
+{
+    uint64_t h = 0xCBF29CE484222325;
+    for (const char c : text)
+        h = (h ^ uint8_t(c)) * 0x100000001B3;
+    return h;
+}
 
 size_t Count(std::string_view text, std::string_view part)
 {
@@ -150,9 +160,13 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
         why = "the shader changed";
         return false;
     }
+    const size_t from = out.find(kAfterTexture), to = out.find(kResult);
+    const bool known = to != std::string::npos && to > from && Hash(std::string_view(out).substr(from, to - from)) == kKnownTest;
     out.replace(out.find(kColour), kColour.size(), kColourToon);
     out.replace(out.find(kAlpha), kAlpha.size(), kAlphaMarked);
-    out.insert(out.find(kAfterTexture), kEarly);
+    if (known)
+        out.insert(out.find(kAfterTexture), kDrop);
+    out.insert(known ? out.find(kDrop) : out.find(kAfterTexture), kSlope);
     out.insert(out.find(kFragment), kToon);
     out.insert(out.find(kInput) + kInput.size(), kInputMark);
     out.insert(out.find(kCorner) + kCorner.size(), kCornerMark);
@@ -190,6 +204,7 @@ i.screen_uv.x = select(i.screen_uv.x, i.screen_uv.x * 1.000019 + 0.000019, scene
     }
     out.resize(size, ' ');
     std::memcpy(text, out.data(), size);
+    why = known ? "" : "the alpha test changed, the second copy of each part runs in full";
     return true;
 }
 
@@ -1056,6 +1071,8 @@ void Install(bool vulkan)
         g_state = kNoMatch;
         return;
     }
+    if (!why.empty())
+        Log("toon: %s", why.c_str());
     if (!write(copy)) {
         Log("toon: off, the shader text could not be written (%lu)", GetLastError());
         g_state = kNoMatch;

@@ -4,13 +4,12 @@
 #include <string_view>
 #include <vector>
 
-// The scene shader writes the depth itself, rounded down as on the PS2. That makes the card run it for hidden points too.
-// Told that the written depth is never larger than the point's own, the card leaves them out and the picture stays the same.
-// Only for the scene shader with Inkwell's cel shading in it. On DX12 the client takes DXC when it finds a dxcompiler.dll, else
-// Windows' own fxc; DXC's shaders are left as they are.
+// The scene shader writes its depth, rounded down to whole PS2 units, so the card has to run it for hidden points as well.
+// The promise that this depth is never larger than the point's own lets the card skip them, with the same picture.
+// With a dxcompiler.dll on the PATH the client makes DXIL on DX12, which stays as it is; else it uses Windows' fxc.
 namespace cg::earlyz {
 
-// Takes the edited text of the scene shader. Does nothing when it writes the depth in another way.
+// Takes the edited text of the scene shader. Does nothing when it writes the depth in another way or twice.
 void Arm(std::string_view text);
 bool Armed();
 

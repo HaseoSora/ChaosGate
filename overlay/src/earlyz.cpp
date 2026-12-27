@@ -14,8 +14,8 @@ namespace {
 std::atomic<bool> g_armed{false};
 
 constexpr std::string_view kDepth = "o.depth = floor(i.pos.z * 4294967296.0) / 4294967296.0;";
-// Numbers only Inkwell's text has, see kEarly in toon.cpp.
-constexpr uint32_t kMask = 0x6800FF, kTest = 0x800BC;
+// Numbers only Inkwell's text has, see kSlope in toon.cpp.
+constexpr uint32_t kMask = 0x2800000, kMarked = 0x2000000;
 
 uint32_t Read(const std::vector<unsigned char>& data, size_t at)
 {
@@ -26,8 +26,7 @@ uint32_t Read(const std::vector<unsigned char>& data, size_t at)
 
 void Write(std::vector<unsigned char>& data, size_t at, uint32_t v) { std::memcpy(data.data() + at, &v, 4); }
 
-// The register oDepth becomes oDepthLE, and the position is read at the centroid, which fxc demands and which is the middle
-// where a point has one sample.
+// oDepth becomes oDepthLE. fxc demands the position at the centroid with it, which is the middle when there is one sample.
 bool Code(std::vector<unsigned char>& data, size_t at, size_t size)
 {
     constexpr uint32_t depth = 0x0000C001, lower = 0x00027001;
@@ -78,7 +77,9 @@ std::vector<unsigned char> Outputs(const std::vector<unsigned char>& data, size_
 
 void Arm(std::string_view text)
 {
-    if (text.find(kDepth) != std::string_view::npos)
+    constexpr std::string_view depth = "o.depth";
+    const size_t at = text.find(depth);
+    if (at != std::string_view::npos && text.substr(at, kDepth.size()) == kDepth && text.find(depth, at + 1) == std::string_view::npos)
         g_armed = true;
 }
 
@@ -86,7 +87,7 @@ bool Armed() { return g_armed; }
 
 bool Match(const uint32_t* words, size_t count)
 {
-    return g_armed && std::find(words, words + count, kMask) != words + count && std::find(words, words + count, kTest) != words + count;
+    return g_armed && std::find(words, words + count, kMask) != words + count && std::find(words, words + count, kMarked) != words + count;
 }
 
 bool Apply(std::vector<uint32_t>& code)
