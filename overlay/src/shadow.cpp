@@ -424,7 +424,7 @@ void Install(uint64_t image)
         return t->size == part.length && t->data >= data && t->data + part.length <= data + size &&
                std::string_view(t->data, part.length).starts_with(part.begins);
     };
-    // The text must be in the client once, and as many pointers to it as we have parts of it.
+    // The text must be in the client once, and as many pointers to it as kParts has parts of it.
     const auto search = [&](size_t which) -> Text* {
         const Part& part = kParts[which];
         const size_t at = all.find(part.begins);
