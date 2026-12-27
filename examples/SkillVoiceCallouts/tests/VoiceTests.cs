@@ -5,12 +5,82 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Collections.Generic;
+using System.Text.Json;
 using SkillVoiceCallouts;
 using ChaosGate;
 
 class Tests
 {
     static void Require(bool test,string message){if(!test)throw new Exception(message);}
+    static void CharacterIdentityTests()
+    {
+        Guid a=Guid.Parse("00000001-0002-0003-0004-000000000005");
+        Guid b=Guid.Parse("00000001-0002-0003-0004-000000000006");
+        byte[] raw=new byte[LocalCharacterClass.IdentitySize];raw[0]=1;a.TryWriteBytes(raw.AsSpan(1));
+        var first=LocalCharacterClass.DecodeIdentity(0,raw);
+        Require(first.HasValue&&first.Value.Valid&&first.Value.Id==a,"Read own tagged character identity");
+        Require(first==LocalCharacterClass.DecodeIdentity(0,raw),"Identity stable on repeated reads");
+        string key=first!.Value.ProfileKey()!;
+        Require(key.Length==64&&!key.Contains(a.ToString("N"),StringComparison.OrdinalIgnoreCase),"Opaque profile key");
+        b.TryWriteBytes(raw.AsSpan(1));
+        var second=LocalCharacterClass.DecodeIdentity(0,raw);
+        Require(second!=first&&second!.Value.ProfileKey()!=key,"Two characters of the same class have separate keys");
+        Require(LocalCharacterClass.DecodeIdentity(1,raw)!.Value.ProfileKey()!=second.Value.ProfileKey(),"Different classes have separate keys");
+        raw[0]=0;Require(LocalCharacterClass.DecodeIdentity(0,raw)==null,"Login screen cannot acquire a profile");
+        raw[0]=1;Array.Clear(raw,1,16);Require(LocalCharacterClass.DecodeIdentity(0,raw)==null,"Empty player ID rejected");
+        Require(LocalCharacterClass.DecodeIdentity(255,raw)==null&&new LocalCharacterIdentity(0,Guid.Empty).ProfileKey()==null,"Invalid identity rejected");
+        var migrated=JsonSerializer.Deserialize<VoiceConfig>("{\"Enabled\":true,\"Language\":1,\"EnglishVoices\":[20,2,4,8,5,9],\"JapaneseVoices\":[0,2,4,8,5,9]}")!;
+        migrated.Normalize();
+        Require(migrated.CharacterVoices.Count==0&&migrated.CurrentVoices[0]==20&&migrated.Enabled,"Legacy class defaults migrate without changing");
+        var malformed=JsonSerializer.Deserialize<VoiceConfig>("{\"CharacterVoices\":null}")!;malformed.Normalize();
+        Require(malformed.CharacterVoices.Count==0,"Missing/null profile collection is safely initialized");
+        Console.WriteLine("PASS: stable own-character identity, same-class alt separation, invalid identity rejection and legacy configuration migration.");
+    }
+    static void CharacterProfileTests(VoiceCatalog cat)
+    {
+        var config=new VoiceConfig{RemoteVoices=true,RemoteVolume=50,Enabled=true};
+        config.Normalize();
+        var keys=new string[6];var altKeys=new string[6];
+        for(int cls=0;cls<6;cls++){
+            keys[cls]=new LocalCharacterIdentity(cls,new Guid(cls+1,0,0,new byte[8])).ProfileKey()!;
+            altKeys[cls]=new LocalCharacterIdentity(cls,new Guid(cls+20,0,0,new byte[8])).ProfileKey()!;
+            config.Language=1;
+            var choices=config.CharacterChoices(cat,cls);
+            Require(choices[0]==VoiceConfig.NoVoiceChoice&&choices.Count(v=>v<0)==1,"Each class includes No Voice exactly once");
+            int en=choices.Last();
+            Require(config.VoiceForCharacter(cat,cls,keys[cls])==config.VoiceFor(cat,cls),"New character inherits previous class default");
+            Require(config.SetCharacterVoice(cat,cls,keys[cls],en),"Named English selection");
+            config.Language=0;
+            int jp=config.CharacterChoices(cat,cls).Last();
+            Require(config.SetCharacterVoice(cat,cls,keys[cls],jp),"Named Japanese selection");
+            config.Language=1;
+            Require(config.VoiceForCharacter(cat,cls,keys[cls])==en,"Named English preference retained");
+            Require(config.SetCharacterVoice(cat,cls,altKeys[cls],VoiceConfig.NoVoiceChoice),"Select No Voice for second character");
+            Require(config.IsCharacterMuted(altKeys[cls])&&config.VoiceForCharacter(cat,cls,altKeys[cls])==-1,"Muted alt has no playback voice");
+            Require(config.VoiceForCharacter(cat,cls,keys[cls])==en,"Same-class voiced character unaffected by muted alt");
+            config.Language=0;
+            Require(config.VoiceForCharacter(cat,cls,altKeys[cls])==-1&&config.VoiceForCharacter(cat,cls,keys[cls])==jp,"No Voice applies to both languages while voiced alt keeps its own choice");
+            Require(config.VoiceForCharacter(cat,cls,null)==-1&&!config.SetCharacterVoice(cat,cls,null,jp),"No character identity means no playback or save");
+            Require(!config.SetCharacterVoice(cat,cls,keys[cls],cat.Voices(0,(cls+1)%6)[0]),"Invalid wrong-class override rejected");
+        }
+        // Round trip the same JSON schema used by the framework's config.
+        var reload=JsonSerializer.Deserialize<VoiceConfig>(JsonSerializer.Serialize(config))!;
+        reload.Normalize();
+        Require(reload.Enabled&&reload.RemoteVoices&&reload.RemoteVolume==50&&reload.CharacterVoices.Count==12,"Global and remote settings retained; twelve independent character profiles saved");
+        foreach(int lang in new[]{1,0}){
+            reload.Language=lang;
+            for(int cls=0;cls<6;cls++){
+                Require(reload.VoiceForCharacter(cat,cls,keys[cls])==cat.Voices(lang,cls).Last(),"Voiced character restores after restart");
+                Require(reload.VoiceForCharacter(cat,cls,altKeys[cls])==-1,"No Voice restored after restart and language switch");
+            }
+        }
+        reload.Language=1;
+        int bladeVoice=cat.Voices(1,1).Last();
+        Require(reload.SetCharacterVoice(cat,1,altKeys[1],bladeVoice)&&reload.VoiceForCharacter(cat,1,altKeys[1])==bladeVoice,"Selecting a named voice unmutes only that character");
+        Require(reload.IsCharacterMuted(altKeys[0])&&reload.IsCharacterMuted(altKeys[5]),"Unmuting one character doesn't unmute others");
+        Require(reload.EnglishVoices.SequenceEqual(new[]{0,2,4,8,5,9}),"Class defaults not modified by character selections");
+        Console.WriteLine("PASS: all six classes include No Voice; independent voices and silence across 12 characters, two languages, JSON reload, and separate remote/global settings.");
+    }
     static async Task DownloadTests()
     {
         string directory=Path.Combine(Path.GetTempPath(),"SkillVoiceDownloadTests-"+Guid.NewGuid().ToString("N"));
@@ -52,6 +122,7 @@ class Tests
     }
     public static async Task Main(string[] args){
         await DownloadTests();
+        CharacterIdentityTests();
         // Real native structure offsets, no live process required here.
         var bytes=new byte[LocalAction.Size];
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(0x20),42);
@@ -216,6 +287,7 @@ class Tests
         if(args.Length!=2||args[0]!="--pack-only")throw new ArgumentException("Use --pack-only path");
         using(var supplied=File.OpenRead(args[1]))Require(supplied.Length==VoicePackDownload.Size&&Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(supplied))==VoicePackDownload.Sha256,"Release pack pinned size and SHA-256");
         using var cat=VoiceCatalog.FromPack(args[1]);
+        CharacterProfileTests(cat);
         for(int lang=0;lang<2;lang++){
             Require(RemoteVoiceSelection.VoiceFor(cat,lang,0,2,7,false)==0,"Kite for confirmed male Twinblade C");
             Require(RemoteVoiceSelection.VoiceFor(cat,lang,5,5,230,false)==16,"Mistral for confirmed female Wavemaster F");

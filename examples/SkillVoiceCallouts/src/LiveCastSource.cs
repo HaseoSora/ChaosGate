@@ -64,10 +64,26 @@ public sealed class LocalCastDetector
 public static class LocalCharacterClass
 {
     public const int ClassOffset=0x51CA, OwnIdentityOffset=0x5346, IdentitySize=17;
-    public static int Decode(byte classId,ReadOnlySpan<byte> ownIdentity) {
-        if(classId>=VoiceCatalog.Classes.Length||ownIdentity.Length!=IdentitySize||ownIdentity[0]!=1)return -1;
-        for(int i=1;i<IdentitySize;i++)if(ownIdentity[i]!=0)return classId;
-        return -1;
+    public static LocalCharacterIdentity? DecodeIdentity(byte classId,ReadOnlySpan<byte> ownIdentity) {
+        if(classId>=VoiceCatalog.Classes.Length||ownIdentity.Length!=IdentitySize||ownIdentity[0]!=1)return null;
+        var id=new Guid(ownIdentity[1..]);
+        return id==Guid.Empty?null:new LocalCharacterIdentity(classId,id);
+    }
+    public static int Decode(byte classId,ReadOnlySpan<byte> ownIdentity) => DecodeIdentity(classId,ownIdentity)?.ClassId??-1;
+}
+
+// This is the local character identity already used by the native HUD to
+// identify its own player among other actors. Cache it as a value, not a
+// session address or model/class index. Only a derived key is persisted.
+public readonly record struct LocalCharacterIdentity(int ClassId,Guid Id)
+{
+    public bool Valid => ClassId>=0&&ClassId<VoiceCatalog.Classes.Length&&Id!=Guid.Empty;
+    public string? ProfileKey(){
+        if(!Valid)return null;
+        Span<byte> input=stackalloc byte[17];
+        Id.TryWriteBytes(input[..16]);
+        input[16]=(byte)ClassId;
+        return Convert.ToHexString(SHA256.HashData(input));
     }
 }
 // Single root source. The verified session dispatcher branches on
@@ -116,8 +132,9 @@ internal sealed class LiveCastSource : IDisposable
     RootWatch? capture;
     ulong session;
     long nextAttempt,nextCapturePoll;
-    int detectedClass=-1;
-    public int CurrentClass=>detectedClass;
+    LocalCharacterIdentity? detectedCharacter;
+    public LocalCharacterIdentity? CurrentCharacter=>detectedCharacter;
+    public int CurrentClass=>detectedCharacter?.ClassId??-1;
     public int ActiveWatchCount=>capture==null?0:1;
     public string RemoteStatus=>remote.Status;
     public int SceneGeneration{get;private set;}
@@ -158,13 +175,14 @@ internal sealed class LiveCastSource : IDisposable
                 ForgetSession(now,"Waiting for an active town or field");return;
             }
             PulseState state=pulse.Observe(stamp,now);
-            if(pulse.SceneChanged){SceneGeneration++;detector.Reset();lastObserved=null;SetClass(-1);remote.Reset();}
+            if(pulse.SceneChanged){SceneGeneration++;detector.Reset();lastObserved=null;SetCharacter(null);remote.Reset();}
             if(state==PulseState.Expired){
                 ForgetSession(now,"Session stopped updating; waiting for a new character");return;
             }
             if(state!=PulseState.Fresh)return;
             ulong scene=session+(ulong)stamp.SceneOffset;
-            int cls=ReadClass(session+(ulong)stamp.HudOffset);
+            var character=ReadCharacter(session+(ulong)stamp.HudOffset);
+            int cls=character?.ClassId??-1;
             LocalAction? sampled=null;
             if(stamp.Mode==SceneStamp.Field&&cls>=0){
                 IntPtr actionPtr=new((long)scene+SceneStamp.ActionOffset);
@@ -177,8 +195,8 @@ internal sealed class LiveCastSource : IDisposable
             // Verify the selected scene didn't switch while data was read.
             // The tick counter also establishes liveness before any playback.
             if(!TryReadScene(session,out var after)||after!=stamp)return;
-            if(CurrentClass!=cls){detector.Reset();lastObserved=null;}
-            SetClass(cls);
+            if(CurrentCharacter!=character){detector.Reset();lastObserved=null;remote.Reset();}
+            SetCharacter(character);
             Status=cls<0?"Waiting for a valid local character":
                 (stamp.Mode==SceneStamp.Town?"Town":"Field")+": class detected; root watch released (0 active watches)";
             if(stamp.Mode!=SceneStamp.Field||cls<0){detector.Reset();return;}
@@ -254,9 +272,9 @@ internal sealed class LiveCastSource : IDisposable
             !context.Memory.Read<uint>(new IntPtr(scene),out uint tagCheck)||tagCheck!=tag)return false;
         stamp=new(mode,counter);return true;
     }
-    int ReadClass(ulong hud)
+    LocalCharacterIdentity? ReadCharacter(ulong hud)
     {
-        if(hud<0x10000||hud>0x00007FFFFFFFFFFFUL-LocalCharacterClass.OwnIdentityOffset-LocalCharacterClass.IdentitySize)return -1;
+        if(hud<0x10000||hud>0x00007FFFFFFFFFFFUL-LocalCharacterClass.OwnIdentityOffset-LocalCharacterClass.IdentitySize)return null;
         IntPtr cls=new((long)hud+LocalCharacterClass.ClassOffset);
         IntPtr identity=new((long)hud+LocalCharacterClass.OwnIdentityOffset);
         Span<byte> own=stackalloc byte[LocalCharacterClass.IdentitySize],check=stackalloc byte[LocalCharacterClass.IdentitySize];
@@ -264,8 +282,8 @@ internal sealed class LiveCastSource : IDisposable
             context.Memory.ReadBytes(identity,own)!=own.Length||
             !context.Memory.Read<byte>(cls,out byte second)||
             context.Memory.ReadBytes(identity,check)!=check.Length||
-            first!=second||!own.SequenceEqual(check))return -1;
-        return LocalCharacterClass.Decode(first,own);
+            first!=second||!own.SequenceEqual(check))return null;
+        return LocalCharacterClass.DecodeIdentity(first,own);
     }
     void ReleaseCapture(string reason)
     {
@@ -274,14 +292,14 @@ internal sealed class LiveCastSource : IDisposable
         context.Log.Info("Skill voice session root released; slot="+slot+"; "+reason+"; 0 active watches");
     }
     void ForgetSession(long now,string reason){
-        SceneGeneration++;ReleaseCapture(reason);session=0;pulse.Reset();detector.Reset();remote.Reset();lastObserved=null;SetClass(-1);
+        SceneGeneration++;ReleaseCapture(reason);session=0;pulse.Reset();detector.Reset();remote.Reset();lastObserved=null;SetCharacter(null);
         nextAttempt=now+RetryMs;Status=reason;
     }
-    void SetClass(int value)
+    void SetCharacter(LocalCharacterIdentity? value)
     {
-        if(detectedClass==value)return;
-        detectedClass=value;
-        context.Log.Info("Skill voice detected class: "+(value>=0?VoiceCatalog.Classes[value]:"not logged in / unavailable"));
+        if(detectedCharacter==value)return;
+        detectedCharacter=value;
+        context.Log.Info("Skill voice character profile changed: "+(value.HasValue?VoiceCatalog.Classes[value.Value.ClassId]:"not logged in / unavailable"));
     }
     void Block(string message){ForgetSession(Environment.TickCount64,message);permanentlyBlocked=true;context.Log.Info(message);}
     public void Dispose(){if(disposed)return;disposed=true;ForgetSession(Environment.TickCount64,"Plugin unloaded");}

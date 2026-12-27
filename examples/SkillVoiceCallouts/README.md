@@ -1,9 +1,26 @@
-# Skill Voice Callouts 1.0.2
+# Skill Voice Callouts 1.0.3
 
 Optional English and Japanese voice callouts when a player's named weapon
 skill or spell executes. The local character's class determines which voices
 can be selected, without restricting gender. The settings include volume,
 voice selection, and a playable preview.
+
+## Character voice preferences
+
+Log in to a character and open **Skill Voice Callouts** settings. Every
+class offers **No Voice** in the Voice selector. It mutes that character's
+own skill and spell callouts in both languages, without turning off the
+plugin or other-player callouts. Select a named voice again to unmute.
+Named voice choices are saved separately for English and Japanese on each
+character. Character switches and restarts restore the appropriate choice
+automatically, including between two characters of the same class. Existing
+class defaults are preserved for characters that have not made a selection.
+
+Keep the existing `data/pluginConfigs/SkillVoiceCallouts/config.json` and
+lossless voice pack when updating. New profile keys are derived locally
+from the verified HUD character identity and class; raw IDs are not logged
+or saved. Character preferences are device-local and are not shared with
+other players.
 
 Other-player voices are opt-in, with their own volume. Standard character
 model types map to class/gender defaults. This is an entirely local audio
@@ -56,7 +73,9 @@ To also check the full compatible FLAC archive locally:
 
 Local callouts ignore the act=0 cleanup phase at the end of extended spells; distinct casts remain independent without a cooldown. Live v1.0.2 Wavemaster testing confirmed 10 genuine spell executions and 10 callouts, with no duplicate cleanup callouts. Remote-player detection is unchanged.
 
-The tests include native layout decoders, local and remote skill execution
+The tests include independent character profiles, all six No Voice choices,
+English/Japanese preferences, JSON reload and legacy settings migration,
+native layout decoders, local and remote skill execution
 deduplication, scene transitions, model routing, invalid/foreign actor and
 weapon-skill rejection, 41 standard character types in both languages, and
 full decoding of the 6,501 recordings with a supplied archive. Download tests cover checksum, length, layout, cancellation and preserving an existing archive on failure.

@@ -8,8 +8,22 @@ using ChaosGate;
 
 namespace SkillVoiceCallouts;
 
+public sealed class CharacterVoiceProfile
+{
+    // Silence is character-wide rather than tied to the selected language.
+    public bool NoVoice {get;set;}
+    public int? EnglishVoice {get;set;}
+    public int? JapaneseVoice {get;set;}
+    public int? Voice(int language)=>language==1?EnglishVoice:JapaneseVoice;
+    public void SetVoice(int language,int voice){
+        if(language==1)EnglishVoice=voice;else JapaneseVoice=voice;
+        NoVoice=false;
+    }
+}
+
 public sealed class VoiceConfig
 {
+    public const int NoVoiceChoice=-1;
     public bool Enabled {get;set;}=true;
     public bool RemoteDiagnostics {get;set;}=false;
     public bool RemoteVoices {get;set;}=false;
@@ -22,10 +36,14 @@ public sealed class VoiceConfig
     public string PackPath {get;set;}="";
     public int[] EnglishVoices {get;set;}=new[]{0,2,4,8,5,9};
     public int[] JapaneseVoices {get;set;}=new[]{0,2,4,8,5,9};
+    // Old class selections remain the defaults for characters that have not
+    // saved a voice of their own. The key is a hash of the HUD identity.
+    public Dictionary<string,CharacterVoiceProfile> CharacterVoices {get;set;}=new();
     public void Normalize(){
         Language=Math.Clamp(Language,0,1);Volume=Math.Clamp(Volume,0,100);RemoteVolume=Math.Clamp(RemoteVolume,0,100);
         if(EnglishVoices==null||EnglishVoices.Length!=6)EnglishVoices=new[]{0,2,4,8,5,9};
         if(JapaneseVoices==null||JapaneseVoices.Length!=6)JapaneseVoices=new[]{0,2,4,8,5,9};
+        CharacterVoices??=new();
         PackPath??="";
     }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -36,6 +54,28 @@ public sealed class VoiceConfig
         if(choices.Length==0)return -1;
         int v=CurrentVoices[cls];
         return choices.Contains(v)?v:choices[0];
+    }
+    public bool IsCharacterMuted(string? key) =>
+        key!=null&&CharacterVoices.TryGetValue(key,out var profile)&&profile?.NoVoice==true;
+    public int[] CharacterChoices(VoiceCatalog catalog,int cls)=>
+        new[]{NoVoiceChoice}.Concat(catalog.Voices(Language,cls)).ToArray();
+    public int VoiceForCharacter(VoiceCatalog catalog,int cls,string? key){
+        // Never use or save someone else's voice when the local identity is
+        // missing or a login/scene transition has not been verified yet.
+        if(key==null||cls<0||cls>=VoiceCatalog.Classes.Length)return NoVoiceChoice;
+        if(CharacterVoices.TryGetValue(key,out var profile)&&profile!=null){
+            if(profile.NoVoice)return NoVoiceChoice;
+            if(profile.Voice(Language) is int v&&catalog.Voices(Language,cls).Contains(v))return v;
+        }
+        return VoiceFor(catalog,cls);
+    }
+    public bool SetCharacterVoice(VoiceCatalog catalog,int cls,string? key,int voice){
+        if(key==null||cls<0||cls>=VoiceCatalog.Classes.Length)return false;
+        if(voice!=NoVoiceChoice&&!catalog.Voices(Language,cls).Contains(voice))return false;
+        if(!CharacterVoices.TryGetValue(key,out var profile)||profile==null)
+            CharacterVoices[key]=profile=new CharacterVoiceProfile();
+        if(voice==NoVoiceChoice)profile.NoVoice=true;else profile.SetVoice(Language,voice);
+        return true;
     }
 }
 
@@ -54,7 +94,10 @@ public sealed class Plugin : IChaosPlugin
     string remoteLast="No remote voice played yet.";
     LiveCastSource? live;
     string sourceStatus="Not loaded";
-    int selectedSkill=6,lastClass=-1;
+    int selectedSkill=6;
+    LocalCharacterIdentity? lastCharacter;
+    string? lastProfileKey;
+    int LastClass=>lastCharacter?.ClassId??-1;
     bool disposed;
     public bool HasSettings=>true;
     public void Initialize(PluginContext ctx)
@@ -65,7 +108,7 @@ public sealed class Plugin : IChaosPlugin
         live=new LiveCastSource(ctx);
         ctx.Update+=Update;
         LoadPack();
-        ctx.Log.Info("Skill Voice Callouts 1.0.2 loaded; session capture waits until a playable scene, no root watch during normal play.");
+        ctx.Log.Info("Skill Voice Callouts 1.0.3 loaded; persistent personal voice profiles and No Voice choice, no root watch during normal play.");
     }
     void Save(){try{context?.SaveConfig(config);}catch(Exception e){context?.Log.Error(e,"Could not save voice settings");}}
     void LoadPack()
@@ -121,15 +164,16 @@ public sealed class Plugin : IChaosPlugin
             }catch(Exception e){catalog=null;sourceStatus="Voice pack error: "+e.Message;context?.Log.Error(e,"Failed to load voice pack");}
             loading=null;
         }
-        live?.Poll(config.Enabled,(skill,cls)=>{ApplyClass(cls);PlayCast(skill,cls);},config.RemoteDiagnostics,
+        live?.Poll(config.Enabled,(skill,cls)=>{ApplyCharacter(live?.CurrentCharacter);PlayCast(skill,cls);},config.RemoteDiagnostics,
             config.Enabled&&config.RemoteVoices&&config.RemoteVolume>0&&catalog!=null?PlayRemote:null);
-        ApplyClass(live?.CurrentClass??-1);
+        ApplyCharacter(live?.CurrentCharacter);
         SyncRemoteScene();
     }
-    void ApplyClass(int detected)
+    void ApplyCharacter(LocalCharacterIdentity? detected)
     {
-        if(lastClass!=detected){
-            lastClass=detected;
+        if(lastCharacter!=detected){
+            lastCharacter=detected;
+            lastProfileKey=detected?.ProfileKey();
             player.Stop();StopRemote();
             FixPreview();
         }
@@ -144,7 +188,7 @@ public sealed class Plugin : IChaosPlugin
     void PlayRemote(RemoteSkill cast)
     {
         if(catalog==null||!config.Enabled||!config.RemoteVoices||config.RemoteVolume<=0)return;
-        ApplyClass(live?.CurrentClass??-1);SyncRemoteScene();
+        ApplyCharacter(live?.CurrentCharacter);SyncRemoteScene();
         int voice=RemoteVoiceSelection.VoiceFor(catalog,config.Language,cast.ClassId,cast.Model,cast.SkillId,config.RemoteClassFallback);
         string model=$"{VoiceCatalog.Classes[cast.ClassId]} type {(char)('A'+cast.Model)}";
         if(voice<0){remoteLast=$"Skipped {model}: no verified gender / matching voice.";if(config.RemoteDiagnostics)context?.Log.Info("Remote voice: "+remoteLast);return;}
@@ -161,8 +205,8 @@ public sealed class Plugin : IChaosPlugin
     }
     void PlayCast(int skill,int cls)
     {
-        if(catalog==null||!VoiceCatalog.IsSkillForClass(cls,skill))return;
-        int voice=config.VoiceFor(catalog,cls);
+        if(catalog==null||!config.Enabled||LastClass!=cls||!VoiceCatalog.IsSkillForClass(cls,skill))return;
+        int voice=config.VoiceForCharacter(catalog,cls,lastProfileKey);
         if(voice<0||!catalog.HasClip(config.Language,voice,skill))return;
         context?.Log.Info($"Skill voice cast: {VoiceCatalog.Classes[cls]} / {catalog.SkillName(skill)} (#{skill})");
         if(config.Volume>0)player.Play(catalog,config.Language,voice,skill,config.Volume);
@@ -175,8 +219,8 @@ public sealed class Plugin : IChaosPlugin
     }
     void FixPreview()
     {
-        if(catalog==null||lastClass<0)return;
-        int voice=config.VoiceFor(catalog,lastClass);
+        if(catalog==null||LastClass<0)return;
+        int voice=config.VoiceForCharacter(catalog,LastClass,lastProfileKey);
         if(voice>=0&&!catalog.HasClip(config.Language,voice,selectedSkill)){
             int[] skills=catalog.Skills(config.Language,voice);
             selectedSkill=skills.Length>0?skills[0]:6;
@@ -195,7 +239,7 @@ public sealed class Plugin : IChaosPlugin
         int volume=config.Volume;
         if(Ui.SliderInt("Voice volume",ref volume,0,100,"%d%%")){config.Volume=volume;changed=true;if(volume==0)player.Stop();}
         Ui.SeparatorText("Character voice");
-        int cls=lastClass;
+        int cls=LastClass;
         Ui.TextWrapped(cls>=0?"Detected class: "+VoiceCatalog.Classes[cls]:"Detected class: Waiting for your character");
         if(catalog==null){
             if(downloading!=null){
@@ -210,14 +254,20 @@ public sealed class Plugin : IChaosPlugin
                     if(Ui.Button("Retry voice pack"))LoadPack();
                 }
             }
-        }else if(cls>=0){
-            int[] voices=catalog.Voices(config.Language,cls);
-            int voice=config.VoiceFor(catalog,cls);
-            if(voice>=0){
-                int vi=Array.IndexOf(voices,voice);
-                if(Ui.Combo("Voice",ref vi,voices.Select(VoiceCatalog.VoiceLabel).ToArray())){
-                    voice=voices[vi];config.CurrentVoices[cls]=voice;FixPreview();changed=true;player.Stop();
+        }else if(cls>=0&&lastProfileKey!=null){
+            // No Voice is a choice on every class, independent of the global
+            // callout checkbox and other-player audio. A named voice resumes
+            // callouts for this character only.
+            Ui.TextWrapped("Voice choice is saved for this character.");
+            int[] voices=config.CharacterChoices(catalog,cls);
+            int voice=config.VoiceForCharacter(catalog,cls,lastProfileKey);
+            int vi=Math.Max(0,Array.IndexOf(voices,voice));
+            if(Ui.Combo("Voice",ref vi,voices.Select(v=>v==VoiceConfig.NoVoiceChoice?"No Voice":VoiceCatalog.VoiceLabel(v)).ToArray())){
+                if(vi>=0&&vi<voices.Length&&config.SetCharacterVoice(catalog,cls,lastProfileKey,voices[vi])){
+                    voice=voices[vi];player.Stop();FixPreview();changed=true;
                 }
+            }
+            if(voice>=0){
                 int[] skills=catalog.Skills(config.Language,voice);
                 if(skills.Length>0){
                     int si=Math.Max(0,Array.IndexOf(skills,selectedSkill));
@@ -228,8 +278,10 @@ public sealed class Plugin : IChaosPlugin
                     Ui.SameLine();
                     if(Ui.Button("Stop voice test"))player.Stop();
                 }
+            }else if(config.IsCharacterMuted(lastProfileKey)){
+                Ui.TextWrapped("No Voice: local skill and spell callouts for this character are muted in both languages.");
             }else Ui.TextWrapped("No named skill recordings for this class and language.");
-        }else Ui.TextWrapped("Enter the game with a character to choose and test voices for that class.");
+        }else Ui.TextWrapped("Enter the game with a character to choose and save a voice for that character.");
         Ui.TextWrapped(live?.Status??"Waiting for game client");
         Ui.TextWrapped(player.Status);
         Ui.SeparatorText("Experimental other-player voices");
