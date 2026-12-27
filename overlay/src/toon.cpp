@@ -124,7 +124,7 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
     }
     std::string out = ink::Compact(source);
     if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "let p = i.params;") != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
-        Count(out, "25u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1 ||
+        Count(out, "25u") != 0 || Count(out, "28u") != 0 || Count(out, "31u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1 ||
         Count(out, kInput) != 1 || Count(out, kCorner) != 1 || Count(out, "@location(8)") != 0 || Count(out, "mark") != 0) {
         why = "the shader changed";
         return false;
