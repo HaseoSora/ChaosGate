@@ -766,9 +766,9 @@ bool UpscaleReady();
 
 void DropDevice(DWORD waitMs);
 
-// Whether dev is the game's device: the first device seen here that the game's swapchain presents with. Before the first
-// present no device is the game's, so earlier uploads stay as drawn. When the game presents with another device, the
-// layer lets go of the old one and takes the new one.
+// Whether dev is the game's device: the one its swapchain presents with. Until the first present that is the first device
+// to upload or view a texture, as the start screen's textures can come earlier. When the game presents with another
+// device, the layer lets go of the old one and takes the new one.
 bool GameDevice(ID3D12Device* dev)
 {
     ID3D12Device* cur = Device();
@@ -782,12 +782,13 @@ bool GameDevice(ID3D12Device* dev)
         if (Device())
             return Device() == dev;
     }
-    if (!sc) {
+    const bool early = !sc && cg::dx12::AwaitingPresent();
+    if (!sc && !early) {
         if (FirstSighting(Fnv(kFnvOffset, "dx12-before-present", 19)))
-            Log("texswap: an upload before the game's first present is left as drawn (DX12)");
+            Log("texswap: an upload while the game's DX12 device is not known is left as drawn");
         return false;
     }
-    if (sc != dev || dev->GetDeviceRemovedReason() != S_OK)
+    if ((!early && sc != dev) || dev->GetDeviceRemovedReason() != S_OK)
         return false;
     ID3D12Device* none = nullptr;
     dev->AddRef();
@@ -797,6 +798,8 @@ bool GameDevice(ID3D12Device* dev)
     }
     if (g_devGen.load())
         Log("texswap: texture swap on again on the game's new DX12 device");
+    else if (early)
+        Log("texswap: DX12 device taken before the game's first present");
     if (const uint32_t k = g_prewarmK.exchange(0))
         PrewarmText(k);
     // The helper thread starts and makes the upscale pipeline before the first promotion needs it.
@@ -5268,6 +5271,14 @@ void DeviceLost(uint32_t waitMs)
     if (!g_installed.load() || g_failed.load())
         return;
     Run("device loss", [waitMs] { DropDevice(waitMs); });
+}
+
+void Presents(ID3D12Device* dev)
+{
+    if (!g_installed.load() || g_failed.load() || !Device() || Device() == dev)
+        return;
+    Log("texswap: the game presents with another DX12 device than the one it uploaded with first");
+    Run("first present", [] { DropDevice(kDropWaitMs); });
 }
 
 #ifdef CG_TEST
