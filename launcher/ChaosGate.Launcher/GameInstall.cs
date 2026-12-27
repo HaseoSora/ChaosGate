@@ -50,9 +50,10 @@ public sealed class GameInstall
 
     public bool HasOfficialLauncher => Root.Length > 0 && File.Exists(OfficialLauncher);
 
-    public bool BackendSupportsOverlay =>
-        Backend.Length == 0 || Backend.Equals("auto", StringComparison.OrdinalIgnoreCase)
-                            || Backend.Equals("vulkan", StringComparison.OrdinalIgnoreCase) || IsDx12;
+    public bool BackendSupportsOverlay => IsAuto || Backend.Equals("vulkan", StringComparison.OrdinalIgnoreCase) || IsDx12;
+
+    // The game then takes Vulkan when it has a usable device, else DX12.
+    public bool IsAuto => Backend.Length == 0 || Backend.Equals("auto", StringComparison.OrdinalIgnoreCase);
 
     // The names the game's settings use.
     public string BackendName => Backend.ToLowerInvariant() switch

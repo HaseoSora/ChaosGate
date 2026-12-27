@@ -1304,11 +1304,20 @@ public sealed class MainForm : Form
         if (wine is { } w)
             Program.Log("wine: Linux Vulkan setup " + (w.Ok ? w.Text : "failed: " + w.Text));
         var facts = StartDiagnostics.Collect(install);
+        // Automatic without a Vulkan device: the game picks DX12, so the overlay goes the DX12 way.
+        var autoDx12 = false;
+        if (overlay && install.IsAuto && !WineMode.IsWine && !facts.LoaderLocal && Dx12Loader.Available)
+        {
+            SetBusy(true, _status);
+            try { autoDx12 = await Dx12Loader.NoVulkanDeviceAsync(); }
+            finally { SetBusy(false, _status); }
+        }
+        dx12 |= autoDx12;
         var warning = overlay && !dx12 ? StartDiagnostics.Warning(facts, direct) : null;
         if (wine is { Ok: false } bad)
             warning = "The Linux setup for the overlay failed, so it may not show: " + bad.Text;
         var envSet = new List<string>();
-        var overlayState = overlay ? (dx12 ? "on (dx12)" : "on (vulkan layer)")
+        var overlayState = overlay ? (autoDx12 ? "on (dx12, no vulkan device)" : dx12 ? "on (dx12)" : "on (vulkan layer)")
                            : !_overlayCheck.Checked ? "off (setting)"
                            : !GameLauncher.OverlayFilesPresent ? "off (files missing)"
                            : !install.BackendSupportsOverlay ? "off (renderer)"
@@ -1326,20 +1335,20 @@ public sealed class MainForm : Form
             {
                 if (direct)
                 {
-                    var game = GameLauncher.StartDirect(install, overlay, autoLogin, official, facts.LoaderOld, envSet);
+                    var game = GameLauncher.StartDirect(install, overlay, autoLogin, official, facts.LoaderOld, envSet, autoDx12);
                     var pid = game.Id;
                     ended = WatchStartAsync(game, install, overlay);
                     if (dx12)
-                        inject = GameLauncher.InjectDx12Async(install, pid, startedUtc, waiting!.Token);
+                        inject = GameLauncher.InjectDx12Async(install, pid, startedUtc, waiting!.Token, autoDx12);
                 }
                 else
                 {
                     // The client starts later from the official launcher, so PLAY waits for it.
-                    _startingVia = GameLauncher.StartThroughOfficialLauncher(install, overlay, autoLogin, facts.LoaderOld, envSet);
+                    _startingVia = GameLauncher.StartThroughOfficialLauncher(install, overlay, autoLogin, facts.LoaderOld, envSet, autoDx12);
                     _startingUntil = DateTime.UtcNow + TimeSpan.FromSeconds(45);
                     _starting = true;
                     if (dx12)
-                        inject = GameLauncher.InjectDx12Async(install, null, startedUtc, waiting!.Token);
+                        inject = GameLauncher.InjectDx12Async(install, null, startedUtc, waiting!.Token, autoDx12);
                 }
             }
             finally

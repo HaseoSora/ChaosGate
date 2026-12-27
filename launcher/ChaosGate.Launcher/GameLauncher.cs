@@ -18,7 +18,7 @@ public static class GameLauncher
     // The official launcher doesn't shell-execute the client, so the client inherits this environment.
     // layerPath: also set VK_LAYER_PATH, for loaders older than VK_ADD_LAYER_PATH. envSet receives the names set.
     public static Process StartThroughOfficialLauncher(GameInstall install, bool overlay, bool autoLogin, bool layerPath = false,
-                                                       List<string>? envSet = null)
+                                                       List<string>? envSet = null, bool autoDx12 = false)
     {
         if (!install.HasOfficialLauncher)
             throw new IOException("Official launcher not found.");
@@ -28,14 +28,14 @@ public static class GameLauncher
             WorkingDirectory = install.Root,
             UseShellExecute = false,
         };
-        ApplyEnvironment(psi, install, overlay, autoLogin, layerPath, envSet);
+        ApplyEnvironment(psi, install, overlay, autoLogin, layerPath, envSet, autoDx12);
         return Process.Start(psi) ?? throw new IOException("Official launcher did not start.");
     }
 
     // Same command line, working directory and update lock as the official launcher's public launch.
     // install must come from GameInstall.Load just before this call.
     public static Process StartDirect(GameInstall install, bool overlay, bool autoLogin, OfficialLaunch? official = null,
-                                      bool layerPath = false, List<string>? envSet = null)
+                                      bool layerPath = false, List<string>? envSet = null, bool autoDx12 = false)
     {
         if (!install.CanLaunchWith(official))
             throw new IOException("The game files changed since the last update check. Press Play again.");
@@ -59,7 +59,7 @@ public static class GameLauncher
             if (extra.Length > 0)
                 psi.Arguments += " " + extra;
         }
-        ApplyEnvironment(psi, install, overlay, autoLogin, layerPath, envSet);
+        ApplyEnvironment(psi, install, overlay, autoLogin, layerPath, envSet, autoDx12);
 
         var lockPath = Path.Combine(clientDir, ".grunty");
         FileStream gate;
@@ -83,10 +83,11 @@ public static class GameLauncher
 
     /// <summary>Loads the overlay into the DX12 client once its window is up; pid when the launcher started it. Without one
     /// it waits only while the official launcher runs.</summary>
-    public static Task<InjectResult> InjectDx12Async(GameInstall install, int? pid, DateTime startedUtc, CancellationToken stop) =>
+    public static Task<InjectResult> InjectDx12Async(GameInstall install, int? pid, DateTime startedUtc, CancellationToken stop,
+                                                       bool autoDx12 = false) =>
         Dx12Loader.RunAsync(install.DataDir, ClientNames(install.Client), pid, startedUtc,
                             Path.Combine(LauncherSettings.OverlayDir, LayerLibrary), settingsPath: install.SettingsPath,
-                            officialLauncher: pid == null ? Path.GetFileNameWithoutExtension(install.OfficialLauncher) : null, stop: stop);
+                            officialLauncher: pid == null ? Path.GetFileNameWithoutExtension(install.OfficialLauncher) : null, stop: stop, auto: autoDx12);
 
     /// <summary>Process names that count as a running game: the configured client plus the known ones.</summary>
     public static string[] ClientNames(string client)
@@ -127,7 +128,7 @@ public static class GameLauncher
     }
 
     private static void ApplyEnvironment(ProcessStartInfo psi, GameInstall install, bool overlay, bool autoLogin, bool layerPath = false,
-                                         List<string>? envSet = null)
+                                         List<string>? envSet = null, bool autoDx12 = false)
     {
         var env = psi.Environment;
         void Set(string name, string value)
@@ -143,7 +144,7 @@ public static class GameLauncher
         if (!overlay)
             return;
         Directory.CreateDirectory(LauncherSettings.HomeDir);
-        if (install.IsDx12)
+        if (install.IsDx12 || autoDx12)
         {
             Set("CHAOSGATE_RENDERER", "dx12");
             return;

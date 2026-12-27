@@ -20,9 +20,45 @@ public static class Dx12Loader
     // Above the loader's own limits (4 min to find the client, 15 s load, up to 2 min for the overlay's ready signal).
     private static readonly TimeSpan Limit = TimeSpan.FromMinutes(7);
 
+    /// <summary>Whether Vulkan has no device at all, so a game on Automatic starts with DX12. False when it can't be told.</summary>
+    public static async Task<bool> NoVulkanDeviceAsync(string? loaderPath = null, TimeSpan? limit = null)
+    {
+        var psi = new ProcessStartInfo(loaderPath ?? LoaderPath, "--vulkan-devices")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+        };
+        try
+        {
+            using var p = Process.Start(psi);
+            if (p == null)
+                return false;
+            using var stop = new CancellationTokenSource(limit ?? TimeSpan.FromSeconds(5));
+            try
+            {
+                var text = await p.StandardOutput.ReadToEndAsync(stop.Token);
+                await p.WaitForExitAsync(stop.Token);
+                return p.ExitCode == 0 && text.Trim() == "DEVICES 0";
+            }
+            catch (OperationCanceledException)
+            {
+                Program.Log("vulkan check: no answer in time");
+                p.Kill();
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            Program.Log("vulkan check: " + ex.Message);
+            return false;
+        }
+    }
+
     public static async Task<InjectResult> RunAsync(string dataDir, string[] names, int? pid, DateTime startedUtc, string dllPath,
                                                     string? loaderPath = null, string? settingsPath = null,
-                                                    string? officialLauncher = null, CancellationToken stop = default)
+                                                    string? officialLauncher = null, CancellationToken stop = default,
+                                                    bool auto = false)
     {
         var exe = loaderPath ?? LoaderPath;
         if (!File.Exists(exe))
@@ -53,6 +89,11 @@ public static class Dx12Loader
         {
             psi.ArgumentList.Add("--settings");
             psi.ArgumentList.Add(settingsPath);
+        }
+        if (auto)
+        {
+            psi.ArgumentList.Add("--auto");
+            psi.ArgumentList.Add("yes");
         }
         if (officialLauncher != null)
         {
