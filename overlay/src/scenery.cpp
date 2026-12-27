@@ -124,8 +124,8 @@ constexpr uint64_t kQuarter = 250, kView = 100;
 // When the votes are counted next.
 std::atomic<uint64_t> g_due{0};
 
-// whole: every piece has voted under the new light.
-void Judge(uint64_t now, bool whole)
+// relit: the new light every piece has voted under, else 0.
+void Judge(uint64_t now, uint64_t relit)
 {
     static int before = -1;
     const uint32_t look = g_look.load(std::memory_order_relaxed);
@@ -136,8 +136,8 @@ void Judge(uint64_t now, bool whole)
             here++;
             same += kSuns[i].from == current;
         }
-    uint64_t relit = g_relit.load(std::memory_order_relaxed);
-    const bool light = whole && relit && g_relit.compare_exchange_strong(relit, 0);
+    uint64_t handled = relit;
+    const bool light = relit && g_relit.compare_exchange_strong(handled, 0);
     // Many pieces and none of the current map: maybe a new area.
     const uint64_t from = here >= kFew && !same ? now - kQuarter + 1 : 0;
     const uint32_t since = g_since.load(std::memory_order_relaxed);
@@ -174,16 +174,23 @@ void Vote(size_t piece, size_t count)
     g_drawn[piece].store(now, std::memory_order_relaxed);
     const uint64_t frame = Frame(), relit = g_relit.load(std::memory_order_relaxed);
     g_frame[piece].store(frame, std::memory_order_relaxed);
-    bool whole = false;
+    uint64_t whole = 0;
     if (relit && frame >= relit) {
         uint64_t shown = g_shown.load(std::memory_order_relaxed);
         if (shown < relit && g_shown.compare_exchange_strong(shown, frame))
             shown = frame;
-        whole = frame > shown && now >= g_relitAt.load(std::memory_order_relaxed) + kView;
+        whole = frame > shown && now >= g_relitAt.load(std::memory_order_relaxed) + kView ? relit : 0;
     }
     uint64_t due = g_due.load(std::memory_order_relaxed);
     if ((now >= due || whole) && g_due.compare_exchange_strong(due, now + kQuarter))
         Judge(now, whole);
+}
+
+// A map that appears long after its light changed has to be drawn twice before its votes count.
+bool Waiting()
+{
+    const uint64_t relit = g_relit.load(std::memory_order_relaxed), shown = g_shown.load(std::memory_order_relaxed);
+    return relit && shown >= relit && Frame() <= shown + 10;
 }
 
 // Looking a piece up reads all over its memory, so it votes eight times a second. A new light only counts votes after it.
@@ -761,7 +768,7 @@ static bool Changed(uint64_t tick)
 bool Stale(const float* clip)
 {
     const uint64_t tick = GetTickCount64();
-    if (tick < g_redo.load(std::memory_order_relaxed) || Frame() < g_redoFrame.load(std::memory_order_relaxed))
+    if (tick < g_redo.load(std::memory_order_relaxed) || Frame() < g_redoFrame.load(std::memory_order_relaxed) || Waiting())
         return true;
     if (!On())
         return false;
