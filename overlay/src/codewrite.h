@@ -49,6 +49,11 @@ uint64_t CaveAt(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* rea
 // key's block nor the next free one, or the sizes are out of range; kProtectFailed when the page could not be written;
 // kNotRestored when it was written but stays writable, then and on every later write for that block.
 uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
+
+// Sends every call of the function at `at` to target. Its first size bytes (5 to 8: whole instructions without a relative
+// address, in one aligned qword) move to a cave; *original, set before the first call can arrive, runs the function from there.
+// False when nothing was changed.
+bool Detour(const char* key, uint64_t at, uint32_t size, uint64_t target, uint64_t* original);
 #ifdef CG_TEST
 // The next cave writes report their page protection as not restored.
 void TestFailCaveRestore(bool on);

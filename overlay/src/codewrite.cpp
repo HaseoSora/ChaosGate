@@ -489,6 +489,33 @@ uint8_t CaveWrite(const char* key, uint64_t address, uint32_t capacity, const ui
     return kDone;
 }
 
+bool Detour(const char* key, uint64_t at, uint32_t size, uint64_t target, uint64_t* original)
+{
+    constexpr uint32_t kBlock = 32, kStart = 16;
+    if (size < 5 || size > 8)
+        return false;
+    const auto jump = [](uint8_t* code, uint64_t from, uint64_t to) {
+        const int32_t rel = int32_t(int64_t(to - (from + 5)));
+        code[0] = 0xE9;
+        memcpy(code + 1, &rel, 4);
+    };
+    // jmp [rip] to target, then the moved start and the way back.
+    uint8_t block[kBlock] = {0xFF, 0x25}, stock[8], edit[8];
+    const uint64_t cave = ReadUnpatched(at, size, stock) == kDone ? CaveAt(key, kBlock, 0) : 0;
+    if (!cave)
+        return false;
+    memcpy(block + 6, &target, 8);
+    memset(block + 14, 0xCC, kStart - 14);
+    memcpy(block + kStart, stock, size);
+    jump(block + kStart + size, cave + kStart + size, at + size);
+    if (CaveWrite(key, cave, kBlock, block, kStart + size + 5) != kDone)
+        return false;
+    *original = cave + kStart;
+    memset(edit, 0x90, sizeof edit);
+    jump(edit, at, cave);
+    return Swap(at, size, stock, edit, 0) == kDone;
+}
+
 #ifdef CG_TEST
 void TestSplitLock(bool on) { g_split.store(on, std::memory_order_relaxed); }
 void TestFailCaveRestore(bool on) { g_failCaveRestore.store(on, std::memory_order_relaxed); }
