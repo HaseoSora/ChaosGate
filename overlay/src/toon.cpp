@@ -1086,7 +1086,9 @@ void Install(bool vulkan)
         return;
     }
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
-    earlyz::Arm(copy);
+    // skip_hidden=0 is for graphics cards on which the promise in earlyz.h shows faults.
+    if (GetPrivateProfileIntW(L"celshading", L"skip_hidden", 1, ini.c_str()) != 0)
+        earlyz::Arm(copy);
     g_ready = true;
     g_state = kReady;
     HookFlat(uint64_t(image));
