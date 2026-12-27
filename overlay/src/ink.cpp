@@ -8,6 +8,7 @@
 #ifndef CG_INK_STANDALONE
 #include <windows.h>
 
+#include "fxaa.h"
 #include "log.h"
 #include "ultrawide.h"
 #endif
@@ -332,6 +333,8 @@ void EditShader(bool vulkan)
     }
     g_marks = true;
     EditHud(data, size, text);
+    if (!fxaa::Edit(why))
+        Log("ink: the client's FXAA hides outlines and glow, %s", why.c_str());
     QueryPerformanceCounter(&t1);
     QueryPerformanceFrequency(&f);
     Log("ink: outlines added to the present shader at +0x%llX in %lld us", (unsigned long long)(text - image),
