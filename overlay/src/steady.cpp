@@ -48,6 +48,8 @@ void Glide(const float* at, float* target, float* glow, double now)
         if (Dot(d, d) < nearest) {
             nearest = Dot(d, d);
             best = &m;
+            if (nearest == 0.0f)
+                break;
         }
     }
     if (best) {

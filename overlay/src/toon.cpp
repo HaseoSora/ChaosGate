@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
+#include "four.h"
 #include "ink.h"
 #include "spell.h"
 #include "steady.h"
@@ -223,10 +225,10 @@ void KeyDirection(const Lights& l, float side, float* light)
 uint32_t Bits(float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 127.0f + 0.5f); }
 
 // A unit vector's screen part as one whole number a float holds exactly.
-float PackSide(float x, float y)
+four::F PackSide(four::F x, four::F y)
 {
-    const auto part = [](float v) { return uint32_t(std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 4095.0f + 0.5f); };
-    return float(part(x) | part(y) << 12);
+    const auto part = [](four::F v) { return four::Whole(four::Clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 4095.0f + 0.5f); };
+    return _mm_cvtepi32_ps(__m128i(part(x) | part(y) << 12));
 }
 void UnpackSide(float packed, float& x, float& y)
 {
@@ -281,7 +283,7 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     const float dim = Bright(l.ambient), much = dim > 0.02f ? std::clamp(style.place, 0.0f, 1.0f) : 0.0f;
     uint32_t tone = 0;
     for (int c = 0; c < 3; c++) {
-        const float turned = much > 0.0f ? std::pow(l.ambient[c] / dim * Bright(all) / std::max(all[c], 1.0f), 1.5f) : 1.0f;
+        const float part = much > 0.0f ? l.ambient[c] / dim * Bright(all) / std::max(all[c], 1.0f) : 1.0f, turned = part * std::sqrt(part);
         tone |= Bits((1.0f + (std::clamp(turned, 0.7f, 1.25f) - 1.0f) * much) * (63.0f / 127.0f)) << (7 * c);
     }
     d.tint = -4.0f - float(tone);
@@ -311,24 +313,29 @@ void Angles(const Lights& l, const float* m, const float* n, float* colour, size
     const Camera c = Look(m);
     float key[3];
     KeyDirection(l, side, key);
-    for (size_t i = 0; i < count; i++, n += 3, colour += 4) {
-        colour[0] = Dot(n, key);
-        colour[1] = Dot(n, c.view);
-        colour[2] = PackSide(Dot(n, c.right), Dot(n, c.up));
-    }
+    four::Points(n, colour, count, [&](const float* normal, float* out) {
+        four::F x, y, z, k[3], alpha;
+        four::Columns(normal, x, y, z);
+        four::Columns(out, k[0], k[1], k[2], alpha);
+        const auto along = [&](const float* axis) { return x * axis[0] + y * axis[1] + z * axis[2]; };
+        four::Store(out, along(key), along(c.view), PackSide(along(c.right), along(c.up)), alpha);
+    });
 }
 
 void Mark(const Draw& d, uint8_t* vertex, size_t count)
 {
+    uint8_t style[16];
+    std::memcpy(style, &d.lit, 4);
+    std::memcpy(style + 4, &d.shade, 4);
+    std::memcpy(style + 8, &d.shine, 4);
+    std::memcpy(style + 12, &d.tint, 4);
+    const __m128i all = _mm_loadu_si128(reinterpret_cast<const __m128i*>(style));
     for (size_t i = 0; i < count; i++, vertex += 0x44) {
         uint32_t params;
         std::memcpy(&params, vertex + 0x28, 4);
         params |= kMarked;
         std::memcpy(vertex + 0x28, &params, 4);
-        std::memcpy(vertex + 0x34, &d.lit, 4);
-        std::memcpy(vertex + 0x38, &d.shade, 4);
-        std::memcpy(vertex + 0x3C, &d.shine, 4);
-        std::memcpy(vertex + 0x40, &d.tint, 4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(vertex + 0x34), all);
     }
 }
 
@@ -648,35 +655,47 @@ void* LightMany(Vec* out, const Context* c)
     return r;
 }
 
-// One line a minute: what was shaded and what it cost.
+// One line a minute: what was shaded and what it cost. A thread hands its numbers in after every 32nd part.
 void Report(const Vec& v, size_t added, bool head, uint64_t ticks)
 {
-    static std::atomic<uint64_t> next{0}, models{0}, lined{0}, heads{0}, spent{0}, most{0};
-    static std::atomic<uint32_t> nearest{UINT32_MAX}, farthest{0};
+    struct Sums {
+        uint64_t models = 0, lined = 0, heads = 0, spent = 0, most = 0;
+        uint32_t nearest = UINT32_MAX, farthest = 0;
+    };
+    const auto add = [](Sums& to, const Sums& s) {
+        to.models += s.models;
+        to.lined += s.lined;
+        to.heads += s.heads;
+        to.spent += s.spent;
+        to.most = std::max(to.most, s.most);
+        to.nearest = std::min(to.nearest, s.nearest);
+        to.farthest = std::max(to.farthest, s.farthest);
+    };
+    thread_local Sums mine;
     float w;
     std::memcpy(&w, v.data + 12, 4);
     const uint32_t at = uint32_t(std::clamp(w, 0.0f, 1e6f));
-    models.fetch_add(1, std::memory_order_relaxed);
-    lined.fetch_add(added != 0, std::memory_order_relaxed);
-    heads.fetch_add(head, std::memory_order_relaxed);
-    spent.fetch_add(ticks, std::memory_order_relaxed);
-    if (ticks > most.load(std::memory_order_relaxed))
-        most.store(ticks, std::memory_order_relaxed);
-    if (at < nearest.load(std::memory_order_relaxed))
-        nearest.store(at, std::memory_order_relaxed);
-    if (at > farthest.load(std::memory_order_relaxed))
-        farthest.store(at, std::memory_order_relaxed);
-    const uint64_t now = GetTickCount64();
-    uint64_t due = next.load(std::memory_order_relaxed);
-    if (now < due || !next.compare_exchange_strong(due, now + 60000) || !due)
+    add(mine, {1, added != 0, head, ticks, ticks, at, at});
+    if (mine.models < 32)
         return;
-    LARGE_INTEGER hz;
-    QueryPerformanceFrequency(&hz);
-    const uint64_t n = models.exchange(0);
-    Log("toon: %llu parts shaded in the last minute, %llu with a line, %llu heads, distance %u to %u, avg %.1f us, max %.1f us", n,
-        lined.exchange(0), heads.exchange(0), nearest.exchange(UINT32_MAX), farthest.exchange(0),
-        double(spent.exchange(0)) * 1e6 / double(hz.QuadPart) / double(std::max<uint64_t>(n, 1)),
-        double(most.exchange(0)) * 1e6 / double(hz.QuadPart));
+    static std::mutex lock;
+    static uint64_t next = 0;
+    static Sums all;
+    const std::unique_lock held(lock, std::try_to_lock);
+    if (!held)
+        return;
+    add(all, std::exchange(mine, {}));
+    const uint64_t now = GetTickCount64();
+    if (now < next)
+        return;
+    if (std::exchange(next, now + 60000)) {
+        LARGE_INTEGER hz;
+        QueryPerformanceFrequency(&hz);
+        const double us = 1e6 / double(hz.QuadPart);
+        Log("toon: %llu parts shaded in the last minute, %llu with a line, %llu heads, distance %u to %u, avg %.1f us, max %.1f us", all.models,
+            all.lined, all.heads, all.nearest, all.farthest, double(all.spent) * us / double(all.models), double(all.most) * us);
+        all = {};
+    }
 }
 
 // The client's lists come from the process heap, and it frees them there.
