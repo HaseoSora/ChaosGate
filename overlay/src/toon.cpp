@@ -19,6 +19,7 @@
 
 #include "area.h"
 #include "codewrite.h"
+#include "earlyz.h"
 #include "log.h"
 #include "memory.h"
 #include "place.h"
@@ -1068,6 +1069,7 @@ void Install(bool vulkan)
         return;
     }
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
+    earlyz::Arm(copy);
     g_ready = true;
     g_state = kReady;
     HookFlat(uint64_t(image));
