@@ -8,6 +8,7 @@
 #include <cstring>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "codewrite.h"
@@ -47,6 +48,7 @@ constexpr Site kSite[kSites] = {
 };
 constexpr uint32_t kMoved = 5;  // the page's first three pushes
 constexpr uint32_t kWithin = 0x1000;
+constexpr uint32_t kStart = 0x80;
 
 // Offsets are in the front screen.
 struct Client
@@ -146,11 +148,19 @@ bool Waiting(uint8_t* front)
            g_client.takesText(front);
 }
 
+Field& Box(uint8_t* front, uint8_t focus) { return *reinterpret_cast<Field*>(front + (focus == kName ? g_client.name : g_client.pass)); }
+
+void Empty(Field& field)
+{
+    SecureZeroMemory(field.text, field.size);
+    field.size = 0;
+}
+
 bool Put(uint8_t* front, uint8_t focus, const std::string& text)
 {
-    Field& field = *reinterpret_cast<Field*>(front + (focus == kName ? g_client.name : g_client.pass));
+    Field& field = Box(front, focus);
     front[g_client.focus] = focus;
-    field.size = 0;
+    Empty(field);
     g_client.text(front, text.data(), text.size());
     // The game cuts what is too long, as it does with typing.
     return field.size && field.size <= text.size() && std::memcmp(field.text, text.data(), field.size) == 0;
@@ -165,8 +175,8 @@ const char* Fill(uint8_t* front)
     if (CreateName(name))
         return "the saved name ends in _C, which makes the server create the account again";
     if (!Put(front, kName, name) || !Put(front, kPassword, pass)) {
-        reinterpret_cast<Field*>(front + g_client.name)->size = 0;
-        reinterpret_cast<Field*>(front + g_client.pass)->size = 0;
+        Empty(Box(front, kName));
+        Empty(Box(front, kPassword));
         front[g_client.focus] = kName;
         return "the login box did not take the saved login";
     }
@@ -182,7 +192,7 @@ void* OnPage(void* out, uint8_t* front, uint32_t buttons)
         g_lastStep = now;
         if (away || Waiting(front)) {
             g_armed.store(false, std::memory_order_relaxed);
-            if (const char* why = away ? "the game was past the login box before" : Fill(front))
+            if (const char* why = away ? "the login box was not there for 30 s" : Fill(front))
                 Log("auto login: stopped, %s", why);
             else
                 Log("auto login: sent");
@@ -202,6 +212,10 @@ uint64_t Find()
     }
     const auto within = [](const uint8_t* p, const uint8_t* start) { return p > start && p < start + kWithin; };
     const auto target = [](const uint8_t* rel) { return rel + 4 + Get<int32_t>(rel); };
+    const auto reads = [](const uint8_t* function, std::string code, uint32_t offset) {
+        code.append(reinterpret_cast<const char*>(&offset), sizeof offset);
+        return std::string_view(reinterpret_cast<const char*>(function), kStart).find(code) != std::string_view::npos;
+    };
     const uint8_t *press = at[kPress], *text = at[kText], *gate = at[kGate], *fields = at[kFields];
     const uint8_t* confirm = target(press + 64);
     constexpr uint8_t kSendCall[] = {0x48, 0x89, 0xF1, 0xE8};
@@ -219,11 +233,13 @@ uint64_t Find()
     c.pass = Get<uint32_t>(fields + 21);
     c.name = Get<uint32_t>(fields + 113);
     c.text = reinterpret_cast<decltype(c.text)>(uint64_t(text));
-    c.send = reinterpret_cast<decltype(c.send)>(uint64_t(target(confirm + sizeof kSendCall)));
-    c.takesText = reinterpret_cast<decltype(c.takesText)>(uint64_t(target(gate + 7)));
+    const uint8_t *send = target(confirm + sizeof kSendCall), *takesText = target(gate + 7);
+    c.send = reinterpret_cast<decltype(c.send)>(uint64_t(send));
+    c.takesText = reinterpret_cast<decltype(c.takesText)>(uint64_t(takesText));
     const bool agree = c.focus == Get<uint32_t>(fields + 2) && Get<uint32_t>(fields + 33) == c.pass + offsetof(Field, text) &&
                        Get<uint32_t>(fields + 47) == c.pass + offsetof(Field, size) &&
-                       Get<uint32_t>(fields + 120) == c.name + offsetof(Field, size);
+                       Get<uint32_t>(fields + 120) == c.name + offsetof(Field, size) &&
+                       reads(send, "\x48\x8B\x81", c.state) && reads(takesText, "\x80\xB9", c.busy);
     return agree ? uint64_t(at[kPage]) : 0;
 }
 
