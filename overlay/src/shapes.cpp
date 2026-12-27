@@ -311,7 +311,7 @@ const Net* Find(const uint8_t* mesh, const float* normal, const float* colour, s
     if (pair[0].mesh != mesh)
         std::swap(pair[0], pair[1]);
     Slot& s = pair[0];
-    // Memory is used again for other meshes. A rigid one notices by its angles, the others look more often.
+    // Memory is used again for other meshes. A rigid one mostly shows it by its angles, the others look more often.
     const bool here = s.mesh == mesh && s.count == count, rigid = here && s.net && s.net->rigid;
     if (rigid) {
         _mm_prefetch(reinterpret_cast<const char*>(s.net->even.data()), _MM_HINT_T0);
@@ -320,7 +320,7 @@ const Net* Find(const uint8_t* mesh, const float* normal, const float* colour, s
     }
     const Mesh m = Read(mesh);
     const bool same = here && std::memcmp(&s.parts, &m, sizeof m) == 0;
-    if (same && s.net && (rigid ? Light(*s.net, colour, light) : ++s.uses % 4 != 0))
+    if (same && s.net && !rigid && ++s.uses % 4 != 0)
         return s.net.get();
     const uint64_t key = KeyOf(mesh, m, count);
     std::shared_ptr<const Net> net;
