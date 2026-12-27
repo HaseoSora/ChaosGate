@@ -1,6 +1,7 @@
 #include "memory.h"
 
 #include <windows.h>
+#include <psapi.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
@@ -118,7 +119,7 @@ constexpr ULONGLONG kFullPassMs = 45000;
 struct RegionHit {
     uint64_t start = 0, end = 0, gen = 0, tick = 0;
 };
-constexpr uint32_t kRegionHits = 8;
+constexpr uint32_t kRegionHits = 32;
 thread_local RegionHit t_regions[kRegionHits];
 thread_local uint32_t t_regionNext = 0;
 std::atomic<uint64_t> g_frameGen{1};
@@ -759,6 +760,32 @@ InImage InAnyImage(uint64_t address)
     return in;
 }
 
+// End of the readable pages around addr, or 0 when its page is not in memory; guard pages count as that. VirtualQuery
+// walks a whole region for its answer, 20 us and more in a large heap; this takes 2 us anywhere.
+uint64_t ResidentEnd(uint64_t addr, uint64_t gen, uint64_t tick)
+{
+    constexpr uint32_t kPages = 4;
+    PSAPI_WORKING_SET_EX_INFORMATION w[kPages];
+    const uint64_t block = addr & ~(kPages * 0x1000ull - 1);
+    for (uint32_t i = 0; i < kPages; i++)
+        w[i].VirtualAddress = (void*)(block + i * 0x1000ull);
+    if (!K32QueryWorkingSetEx(GetCurrentProcess(), w, sizeof(w)))
+        return 0;
+    const auto good = [&w](uint32_t i) {
+        return w[i].VirtualAttributes.Valid && ReadableProtect((DWORD)w[i].VirtualAttributes.Win32Protection);
+    };
+    uint32_t first = (uint32_t)((addr - block) >> 12), last = first;
+    if (!good(first))
+        return 0;
+    while (first && good(first - 1))
+        first--;
+    while (last + 1 < kPages && good(last + 1))
+        last++;
+    const uint64_t end = block + (last + 1) * 0x1000ull;
+    t_regions[t_regionNext++ % kRegionHits] = RegionHit{block + first * 0x1000ull, end, gen, tick};
+    return end;
+}
+
 // End of the readable region holding addr, or 0. Only readable answers are reused: a guard page is always queried.
 uint64_t ReadableEnd(uint64_t addr)
 {
@@ -766,6 +793,10 @@ uint64_t ReadableEnd(uint64_t addr)
     for (const RegionHit& r : t_regions)
         if (r.gen == gen && r.tick == tick && addr >= r.start && addr < r.end)
             return r.end;
+    // Wine reads /proc for the pages and answers VirtualQuery from its own tables.
+    static const bool wine = WineHost();
+    if (const uint64_t end = wine ? 0 : ResidentEnd(addr, gen, tick))
+        return end;
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)))
         return 0;
