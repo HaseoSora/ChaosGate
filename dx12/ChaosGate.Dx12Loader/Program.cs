@@ -87,10 +87,11 @@ internal static class Program
             return Fail("The DX12 overlay needs 64-bit Windows.", "loader is not a 64-bit process");
 
         var root = Path.GetFullPath(data).TrimEnd('\\') + "\\";
-        // Early on macOS (D3DMetal), so the factory hooks see the game make its swapchain; one made first is left to late capture.
+        // Early, the hooks are in before the game uploads its start screen textures, and on macOS (D3DMetal) the factory hooks
+        // see the game make its swapchain.
         var early = EarlyInjection(out var earlyWhy);
-        if (early)
-            Console.WriteLine("LOG dx12 overlay: early injection (" + earlyWhy + ")");
+        if (earlyWhy != null)
+            Console.WriteLine("LOG dx12 overlay: " + (early ? "early" : "delayed") + " injection (" + earlyWhy + ")");
         var by = DateTime.UtcNow + FindTimeout;
         var launcherSeen = DateTime.UtcNow;
         Process game = null;
@@ -126,7 +127,7 @@ internal static class Program
         }
     }
 
-    // CHAOSGATE_DX12_EARLY=on|off|auto; auto means only on a macOS host.
+    // CHAOSGATE_DX12_EARLY=on|off|auto; auto means everywhere but under Wine on Linux.
     private static bool EarlyInjection(out string why)
     {
         var host = HostSystem();
@@ -141,8 +142,9 @@ internal static class Program
             return false;
         if (mode != "" && mode != "auto")
             Console.WriteLine($"LOG dx12 overlay: CHAOSGATE_DX12_EARLY='{raw}' is not on, off or auto; auto is used");
-        why = "macOS host";
-        return host == "Darwin";
+        // Not tried under Wine on Linux; the hooks wait there.
+        why = host == null ? null : host + " host";
+        return host == null || host == "Darwin";
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]

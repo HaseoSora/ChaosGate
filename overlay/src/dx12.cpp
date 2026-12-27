@@ -107,6 +107,7 @@ VSlot g_present, g_present1, g_resize, g_resize1, g_execute, g_createSc, g_creat
 // a swapchain with is pointed at a copy of its vtable instead.
 std::atomic<bool> g_queueCopies{false};
 std::atomic<int> g_queueCopied{0};
+std::atomic<bool> g_executeHooked{false};
 // Original queue vtables: the dummy queue's and those of queues copied since.
 std::atomic<void**> g_queueVts[kKnownVts] = {};
 // The factory hooks go in before the dummy device. Queues the game makes swapchains with until the ExecuteCommandLists
@@ -315,6 +316,8 @@ std::atomic<ID3D12CommandQueue*> g_gameQueue{nullptr};
 // The device the game's swapchain presents with, compared only: a held reference would make D3D12CreateDevice hand the
 // removed device back and keep the game from recovering.
 std::atomic<ID3D12Device*> g_scDevice{nullptr};
+// Stays set through a device change.
+std::atomic<bool> g_scKnown{false};
 bool g_slotStalled = false;
 std::atomic<ID3D12CommandQueue*> g_otherQueues[8] = {};
 std::atomic<int> g_otherCount{0};
@@ -828,6 +831,8 @@ void Render(IDXGISwapChain* sc)
         }
         g_gpu.device = dev;
         g_scDevice.store(dev, std::memory_order_release);
+        if (!g_scKnown.exchange(true))
+            texswap::d3d::Presents(dev);
         if (g_deviceLost) {
             Log("dx12: healthy device after removal; overlay re-initialising");
             g_deviceLost = false;
@@ -1723,16 +1728,14 @@ bool InstallHooks()
     if (scVt && qVt)
         ext::dx12trace::Install(dev);
 #endif
-    if (scVt && qVt)
-        texswap::d3d::Install(dev);
     SafeRelease(sc3);
     SafeRelease(sc1);
     SafeRelease(queue);
-    SafeRelease(dev);
     SafeRelease(factory);
     DestroyWindow(hw);
     UnregisterClassW(wc.lpszClassName, g_self);
     if (!scVt || !qVt) {
+        SafeRelease(dev);
         Unpatch(g_createSc);
         Unpatch(g_createScHwnd);
         TakePending(false);
@@ -1761,10 +1764,14 @@ bool InstallHooks()
             c ? "ok" : "FAILED", ch ? "ok" : "FAILED");
         TakePending(true);
     } else {
+        g_executeHooked.store(e, std::memory_order_release);
         Unpatch(g_createSc);
         Unpatch(g_createScHwnd);
         TakePending(false);
     }
+    // After ExecuteCommandLists: the first write of a copy goes out ahead of the game's next submit.
+    texswap::d3d::Install(dev);
+    SafeRelease(dev);
     const bool r = Patch(g_resize, "ResizeBuffers", &scVt[kVtResizeBuffers], (void*)&HkResizeBuffers);
     const bool r1 = sc3Vt && Patch(g_resize1, "ResizeBuffers1", &scVt[kVtResizeBuffers1], (void*)&HkResizeBuffers1);
     const bool p1 = Patch(g_present1, "Present1", &scVt[kVtPresent1], (void*)&HkPresent1);
@@ -1896,6 +1903,12 @@ bool InOverlayFrame() { return t_holds; }
 ID3D12CommandQueue* GameQueue() { return g_gameQueue.load(std::memory_order_relaxed); }
 
 ID3D12Device* SwapchainDevice() { return g_scDevice.load(std::memory_order_acquire); }
+
+bool AwaitingPresent()
+{
+    return !g_scKnown.load(std::memory_order_acquire) && !g_disabled.load(std::memory_order_relaxed) &&
+           (g_executeHooked.load(std::memory_order_acquire) || g_queueCopied.load(std::memory_order_relaxed) > 0);
+}
 
 void SrvFree(D3D12_CPU_DESCRIPTOR_HANDLE cpu)
 {

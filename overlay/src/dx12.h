@@ -20,4 +20,8 @@ ID3D12CommandQueue* GameQueue();
 // The device the game's swapchain presents with, else null. Not referenced: compare only, never call through it.
 ID3D12Device* SwapchainDevice();
 
+// True until a swapchain device is first known, once the game's submits are seen: a copy made earlier could be drawn
+// before its first write.
+bool AwaitingPresent();
+
 } // namespace cg::dx12

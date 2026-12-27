@@ -20,6 +20,8 @@ int32_t ApiState();
 // it and swaps nothing until a later upload finds the work done. Registry entries stay; swaps start again on the next device
 // the game presents with.
 void DeviceLost(uint32_t waitMs);
+// The device of the game's first present. Another one taken before it is let go.
+void Presents(ID3D12Device* dev);
 #ifdef CG_TEST
 // Removes the device texture swap works on (ID3D12Device5::RemoveDevice). False when there is none.
 bool TestRemoveDevice();
