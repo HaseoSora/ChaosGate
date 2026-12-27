@@ -4,24 +4,26 @@ namespace ChaosGate.Launcher;
 
 public static class ServerProbe
 {
-    public const int TimeoutMs = 3000;
+    public const int TimeoutMs = 3500;
+    private const int AgainMs = 2000;
 
     // A TCP connect to the game port: ICMP answers while the host is up and the server process is down.
+    // One miss can be the player's own line, so it takes two in a row.
     public static async Task<bool?> ReachableAsync(string endpoint, CancellationToken ct = default)
     {
         if (!TryParse(endpoint, out var host, out var port))
             return null;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeoutMs);
-        using var client = new TcpClient();
         try
         {
-            await client.ConnectAsync(host, port, timeout.Token);
-            return true;
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            return false;
+            for (var check = 1; ; check++)
+            {
+                using var socket = await Connector.OpenAsync(host, port, TimeoutMs, ct);
+                if (socket != null)
+                    return true;
+                if (check == 2)
+                    return false;
+                await Task.Delay(AgainMs, ct);
+            }
         }
         catch (SocketException)
         {
