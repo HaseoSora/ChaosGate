@@ -736,6 +736,7 @@ internal static partial class PluginManager
     {
         string? tree = null;
         foreach (var s in new[] { e.StableRemote is { Verified: true } a ? a.Entry : null, e.TestingRemote is { Verified: true } b ? b.Entry : null,
+                     RemoteList.GetValueOrDefault(m.InternalName) is { Verified: true } c ? c.Entry : null,
                      Origins.GetValueOrDefault(m.InternalName) })
         {
             if (s == null || s.Version != m.Version || !s.InternalName.Equals(m.InternalName, StringComparison.OrdinalIgnoreCase))
