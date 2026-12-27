@@ -202,8 +202,9 @@ uint64_t Keep(Polygon* polygons, uint64_t count, const float* size, float* low, 
             b = _mm_max_ps(b, _mm_movehl_ps(b, b));
             in = !(_mm_movemask_ps(_mm_or_ps(_mm_cmple_ps(b, zero), _mm_cmpge_ps(a, edge))) & 3);
             if (in) {
-                least = _mm_min_ps(least, a);
-                most = _mm_max_ps(most, b);
+                // Of a point that is no number, min and max keep the second value.
+                least = _mm_min_ps(a, least);
+                most = _mm_max_ps(b, most);
             }
         }
         if (in)
@@ -356,6 +357,9 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
     std::memcpy(capture, s->capture, sizeof capture);
     if (groups == s->groupCount && capture[1] == 0.0f && capture[3] == kHeight && uint32_t(h) == 448u * std::max(uint32_t(i), 1u))
         Carry(low, high, size, s->capture);
+    else
+        // The shaders would take a longer one for Carry's.
+        s->capture[3] = std::min(capture[3], float(uint32_t(h)) / float(std::max(uint32_t(i), 1u)));
     const uint8_t alpha = s->alpha;
     s->alpha = g_fog;
     s->width *= 4;
