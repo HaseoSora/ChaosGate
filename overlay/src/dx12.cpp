@@ -940,7 +940,6 @@ void OnPresent(IDXGISwapChain* sc, const char* via)
     if (ultrawide::Enabled())
         ultrawide::PublishChat(ultrawide::Dx);
     LateCapture(sc, via);
-    stats.presents++;
     perf::MinuteTick();
     memory::NewFrame();
     if (g_presents.fetch_add(1) == 0)
@@ -965,10 +964,19 @@ void AfterPresent(IDXGISwapChain* sc, HRESULT hr)
     Unlock();
 }
 
+// Frames count after a fault too, scenery.cpp goes by them.
+bool Presents(UINT flags)
+{
+    if ((flags & DXGI_PRESENT_TEST) || t_inPresent)
+        return false;
+    stats.presents++;
+    return !g_disabled.load();
+}
+
 HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 {
     const PresentFn orig = (PresentFn)g_present.orig;
-    if (!(flags & DXGI_PRESENT_TEST) && !t_inPresent && !g_disabled.load()) {
+    if (Presents(flags)) {
         t_inPresent = true;
         Guard("Present", [sc] { OnPresent(sc, "Present"); });
         t_inPresent = false;
@@ -982,7 +990,7 @@ HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT flags)
 HRESULT STDMETHODCALLTYPE HkPresent1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params)
 {
     const Present1Fn orig = (Present1Fn)g_present1.orig;
-    if (!(flags & DXGI_PRESENT_TEST) && !t_inPresent && !g_disabled.load()) {
+    if (Presents(flags)) {
         t_inPresent = true;
         Guard("Present1", [sc] { OnPresent(sc, "Present1"); });
         t_inPresent = false;
