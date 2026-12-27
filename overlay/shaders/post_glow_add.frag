@@ -1,5 +1,5 @@
 #version 450
-// Soft glow, last pass: the blurred light over the scene. Bright surroundings hold it back. Alpha is 1 again everywhere.
+// Soft glow, last pass: the blurred light over the scene. Bright surroundings hold it back. Alpha is 1 again.
 #extension GL_GOOGLE_include_directive : require
 #include "post_common.glsl"
 

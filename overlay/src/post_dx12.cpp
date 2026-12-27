@@ -26,7 +26,7 @@ namespace {
 constexpr int kMaxRing = 8;
 // Per slot: three for the filter, two for the glow.
 constexpr UINT kQueries = 5, kGlowQuery = 3;
-constexpr DXGI_FORMAT kGridFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr DXGI_FORMAT kGridFormat = DXGI_FORMAT_R16G16B16A16_FLOAT, kGlowMapFormat = DXGI_FORMAT_R8_UNORM;
 // Preset input and output, as on Vulkan.
 constexpr DXGI_FORMAT kPresetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
@@ -82,17 +82,25 @@ struct Preset {
     uint64_t frames = 0;
 };
 
-// The glow's two small images and its pipelines; made when the glow is first on.
+// The glow's images: the two small ones, where alpha is not 1, what each square needs, and the picture under the light.
+enum : int { kA, kB, kMarked, kMap, kCopy, kGlowImages };
+// Its images and pipelines; made when the glow is first on.
 struct GlowPass {
     bool failed = false;
+    // The first pass reads the back buffer itself, and only the squares with light are copied.
+    bool direct = false;
+    ID3D12RootSignature* root = nullptr;
     ID3D12PipelineState* down = nullptr;
     ID3D12PipelineState* blur = nullptr;
+    ID3D12PipelineState* tiles = nullptr;
+    ID3D12PipelineState* lit = nullptr;
     ID3D12PipelineState* add = nullptr;
+    ID3D12PipelineState* alpha = nullptr;
     ID3D12DescriptorHeap* rtvHeap = nullptr;
-    PresetImage img[2];
-    bool srv[2] = {};
-    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu[2]{}, rtv[2]{};
-    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu[2]{};
+    PresetImage img[kGlowImages];
+    bool srv[kGlowImages] = {};
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu[kGlowImages]{}, rtv[kGlowImages]{};
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu[kGlowImages]{};
 };
 
 struct State {
@@ -171,17 +179,17 @@ void ReleaseCopy()
 void ReleasePreset();
 void Bind(const Target& t, ID3D12GraphicsCommandList* list);
 bool BindSamplers(const Target& t, ID3D12GraphicsCommandList* list);
-void SetRoot(ID3D12GraphicsCommandList* list);
+void SetRoot(ID3D12GraphicsCommandList* list, ID3D12RootSignature* root = nullptr);
 
 void ReleaseAll()
 {
     ReleasePreset();
     ReleaseCopy();
-    SafeRelease(g.glow.down);
-    SafeRelease(g.glow.blur);
-    SafeRelease(g.glow.add);
+    for (ID3D12PipelineState** x : {&g.glow.down, &g.glow.blur, &g.glow.tiles, &g.glow.lit, &g.glow.add, &g.glow.alpha})
+        SafeRelease(*x);
+    SafeRelease(g.glow.root);
     SafeRelease(g.glow.rtvHeap);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < kGlowImages; i++) {
         SafeRelease(g.glow.img[i].res);
         if (g.glow.srv[i])
             cg::dx12::SrvFree(g.glow.srvCpu[i]);
@@ -213,14 +221,15 @@ void Fail(const char* why)
     post::BackendFailed(why);
 }
 
-bool MakeRoot()
+// glow: one more texture, for the vertex shader of its squares.
+bool MakeRoot(ID3D12RootSignature** out, bool glow)
 {
     using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
     HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
     auto serialize = d3d12 ? (SerializeFn)(void*)GetProcAddress(d3d12, "D3D12SerializeRootSignature") : nullptr;
     if (!serialize)
         return false;
-    D3D12_DESCRIPTOR_RANGE range[3]{};
+    D3D12_DESCRIPTOR_RANGE range[4]{};
     for (UINT i = 0; i < 2; i++) {
         range[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         range[i].NumDescriptors = 1;
@@ -228,10 +237,12 @@ bool MakeRoot()
     }
     range[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
     range[2].NumDescriptors = 2;
-    D3D12_ROOT_PARAMETER params[4]{};
+    range[3] = range[0];
+    range[3].BaseShaderRegister = 2;
+    D3D12_ROOT_PARAMETER params[5]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[0].ShaderVisibility = glow ? D3D12_SHADER_VISIBILITY_ALL : D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[1].DescriptorTable.NumDescriptorRanges = 1;
     params[1].DescriptorTable.pDescriptorRanges = &range[0];
@@ -240,25 +251,36 @@ bool MakeRoot()
     params[2].DescriptorTable.pDescriptorRanges = &range[1];
     params[3] = params[1];
     params[3].DescriptorTable.pDescriptorRanges = &range[2];
+    params[4] = params[1];
+    params[4].DescriptorTable.pDescriptorRanges = &range[3];
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     D3D12_ROOT_SIGNATURE_DESC desc{};
-    desc.NumParameters = 4;
+    desc.NumParameters = glow ? 5 : 4;
     desc.pParameters = params;
     ID3DBlob* blob = nullptr;
     if (FAILED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) || !blob)
         return false;
-    const bool ok = SUCCEEDED(g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&g.root)));
+    const bool ok = SUCCEEDED(g.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(out)));
     blob->Release();
     return ok;
 }
 
-ID3D12PipelineState* MakePipeline(const unsigned char* ps, size_t psSize, bool multiply, DXGI_FORMAT format)
+struct GlowStage {
+    bool tiles = false; // draws squares (post_glow_tile.vert) instead of the whole area
+    bool alpha = false; // writes alpha only
+    bool marks = false; // writes kGlowMapFormat beside it
+};
+
+ID3D12PipelineState* MakePipeline(const unsigned char* ps, size_t psSize, bool multiply, DXGI_FORMAT format, const GlowStage* glow = nullptr)
 {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
-    d.pRootSignature = g.root;
+    d.pRootSignature = glow ? g.glow.root : g.root;
     d.VS = {kPostVs, sizeof(kPostVs)};
+    if (glow && glow->tiles)
+        d.VS = {kPostGlowTileVs, sizeof(kPostGlowTileVs)};
     d.PS = {ps, psSize};
     D3D12_RENDER_TARGET_BLEND_DESC& b = d.BlendState.RenderTarget[0];
-    b.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    b.RenderTargetWriteMask = glow && glow->alpha ? D3D12_COLOR_WRITE_ENABLE_ALPHA : D3D12_COLOR_WRITE_ENABLE_ALL;
     b.SrcBlend = b.SrcBlendAlpha = D3D12_BLEND_ONE;
     b.DestBlend = b.DestBlendAlpha = D3D12_BLEND_ZERO;
     b.BlendOp = b.BlendOpAlpha = D3D12_BLEND_OP_ADD;
@@ -277,6 +299,10 @@ ID3D12PipelineState* MakePipeline(const unsigned char* ps, size_t psSize, bool m
     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets = 1;
     d.RTVFormats[0] = format;
+    if (glow && glow->marks) {
+        d.NumRenderTargets = 2;
+        d.RTVFormats[1] = kGlowMapFormat;
+    }
     d.SampleDesc.Count = 1;
     ID3D12PipelineState* out = nullptr;
     if (FAILED(g.device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&out))))
@@ -306,7 +332,7 @@ void WriteGridSrv()
 
 bool MakeObjects()
 {
-    if (!MakeRoot())
+    if (!MakeRoot(&g.root, false))
         return false;
     g.scanlines = MakePipeline(kPostScanlinesPs, sizeof(kPostScanlinesPs), false, g.rtvFormat);
     g.lottes = MakePipeline(kPostLottesPs, sizeof(kPostLottesPs), false, g.rtvFormat);
@@ -988,36 +1014,50 @@ void Bind(const Target& t, ID3D12GraphicsCommandList* list)
         list->SetDescriptorHeaps(1, &t.srvHeap);
 }
 
-void SetRoot(ID3D12GraphicsCommandList* list)
+void SetRoot(ID3D12GraphicsCommandList* list, ID3D12RootSignature* root)
 {
-    list->SetGraphicsRootSignature(g.root);
+    list->SetGraphicsRootSignature(root ? root : g.root);
     list->SetGraphicsRootDescriptorTable(3, g_samplers->GetGPUDescriptorHandleForHeapStart());
 }
 
 bool MakeGlow(const Target& t, const GlowPlan& plan)
 {
     GlowPass& p = g.glow;
-    if (!p.down) {
-        p.down = MakePipeline(kPostGlowDownPs, sizeof(kPostGlowDownPs), false, kGridFormat);
-        p.blur = MakePipeline(kPostGlowBlurPs, sizeof(kPostGlowBlurPs), false, kGridFormat);
-        p.add = MakePipeline(kPostGlowAddPs, sizeof(kPostGlowAddPs), false, g.rtvFormat);
+    if (!p.root) {
+        const GlowStage plain{}, two{false, false, true}, squares{true}, alpha{true, true};
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 2;
-        if (!p.down || !p.blur || !p.add || FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p.rtvHeap))))
+        hd.NumDescriptors = kGlowImages;
+        if (!MakeRoot(&p.root, true) || FAILED(g.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&p.rtvHeap))))
             return false;
-        for (int i = 0; i < 2; i++) {
+        p.down = MakePipeline(kPostGlowDownPs, sizeof(kPostGlowDownPs), false, kGridFormat, &two);
+        p.blur = MakePipeline(kPostGlowBlurPs, sizeof(kPostGlowBlurPs), false, kGridFormat, &plain);
+        p.tiles = MakePipeline(kPostGlowTilesPs, sizeof(kPostGlowTilesPs), false, kGlowMapFormat, &plain);
+        p.lit = MakePipeline(kPostGlowLitPs, sizeof(kPostGlowLitPs), false, g.copyFormat, &squares);
+        p.add = MakePipeline(kPostGlowAddPs, sizeof(kPostGlowAddPs), false, g.rtvFormat, &squares);
+        p.alpha = MakePipeline(kPostGlowAlphaPs, sizeof(kPostGlowAlphaPs), false, g.rtvFormat, &alpha);
+        if (!p.down || !p.blur || !p.tiles || !p.lit || !p.add || !p.alpha)
+            return false;
+        for (int i = 0; i < kGlowImages; i++) {
             p.rtv[i] = p.rtvHeap->GetCPUDescriptorHandleForHeapStart();
             p.rtv[i].ptr += (SIZE_T)i * g.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
             if (!(p.srv[i] = cg::dx12::SrvAlloc(&p.srvCpu[i], &p.srvGpu[i], false)))
                 return false;
         }
-        Log("glow: DX12 passes made, %ux%u", plan.w, plan.h);
+        Log("glow: DX12 passes made, %ux%u (%s read)", plan.w, plan.h, p.direct ? "direct" : "copy");
     }
-    for (int i = 0; i < 2; i++) {
-        if (p.img[i].res && p.img[i].w == plan.w && p.img[i].h == plan.h)
+    const struct {
+        UINT w, h;
+        DXGI_FORMAT format;
+    } want[kGlowImages] = {{plan.w, plan.h, kGridFormat},
+                           {plan.w, plan.h, kGridFormat},
+                           {plan.w, plan.h, kGlowMapFormat},
+                           {plan.tilesW, plan.tilesH, kGlowMapFormat},
+                           {t.width, t.height, g.copyFormat}};
+    for (int i = 0; i < (p.direct ? kGlowImages : kCopy); i++) {
+        if (p.img[i].res && p.img[i].w == want[i].w && p.img[i].h == want[i].h)
             continue;
-        if (!EnsureImage(t, p.img[i], plan.w, plan.h, kGridFormat))
+        if (!EnsureImage(t, p.img[i], want[i].w, want[i].h, want[i].format))
             return false;
         g.device->CreateRenderTargetView(p.img[i].res, nullptr, p.rtv[i]);
         g.device->CreateShaderResourceView(p.img[i].res, nullptr, p.srvCpu[i]);
@@ -1025,8 +1065,26 @@ bool MakeGlow(const Target& t, const GlowPlan& plan)
     return true;
 }
 
-void DrawInto(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE rtv, const D3D12_RECT& area, ID3D12PipelineState* pipeline,
-              D3D12_GPU_DESCRIPTOR_HANDLE first, const Constants& c)
+// The back buffer as a texture, when it allows that in its stored format.
+bool GlowSource(ID3D12Resource* bb, int slot)
+{
+    const D3D12_RESOURCE_DESC d = bb->GetDesc();
+    if ((d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || d.Format != g.copyFormat)
+        return false;
+    if (!g.bbSrv[slot] && !(g.bbSrv[slot] = cg::dx12::SrvAlloc(&g.bbSrvCpu[slot], &g.bbSrvGpu[slot], false)))
+        return false;
+    // The slot's earlier list has finished, so its view can be rewritten.
+    D3D12_SHADER_RESOURCE_VIEW_DESC v{};
+    v.Format = g.copyFormat;
+    v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    v.Texture2D.MipLevels = 1;
+    g.device->CreateShaderResourceView(bb, &v, g.bbSrvCpu[slot]);
+    return true;
+}
+
+void DrawInto(ID3D12GraphicsCommandList* list, const D3D12_RECT& area, ID3D12PipelineState* pipeline, D3D12_GPU_DESCRIPTOR_HANDLE first,
+              const Constants& c, UINT vertices = 3)
 {
     const D3D12_VIEWPORT vp{(float)area.left, (float)area.top, (float)(area.right - area.left), (float)(area.bottom - area.top), 0.0f, 1.0f};
     list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
@@ -1034,16 +1092,20 @@ void DrawInto(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE rtv, 
     list->SetPipelineState(pipeline);
     list->RSSetViewports(1, &vp);
     list->RSSetScissorRects(1, &area);
-    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    list->DrawInstanced(3, 1, 0, 0);
+    list->DrawInstanced(vertices, 1, 0, 0);
 }
 
-// Bright parts into image 0, blurred across into 1 and down into 0, then over the scene.
+// Bright parts into a, blurred across into b and down into a, then over the squares of the scene that get light.
 void RecordGlow(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb, D3D12_CPU_DESCRIPTOR_HANDLE rtv, int slot,
                 const GlowPlan& plan)
 {
+    constexpr D3D12_RESOURCE_STATES draw = D3D12_RESOURCE_STATE_RENDER_TARGET, read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                    readInVertex = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     GlowPass& p = g.glow;
-    if (p.failed || !EnsureCopy(t))
+    if (p.failed)
+        return;
+    p.direct = GlowSource(bb, slot);
+    if (!p.direct && !EnsureCopy(t))
         return;
     if (!MakeGlow(t, plan)) {
         p.failed = true;
@@ -1053,26 +1115,77 @@ void RecordGlow(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource
     const UINT q = (UINT)slot * kQueries + kGlowQuery;
     if (g.queries)
         list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q);
-    if (CopyPicture(t, list, bb, plan.Picture())) {
-        const D3D12_RECT all{0, 0, (LONG)plan.w, (LONG)plan.h};
+    if (p.direct || CopyPicture(t, list, bb, plan.Picture())) {
+        const D3D12_RECT all{0, 0, (LONG)plan.w, (LONG)plan.h}, map{0, 0, (LONG)plan.tilesW, (LONG)plan.tilesH},
+            picture{(LONG)plan.px, (LONG)plan.py, (LONG)(plan.px + plan.pw), (LONG)(plan.py + plan.ph)};
+        const D3D12_GPU_DESCRIPTOR_HANDLE frame = p.direct ? g.bbSrvGpu[slot] : g.srvGpu;
+        const UINT squares = plan.tilesW * plan.tilesH * 6;
+        D3D12_RESOURCE_BARRIER b[4];
+        UINT n = 0;
+        const auto move = [&](int i, D3D12_RESOURCE_STATES to) {
+            if (p.img[i].state != to)
+                b[n++] = Transition(p.img[i].res, p.img[i].state, to);
+            p.img[i].state = to;
+        };
+        const auto flush = [&] {
+            if (n)
+                list->ResourceBarrier(n, b);
+            n = 0;
+        };
         Constants c;
-        SetRoot(list);
-        list->SetGraphicsRootDescriptorTable(2, p.srvGpu[0]);
+        SetRoot(list, p.root);
+        list->SetGraphicsRootDescriptorTable(2, p.srvGpu[kMarked]);
+        list->SetGraphicsRootDescriptorTable(4, p.srvGpu[kMap]);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+        if (p.direct)
+            b[n++] = Transition(bb, draw, read);
+        move(kA, draw);
+        move(kMarked, draw);
+        flush();
+        const D3D12_CPU_DESCRIPTOR_HANDLE both[2] = {p.rtv[kA], p.rtv[kMarked]};
+        list->OMSetRenderTargets(2, both, FALSE, nullptr);
         Fill(c, plan, t.width, t.height, 0.0f, 0.0f);
-        Move(list, p.img[0], D3D12_RESOURCE_STATE_RENDER_TARGET);
-        DrawInto(list, p.rtv[0], all, p.down, g.srvGpu, c);
+        DrawInto(list, all, p.down, frame, c);
+
+        move(kA, read);
+        move(kMarked, read);
+        move(kB, draw);
+        flush();
+        list->OMSetRenderTargets(1, &p.rtv[kB], FALSE, nullptr);
         Fill(c, plan, t.width, t.height, 1.0f, 0.0f);
-        Move(list, p.img[0], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        Move(list, p.img[1], D3D12_RESOURCE_STATE_RENDER_TARGET);
-        DrawInto(list, p.rtv[1], all, p.blur, p.srvGpu[0], c);
+        DrawInto(list, all, p.blur, p.srvGpu[kA], c);
+
+        move(kB, read);
+        move(kA, draw);
+        flush();
+        list->OMSetRenderTargets(1, &p.rtv[kA], FALSE, nullptr);
         Fill(c, plan, t.width, t.height, 0.0f, 1.0f);
-        Move(list, p.img[1], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        Move(list, p.img[0], D3D12_RESOURCE_STATE_RENDER_TARGET);
-        DrawInto(list, p.rtv[0], all, p.blur, p.srvGpu[1], c);
-        Move(list, p.img[0], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        const D3D12_RECT picture{(LONG)plan.px, (LONG)plan.py, (LONG)(plan.px + plan.pw), (LONG)(plan.py + plan.ph)};
-        DrawInto(list, rtv, picture, p.add, g.srvGpu, c);
+        DrawInto(list, all, p.blur, p.srvGpu[kB], c);
+
+        move(kA, read);
+        move(kMap, draw);
+        flush();
+        list->OMSetRenderTargets(1, &p.rtv[kMap], FALSE, nullptr);
+        DrawInto(list, map, p.tiles, p.srvGpu[kA], c);
+
+        move(kMap, readInVertex);
+        FillTiles(c, plan, kGlowLight);
+        if (p.direct) {
+            move(kCopy, draw);
+            flush();
+            list->OMSetRenderTargets(1, &p.rtv[kCopy], FALSE, nullptr);
+            DrawInto(list, picture, p.lit, frame, c, squares);
+            move(kCopy, read);
+            b[n++] = Transition(bb, read, draw);
+        }
+        flush();
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->SetGraphicsRootDescriptorTable(2, p.srvGpu[kA]);
+        const D3D12_GPU_DESCRIPTOR_HANDLE under = p.direct ? p.srvGpu[kCopy] : g.srvGpu;
+        DrawInto(list, picture, p.add, under, c, squares);
+        FillTiles(c, plan, kGlowAlpha);
+        DrawInto(list, picture, p.alpha, under, c, squares);
     }
     if (g.queries) {
         list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);

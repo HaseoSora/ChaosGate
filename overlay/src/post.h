@@ -57,9 +57,9 @@ void SetGlow(float strength);
 struct GlowPlan {
     bool active = false;
     bool srgb = false;
-    // The picture in whole framebuffer pixels, and the size of the two small images.
+    // The picture in whole framebuffer pixels, the size of the two small images, and the squares of 16 pixels over the picture.
     float px = 0, py = 0, pw = 0, ph = 0;
-    uint32_t w = 0, h = 0;
+    uint32_t w = 0, h = 0, tilesW = 0, tilesH = 0;
     float strength = 0;
     // The part CopyPicture copies.
     Plan Picture() const;
@@ -85,8 +85,11 @@ struct Constants {
 };
 void Fill(Constants& c, const Plan& plan, uint32_t width, uint32_t height);
 
-// The glow's passes: shrink and add (dx = dy = 0), or a blur along (dx, dy).
+// The glow's passes: a blur along (dx, dy), else dx = dy = 0.
 void Fill(Constants& c, const GlowPlan& plan, uint32_t width, uint32_t height, float dx, float dy);
+// Draws the glow's squares of one class (post_glow_tile.vert), six vertices each.
+enum : uint32_t { kGlowAlpha = 0, kGlowLight = 1 };
+void FillTiles(Constants& c, const GlowPlan& plan, uint32_t what);
 
 // Lottes tone constants (CrtsTone with contrast 1, saturation 0) for the backends.
 void LottesTone(float thin, float mask, float out[4]);
