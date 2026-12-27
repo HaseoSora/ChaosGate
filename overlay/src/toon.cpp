@@ -35,20 +35,20 @@ constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
 constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
 constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
-constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), select(2 - i32((p >> 29u) & 1u), 3, i.pos.w == 1.0 && (p & 0x40C00000u) == 0u)));\n"
+constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), select(2 - i32((p >> 28u) & 2u) - i32((p & 0x2800000u) == 0x2000000u), 3, i.pos.w == 1.0 && (p & 0x40C00000u) == 0u)));\n"
                                           "if ((p & 0x10000000u) != 0u && a < 0.75) { discard; }";
 constexpr size_t kMaxText = 0x4000;
 
 // The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
 // angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
 // reads only when z > 0. z is -1 on an outline, else -4 minus the colour of the shadow.
-// The two lowest bits of the picture's alpha say scene (2), a sprite in the scene (1: glows, but its depth is no edge to
-// outline) or flat drawing over it (3, so that opaque stays 255); the present shader reads them. Blending reads this alpha
-// too, so it moves by the least that gives those bits.
+// The two lowest bits of the picture's alpha say scene (2), a lit model (1: outlines, but bright cloth is no light and does
+// not glow), a sprite in the scene (0: glows, but its depth is no edge to outline) or flat drawing over it (3, so that opaque
+// stays 255); the present shader reads them. Blending reads this alpha too, so it moves by the least that gives those bits.
 constexpr uint32_t kMarked = 1u << 25;
 // Set by Flat, unused by the client: nothing to see where alpha is 0, a sprite that writes depth, part of the scene.
 constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
-constexpr std::string_view kToon = R"(fn scene_mark(a: f32, m: i32) -> f32 { return f32(max((i32(a * 255.0 + 0.5) - m + 1) >> 2u, 0) * 4 + m) / 255.0; }
+constexpr std::string_view kToon = R"(fn scene_mark(a: f32, m: i32) -> f32 { return f32(clamp((i32(a * 255.0 + 0.5) - m + 1) >> 2u, 0, 63) * 4 + m) / 255.0; }
 fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
 let k = i.colour.r;
