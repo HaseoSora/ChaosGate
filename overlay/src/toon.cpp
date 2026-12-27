@@ -35,10 +35,14 @@ constexpr std::string_view kBegin = "@group(0) @binding(0) var tex: texture_2d<f
 constexpr std::string_view kLast = "o.depth = floor(i.pos.z * 4294967296.0) / 4294967296.0;";
 constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
-constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
+constexpr std::string_view kColourToon = "var vc = i.colour;\nif ((p & 0x2800000u) == 0x2000000u) { vc = toon(i, t.rgb); }";
 constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
-constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), select(2 - i32((p >> 28u) & 2u) - i32((p & 0x2800000u) == 0x2000000u), 3, i.pos.w == 1.0 && (p & 0x40C00000u) == 0u)));\n"
-                                          "if ((p & 0x10000000u) != 0u && a < 0.75) { discard; }";
+constexpr std::string_view kAlphaMarked = "(floor(clamp(a * 0.498046875 + 0.375 - i.mark * 0.25, 0.0, 63.0)) * 4.0 + i.mark) / 255.0);\n"
+                                          "if (((p & 0x10000000u) != 0u) & (a < 0.75)) { discard; }";
+constexpr std::string_view kInput = "@location(7) @interpolate(linear) screen_uv: vec2<f32>,";
+constexpr std::string_view kInputMark = "\n@location(8) @interpolate(flat) mark: f32,";
+constexpr std::string_view kCorner = "o.screen_uv = v.uv;";
+constexpr std::string_view kCornerMark = "\no.mark = scene_mark(v.params, v.clip.w);";
 constexpr size_t kMaxText = 0x4000;
 
 // The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
@@ -50,14 +54,13 @@ constexpr size_t kMaxText = 0x4000;
 constexpr uint32_t kMarked = 1u << 25;
 // Set by Flat, unused by the client: nothing to see where alpha is 0, a sprite that writes depth, part of the scene.
 constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
-constexpr std::string_view kToon = R"(fn scene_mark(a: f32, m: i32) -> f32 { return f32(clamp((i32(a * 255.0 + 0.5) - m + 1) >> 2u, 0, 63) * 4 + m) / 255.0; }
+constexpr std::string_view kToon = R"(fn scene_mark(p: u32, w: f32) -> f32 { return select(2.0 - f32((p >> 28u) & 2u) - f32((p & 0x2800000u) == 0x2000000u), 3.0, w == 1.0 && (p & 0x40C00000u) == 0u); }
 fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
 let k = i.colour.r;
 let e = abs(i.colour.g);
 let w = fwidth(k) + 0.005;
 let v = fwidth(e) + 0.01;
-if ((i.params & 0x2800000u) != 0x2000000u) { return i.colour; }
 let c = unpack4x8unorm(i.region);
 let s = i.pattern_blend;
 if (s.z == -1.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
@@ -118,14 +121,17 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
         return false;
     }
     std::string out = ink::Compact(source);
-    if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
-        Count(out, "25u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
+    if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "let p = i.params;") != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
+        Count(out, "25u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1 ||
+        Count(out, kInput) != 1 || Count(out, kCorner) != 1 || Count(out, "@location(8)") != 0 || Count(out, "mark") != 0) {
         why = "the shader changed";
         return false;
     }
     out.replace(out.find(kColour), kColour.size(), kColourToon);
     out.replace(out.find(kAlpha), kAlpha.size(), kAlphaMarked);
     out.insert(out.find(kFragment), kToon);
+    out.insert(out.find(kInput) + kInput.size(), kInputMark);
+    out.insert(out.find(kCorner) + kCorner.size(), kCornerMark);
     if (wide) {
         constexpr std::string_view pos = "o.pos = v.clip;";
         constexpr std::string_view fs = "fn fs(i: VOut) -> FOut {";
