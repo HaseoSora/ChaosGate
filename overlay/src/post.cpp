@@ -130,6 +130,8 @@ void BuildGlow(const FrameFacts& f)
         return;
     g_glow.w = ((uint32_t)g_glow.pw + 7) / 8;
     g_glow.h = ((uint32_t)g_glow.ph + 7) / 8;
+    g_glow.tilesW = (g_glow.w + 1) / 2;
+    g_glow.tilesH = (g_glow.h + 1) / 2;
     g_glow.srgb = f.srgb;
     g_glow.strength = strength;
     g_glow.active = true;
@@ -317,6 +319,12 @@ void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, f
     p.grid[3] = 1.0f / (float)height;
     p.look[0] = 14.0f * plan.strength;
     p.look[3] = plan.srgb ? 1.0f : 0.0f;
+}
+
+void FillTiles(Constants& p, const GlowPlan& plan, uint32_t what)
+{
+    p.grid[0] = (float)plan.tilesW;
+    p.grid[1] = what == kGlowLight ? 1.0f : 0.5f;
 }
 
 void BackendFailed(const char* why)
