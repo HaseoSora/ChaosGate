@@ -52,7 +52,6 @@ VkFormat g_backendFormat = VK_FORMAT_UNDEFINED;
 VkQueue g_backendQueue = VK_NULL_HANDLE;
 UINT g_toggleKey = VK_INSERT;
 ImFont* g_fonts[3] = {};
-unsigned g_loginDelayMs = 1500;
 std::string g_iniPath;
 std::string g_clientPath;
 std::string g_clientVersion;
@@ -65,20 +64,12 @@ std::atomic<bool> g_diagnostics{false};
 bool g_styleLinear = false;
 DWORD g_windowThread = 0;
 std::atomic<int> g_textInput{-1};
-std::atomic<bool> g_loginBoxLeft{false};
-bool g_autoLogin = false;
 bool g_viewports = false;
 VkFormat g_viewportFormat = VK_FORMAT_UNDEFINED;
 int g_viewportCount = 1;
 double g_nextViewportCheck = 0.0;
 bool g_rescueWindows = false;
-bool g_autoDone = false;
 uint64_t g_managedUs = 0;
-std::atomic<bool> g_userTyped{false};
-ULONGLONG g_textInputSince = 0;
-constexpr ULONGLONG kAutoLoginSettleMs = 1000;
-// The login box is there 2 to 3 s after the process starts. A login by hand, the way to the town and chat take longer than this.
-constexpr LONGLONG kLoginBoxMs = 15000;
 
 // Wine reports no IME, so winit never attaches or detaches one and Wine's ImmGetContext always returns a context.
 // There the client is told an IME exists and its calls are recorded, not passed on: -1 until it makes one, then 0 or 1.
@@ -153,25 +144,6 @@ void HookImeUnderWine()
         Log("text input: Wine%s, following the client's IME calls (%d+%d imports)", g_imeReal ? " with an IME" : "", assoc, metrics);
 }
 
-// Also true when the age is not known.
-bool PastLoginBox()
-{
-    FILETIME created, exited, kernel, user, now;
-    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
-        return true;
-    GetSystemTimeAsFileTime(&now);
-    const auto ms = [](const FILETIME& t) { return LONGLONG((ULONGLONG(t.dwHighDateTime) << 32 | t.dwLowDateTime) / 10000); };
-    const LONGLONG age = ms(now) - ms(created);
-    return age < 0 || age > kLoginBoxMs;
-}
-
-void StopAutoLogin(const char* why)
-{
-    if (g_autoLogin && !g_autoDone)
-        Log("auto login: skipped, %s", why);
-    g_autoDone = true;
-}
-
 // winit leaves IME detached from the window until the game asks for text input.
 void ProbeTextInput()
 {
@@ -185,40 +157,9 @@ void ProbeTextInput()
             ImmReleaseContext(g_hwnd, imc);
     }
     if (on != g_textInput) {
-        // The login box is the client's first text input; any later one is chat or a form.
-        const bool left = g_textInput == 1;
-        if (left)
-            g_loginBoxLeft = true;
         g_textInput = on;
-        g_textInputSince = GetTickCount64();
         Log("text input %s", on ? "on" : "off");
-        if (left)
-            StopAutoLogin("the login box closed");
-        // An overlay that starts late may first see chat.
-        else if (on && PastLoginBox())
-            StopAutoLogin("text input came on too long after the game started");
     }
-}
-
-// The client opens on the login box with text input on; it turns off once logged in.
-void MaybeAutoLogin()
-{
-    if (!g_autoLogin || g_autoDone || g_textInput != 1)
-        return;
-    if (g_userTyped) {
-        g_autoDone = true;
-        Log("auto login: skipped, keys were pressed at the login box");
-        return;
-    }
-    if (!login::Available()) {
-        g_autoDone = true;
-        return;
-    }
-    if (GetTickCount64() - g_textInputSince < kAutoLoginSettleMs || GetForegroundWindow() != g_hwnd)
-        return;
-    g_autoDone = true;
-    Log("auto login: login box ready");
-    login::Start(g_hwnd, g_loginDelayMs, g_toggleKey);
 }
 
 ImFont* AddFont(ImGuiIO& io, const char* file, float size)
@@ -317,13 +258,6 @@ void ReadConfig()
     unsigned long key = wcstoul(buf, nullptr, 0);
     if (key > 0 && key < 256)
         g_toggleKey = (UINT)key;
-    GetPrivateProfileStringW(L"overlay", L"login_delay_ms", L"1500", buf, 32, ini.c_str());
-    unsigned long delay = wcstoul(buf, nullptr, 0);
-    if (delay >= 200 && delay <= 10000)
-        g_loginDelayMs = (unsigned)delay;
-    wchar_t autoLogin[8] = L"";
-    GetEnvironmentVariableW(L"CHAOSGATE_AUTO_LOGIN", autoLogin, 8);
-    g_autoLogin = autoLogin[0] == L'1';
     g_viewports = GetPrivateProfileIntW(L"overlay", L"multi_viewport", 0, ini.c_str()) == 1;
 }
 
@@ -481,8 +415,6 @@ LRESULT CALLBACK HookWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     const bool keyDownForwarded = g_keyDownForwarded;
     if (keyDown || deadChar)
         g_keyDownForwarded = false;
-    if (m == WM_KEYDOWN && w != g_toggleKey)
-        g_userTyped = true;
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && w == g_toggleKey) {
         if (!(l & (1LL << 30))) {
             g_visible = !g_visible;
@@ -572,6 +504,10 @@ void CreateContextOnce()
         g_fonts[2] = AddMonoStandIn(io, 15.0f);
     g_context = true;
     host::Start();
+    wchar_t autoLogin[8] = L"";
+    GetEnvironmentVariableW(L"CHAOSGATE_AUTO_LOGIN", autoLogin, 8);
+    if (autoLogin[0] == L'1')
+        login::Arm();
     Log("ImGui %s context created; toggle key 0x%02X; outside windows %s; client %s %s", IMGUI_VERSION, g_toggleKey, g_viewports ? "on" : "off", g_clientPath.c_str(),
         g_clientVersion.c_str());
 }
@@ -1019,7 +955,6 @@ void RunFrame(HWND hwnd, const FrameInfo& info, Ops& ops, const Submit& submit)
         MatchStyle(ops.Linear());
         ops.BeforeBuild();
         ProbeTextInput();
-        MaybeAutoLogin();
         ImGuiIO& vio = ImGui::GetIO();
         // ChaosGate's settings write multi_viewport; picked up within a second.
         if (ImGui::GetTime() >= g_nextViewportCheck) {
@@ -1230,7 +1165,6 @@ void SetDiagnosticsOpen(bool open) { g_diagnostics = open; }
 bool StyleLinear() { return g_styleLinear; }
 ImFont* Font(int index) { return index >= 0 && index < 3 && g_fonts[index] ? g_fonts[index] : g_fonts[0]; }
 int TextInput() { return g_textInput; }
-bool AtLoginBox() { return g_textInput == 1 && !g_loginBoxLeft; }
 unsigned ToggleKey() { return g_toggleKey; }
 void SetToggleKey(unsigned vk)
 {

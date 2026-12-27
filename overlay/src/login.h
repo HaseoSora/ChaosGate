@@ -1,14 +1,10 @@
 #pragma once
-#include "vkcommon.h"
 
 namespace cg::login {
 
 // The launcher stores the login in %CHAOSGATE_HOME%\login.dat, DPAPI-protected for the current Windows user.
-// False once a login has been typed in this process, or while the saved name ends in _C.
-bool Available();
-
-// Types the saved username, Enter, waits delayMs, then the password and Enter, into hwnd while it stays in front.
-// The caller makes sure it is the login box. Stops when text input goes off.
-bool Start(HWND hwnd, unsigned delayMs, UINT hotkey);
+// Fills the game's login box and sends it as soon as the box takes text, once per game start. All of it happens within one
+// step of the game and through the game's own functions, so no key, click or controller button can get in between.
+void Arm();
 
 } // namespace cg::login

@@ -88,8 +88,6 @@ unsigned ToggleKey();
 void SetToggleKey(unsigned vk);
 // IME attached to the game window: 1 = a text field or chat has it, 0 = not, -1 = unknown.
 int TextInput();
-// Text input is on and has not gone off since it first came on. Any thread.
-bool AtLoginBox();
 
 // Implemented by the layer.
 PFN_vkVoidFunction BackendLoader(const char* name, void* user);
