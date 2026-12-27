@@ -19,8 +19,18 @@ struct Spot {
 // False while the camera is not proven.
 bool Find(const float* clip, Spot& spot);
 
+// The client's fixed projection at 0x143959300: 45 degrees, view depth in w. It is centred on 2048, and every draw then
+// takes 1792 and 1824 off, so the middle of the 512x448 picture is at 256 and 224.
+constexpr float kX = 618.0386719f, kY = 721.0451050f, kMiddleX = 2048.0f - 1792.0f, kMiddleY = 2048.0f - 1824.0f;
+
 // Screen coordinates, 4 floats, back to where the camera sees the point; distances there are those of the world.
-void Unproject(const float* screen, float* seen);
+template <typename Float>
+void Unproject(const Float* screen, Float* seen)
+{
+    seen[0] = (screen[0] - kMiddleX * screen[3]) * (1.0f / kX);
+    seen[1] = (screen[1] - kMiddleY * screen[3]) * (1.0f / kY);
+    seen[2] = screen[3];
+}
 
 constexpr int kFromModels = 100;
 struct State {
