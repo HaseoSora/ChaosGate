@@ -12,6 +12,7 @@
 #include "ink.h"
 #include "log.h"
 #include "post_preset.h"
+#include "toon.h"
 #include "ultrawide.h"
 
 namespace cg::post {
@@ -130,6 +131,8 @@ void BuildGlow(const FrameFacts& f)
         return;
     g_glow.w = ((uint32_t)g_glow.pw + 7) / 8;
     g_glow.h = ((uint32_t)g_glow.ph + 7) / 8;
+    g_glow.tilesW = (g_glow.w + 1) / 2;
+    g_glow.tilesH = (g_glow.h + 1) / 2;
     g_glow.srgb = f.srgb;
     g_glow.strength = strength;
     g_glow.active = true;
@@ -301,7 +304,7 @@ void Fill(Constants& p, const Plan& plan, uint32_t width, uint32_t height)
     p.warp[1] = 0.75f * q.curvature;
 }
 
-void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, float dx, float dy)
+void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, float window, float dx, float dy)
 {
     p = {};
     p.picture[0] = plan.px;
@@ -316,7 +319,14 @@ void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, f
     p.grid[2] = 1.0f / (float)width;
     p.grid[3] = 1.0f / (float)height;
     p.look[0] = 14.0f * plan.strength;
+    p.look[1] = window;
     p.look[3] = plan.srgb ? 1.0f : 0.0f;
+}
+
+void FillTiles(Constants& p, const GlowPlan& plan, uint32_t what)
+{
+    p.grid[0] = (float)plan.tilesW;
+    p.grid[1] = what == kGlowLight ? 1.0f : 0.5f;
 }
 
 void BackendFailed(const char* why)
@@ -398,5 +408,6 @@ extern "C" __declspec(dllexport) int CgGlow(int percent)
     if (!cg::ink::Marks())
         return 0;
     cg::post::SetGlow((float)percent / 100.0f);
+    cg::toon::Glowing(percent > 0);
     return 1;
 }

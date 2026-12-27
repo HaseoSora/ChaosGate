@@ -49,15 +49,17 @@ return vec4<f32>(s.rgb + d.rgb, f32((m.x & 252u) | select(3u, m.y & 3u, keep)) /
 // The two samples of a pair must be the same whole number of texels away, or the slope of the floor shows up.
 // Lines come after the spells, so they fade where a fire is burnt out to white.
 // crt.w: bits 0-6 strength in percent, 7-11 width in quarter pixels, 12-16 threshold, 17-21 distance fade (31 = none), 22 the glow is on.
-// The two lowest bits of alpha are scene_mark's (toon.cpp): only 2 gets lines. While the glow (post.h) is on, mark hands on
-// 0 for the HUD and 1 for the rest in the frame's alpha, which the glow sets back to 1.
+// The two lowest bits of alpha are scene_mark's (toon.cpp): 1 and 2 get lines. While the glow (post.h) is on, mark hands on
+// 0 for the HUD, 2/3 for what does not glow itself and 254/255 for the rest in the frame's alpha. The client draws its own
+// windows (Options) after this shader, which makes alpha 1 there. The glow puts 0 and 2/3 back to 1.
 constexpr std::string_view kInk = R"(fn scene_at(p: vec2<i32>) -> vec4<f32> {
 let c = textureLoad(src, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(src)) - vec2<i32>(1)), 0);
 return vec4<f32>(c.rgb, f32(u32(c.a * 255.0 + 0.5) & 3u));
 }
 fn mark(position: vec2<f32>) -> f32 {
 if (effects.crt.w < 4194304.0) { return 1.0; }
-return select(1.0, 0.0, scene_at(vec2<i32>((display_uv(position) - crtc.offset.xy) * vec2<f32>(textureDimensions(src)))).a == 3.0);
+let m = scene_at(vec2<i32>((display_uv(position) - crtc.offset.xy) * vec2<f32>(textureDimensions(src)))).a;
+return select(select(0.9961, 0.6667, m == 1.0), 0.0, m == 3.0);
 }
 fn ink_z(p: vec2<i32>) -> f32 {
 let hi = vec2<i32>(textureDimensions(scene_depth)) - vec2<i32>(1);
@@ -70,7 +72,7 @@ let dims = vec2<f32>(textureDimensions(scene_depth));
 let p = vec2<i32>(floor((uv - crtc.offset.xy) * dims));
 let z = ink_z(p);
 let c = scene_at(vec2<i32>((uv - crtc.offset.xy) * vec2<f32>(textureDimensions(src))));
-if (z <= 0.0 || c.a != 2.0) { return 1.0; }
+if (z <= 0.0 || c.a == 0.0 || c.a == 3.0) { return 1.0; }
 let reach = f32((v >> 7u) & 31u) * 0.25 * dims / crtc.viewport.zw;
 let low = 0.01 * f32(((v >> 12u) & 31u) + 1u);
 let dirs = array<vec2<i32>, 4>(vec2<i32>(1, 0), vec2<i32>(0, 1), vec2<i32>(1, 1), vec2<i32>(1, -1));

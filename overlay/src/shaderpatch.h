@@ -34,7 +34,7 @@ struct DxPatch {
 
 uint64_t Fnv1a(const void* data, size_t size);
 
-// Fixed after the first call.
+// Settled once toon::Install has run.
 bool VkWanted();
 bool DxWanted();
 

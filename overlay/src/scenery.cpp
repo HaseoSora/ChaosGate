@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "area.h"
+#include "four.h"
 #include "inklog.h"
 #include "log.h"
 #include "place.h"
@@ -30,11 +31,12 @@ constexpr Sun kSuns[] = {
 
 // Everything that does not depend on the vertex, by its brightest channel or by the cosine to the sun.
 struct Table {
-    float lift[256], painted[256], facing[256];
-    float indoors[256], raise[256];
+    float dark[256][2], facing[256];  // how much to lift, how lit it is painted
+    float room[256][2];               // how lit it is, how much to raise
     float cold[3], warm[3], coldIndoors[3], warmIndoors[3], direction, glow, own, rich, flames;
     // Fields, by the cosine to the sun: what the light changes by, how lit it is, and what turns a colour into its paint.
-    float relit[256][3], sunny[256], paint[256], coldField[3], warmField[3];
+    alignas(16) float relit[256][4];  // the last is how lit it is
+    float paint[256], coldField[3], warmField[3];
     bool area;
 };
 
@@ -47,8 +49,10 @@ Style g_style{};
 // Pieces the game adds itself take the light of the map they stand in.
 std::atomic<uint8_t> g_sun{kNoSun};
 
-// Until when every part is made again, in milliseconds.
-std::atomic<uint64_t> g_redo{0};
+// Until when every part is made again: in milliseconds, and in frames for a slow PC.
+std::atomic<uint64_t> g_redo{0}, g_redoFrame{0};
+
+uint64_t Frame() { return stats.presents.load(std::memory_order_relaxed); }
 
 double Seconds()
 {
@@ -111,13 +115,17 @@ std::atomic<uint64_t> g_entering{0};
 constexpr size_t kPieces = std::size(kSuns);
 constexpr uint32_t kFew = 8, kMemory = 12;
 std::atomic<uint32_t> g_seen[kPieces], g_points[kPieces];
-std::atomic<uint64_t> g_drawn[kPieces];
+std::atomic<uint64_t> g_drawn[kPieces], g_frame[kPieces];
 std::atomic<uint32_t> g_look{1}, g_since{1};
-// When the area's light last changed, 0 once handled. Every part is redrawn within kView of it.
-std::atomic<uint64_t> g_relit{0};
+// When the area's light last changed, the first whole frame under it, 0 once handled, and the first frame from then on that
+// drew any of the map. The votes count after kView, and never before that frame is done.
+std::atomic<uint64_t> g_relitAt{0}, g_relit{0}, g_shown{0};
 constexpr uint64_t kQuarter = 250, kView = 100;
+// When the votes are counted next.
+std::atomic<uint64_t> g_due{0};
 
-void Judge(uint64_t now)
+// relit: the new light every piece has voted under, else 0.
+void Judge(uint64_t now, uint64_t relit)
 {
     static int before = -1;
     const uint32_t look = g_look.load(std::memory_order_relaxed);
@@ -128,14 +136,14 @@ void Judge(uint64_t now)
             here++;
             same += kSuns[i].from == current;
         }
-    uint64_t relit = g_relit.load(std::memory_order_relaxed);
-    const bool light = relit && now >= relit + kView && g_relit.compare_exchange_strong(relit, 0);
-    // New light, or many pieces and none of the current map: maybe a new area.
-    const uint64_t from = light ? relit + 1 : here >= kFew && !same ? now - kQuarter + 1 : 0;
+    uint64_t handled = relit;
+    const bool light = relit && g_relit.compare_exchange_strong(handled, 0);
+    // Many pieces and none of the current map: maybe a new area.
+    const uint64_t from = here >= kFew && !same ? now - kQuarter + 1 : 0;
     const uint32_t since = g_since.load(std::memory_order_relaxed);
     uint64_t votes[kField + 1] = {};
     for (size_t i = 0; i < kPieces; i++) {
-        if (g_drawn[i].load(std::memory_order_relaxed) < from)
+        if (light ? g_frame[i].load(std::memory_order_relaxed) < relit : g_drawn[i].load(std::memory_order_relaxed) < from)
             g_seen[i] = 0;
         const uint32_t seen = g_seen[i].load(std::memory_order_relaxed);
         // Dungeon props are common in towns, town pieces are rare in dungeons.
@@ -154,7 +162,6 @@ void Judge(uint64_t now)
 // Maps borrow props from other maps, so the pieces vote by size and one sun lights the whole map.
 void Vote(size_t piece, size_t count)
 {
-    static std::atomic<uint64_t> next{0};
     const uint64_t now = GetTickCount64();
     if (const uint64_t entered = g_entering.load(std::memory_order_relaxed)) {
         if (kSuns[piece].from != kField && now - entered < 20000)
@@ -165,10 +172,40 @@ void Vote(size_t piece, size_t count)
     g_points[piece].store(uint32_t(count), std::memory_order_relaxed);
     g_seen[piece].store(g_look.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_drawn[piece].store(now, std::memory_order_relaxed);
-    uint64_t due = next.load(std::memory_order_relaxed);
-    const uint64_t relit = g_relit.load(std::memory_order_relaxed);
-    if ((now >= due || (relit && now >= relit + kView)) && next.compare_exchange_strong(due, now + kQuarter))
-        Judge(now);
+    const uint64_t frame = Frame(), relit = g_relit.load(std::memory_order_relaxed);
+    g_frame[piece].store(frame, std::memory_order_relaxed);
+    uint64_t whole = 0;
+    if (relit && frame >= relit) {
+        uint64_t shown = g_shown.load(std::memory_order_relaxed);
+        if (shown < relit && g_shown.compare_exchange_strong(shown, frame))
+            shown = frame;
+        whole = frame > shown && now >= g_relitAt.load(std::memory_order_relaxed) + kView ? relit : 0;
+    }
+    uint64_t due = g_due.load(std::memory_order_relaxed);
+    if ((now >= due || whole) && g_due.compare_exchange_strong(due, now + kQuarter))
+        Judge(now, whole);
+}
+
+// A map that appears long after its light changed has to be drawn twice before its votes count.
+bool Waiting()
+{
+    const uint64_t relit = g_relit.load(std::memory_order_relaxed), shown = g_shown.load(std::memory_order_relaxed);
+    return relit && shown >= relit && Frame() <= shown + 10;
+}
+
+// Looking a piece up reads all over its memory, so it votes eight times a second. A new light only counts votes after it.
+bool Voted(const uint8_t* normals, uint64_t now)
+{
+    if (g_relit.load(std::memory_order_relaxed) || now >= g_due.load(std::memory_order_relaxed))
+        return false;
+    static std::atomic<uint64_t> table[1024];
+    const uint64_t piece = (uint64_t(normals) >> 3) * 0x9E3779B97F4A7C15, turn = (now >> 7) + g_entering.load(std::memory_order_relaxed);
+    std::atomic<uint64_t>& last = table[piece >> 54];
+    const uint64_t key = (piece ^ turn * 0xFF51AFD7ED558CCD) | 1;
+    if (last.load(std::memory_order_relaxed) == key)
+        return true;
+    last.store(key, std::memory_order_relaxed);
+    return false;
 }
 
 float Smooth(float from, float to, float v)
@@ -230,7 +267,7 @@ void FillField(const Style& style, const area::Light& light, const float* cold, 
             most = std::max(most, full);
             t.relit[i][c] = (A[c] + ground * S[c]) / std::max(A[c] * lift + ground * S[c], 0.02f) * (A[c] * lift + now * S[c]) / std::max(full, 0.02f);
         }
-        t.sunny[i] = std::min(now / ground, 1.0f);
+        t.relit[i][3] = std::min(now / ground, 1.0f);
         t.paint[i] = 256.0f / 255.0f / std::max(most, 0.05f);
     }
 }
@@ -244,13 +281,13 @@ void Fill(const Style& style, const area::Light* light, Table& t)
                 warm = std::clamp(style.warm, 0.0f, 1.0f);
     for (int i = 0; i < 256; i++) {
         const float light = float(i) / 128.0f, side = float(i) / 127.5f - 1.0f;
-        t.indoors[i] = Smooth(0.1f, 0.95f, light);
+        const float lit = t.room[i][0] = Smooth(0.1f, 0.95f, light);
         const float up = std::clamp(light, 0.02f, 1.0f);
-        t.lift[i] = 1.0f + (std::min(std::pow(up, -lift), 3.0f) - 1.0f) * (1.0f - t.indoors[i]);
+        t.dark[i][0] = 1.0f + (std::min(std::pow(up, -lift), 3.0f) - 1.0f) * (1.0f - lit);
         // A room's light is painted: its bright places gain, the dark ones hardly.
-        t.raise[i] = (1.0f + (std::pow(up, -lift * 0.27f) - 1.0f) * (1.0f - t.indoors[i])) *
-                     (1.0f + warm * (0.40f * Smooth(0.55f, 1.0f, light) - 0.20f));
-        t.painted[i] = Smooth(0.35f, 0.9f, light);
+        t.room[i][1] = (1.0f + (std::pow(up, -lift * 0.27f) - 1.0f) * (1.0f - lit)) *
+                       (1.0f + warm * (0.40f * Smooth(0.55f, 1.0f, light) - 0.20f));
+        t.dark[i][1] = Smooth(0.35f, 0.9f, light);
         t.facing[i] = Smooth(-0.02f, 0.30f, side);
     }
     float cold[3], sunlit[3], room[3];
@@ -297,48 +334,75 @@ struct Rays {
     float level;  // the cosine of flat ground, a little less
 };
 
+using four::F;
+using four::I;
+
+F Smooth(float from, float to, F v)
+{
+    const F t = four::Clamp((v - from) / (to - from), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+F Top(const F* k) { return four::Max(four::Max(k[0], k[1]), k[2]); }
+
+// How much a colour is one of its own.
+F Own(const F* k, F top) { return Smooth(0.10f, 0.45f, (top - four::Min(four::Min(k[0], k[1]), k[2])) / four::Max(top, 1.0f)); }
+
+// A piece without surface directions has no turned points.
+struct Turn {
+    F side;
+    I turned;
+};
+Turn Facing(const float* normals, const float* dir)
+{
+    F x, y, z;
+    four::Columns(normals, x, y, z);
+    return {x * dir[0] + y * dir[1] + z * dir[2], x * x + y * y + z * z >= 0.25f};
+}
+
 // Coloured paint is the glow of a torch or a crystal: it keeps its hue and gains the most. Plain stone stays plain.
 void ShadeRoom(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
 {
     const float side = r.sun ? 0.16f * t.direction : 0.0f;
-    for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
-        const float top = std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f);
-        const float low = std::min({colour[0], colour[1], colour[2]});
-        const int light = int(top);
-        const float hue = Smooth(0.10f, 0.45f, (top - low) / std::max(top, 1.0f)), lit = t.indoors[light];
-        float up = t.raise[light] * (1.0f + t.own * hue);
-        // A piece without surface directions takes none.
-        if (normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2] >= 0.25f)
-            up *= 1.0f + side * std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
-        const float grey = 0.30f * colour[0] + 0.59f * colour[1] + 0.11f * colour[2], rich = 1.0f + t.rich * hue;
-        float k[3];
+    four::Points(normals, colour, count, [&](const float* normal, float* out) {
+        F k[3], alpha, lit, up;
+        four::Columns(out, k[0], k[1], k[2], alpha);
+        const F top = four::Clamp(Top(k), 0.0f, 255.0f), hue = Own(k, top);
+        four::Pairs(t.room, four::Whole(top), lit, up);
+        up *= 1.0f + t.own * hue;
+        const Turn turn = Facing(normal, r.dir);
+        up *= turn.turned ? 1.0f + side * four::Clamp(turn.side, -1.0f, 1.0f) : F(1.0f);
+        const F grey = 0.30f * k[0] + 0.59f * k[1] + 0.11f * k[2], rich = 1.0f + t.rich * hue;
         for (int c = 0; c < 3; c++) {
-            const float tint = t.coldIndoors[c] + (t.warmIndoors[c] - t.coldIndoors[c]) * lit;
-            k[c] = std::max(grey + (colour[c] - grey) * rich, 0.0f) * up * (1.0f + (tint - 1.0f) * (1.0f - hue));
+            const F tint = t.coldIndoors[c] + (t.warmIndoors[c] - t.coldIndoors[c]) * lit;
+            k[c] = four::Max(grey + (k[c] - grey) * rich, 0.0f) * up * (1.0f + (tint - 1.0f) * (1.0f - hue));
         }
-        const float most = std::max({k[0], k[1], k[2], 255.0f});
-        for (int c = 0; c < 3; c++)
-            colour[c] = k[c] * (255.0f / most);
-    }
+        const F scale = 255.0f / four::Max(Top(k), 255.0f);
+        four::Store(out, k[0] * scale, k[1] * scale, k[2] * scale, alpha);
+    });
 }
 
 void ShadeField(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
 {
     // A piece without surface directions was not lit by the client.
     const int flat = int(std::clamp(r.dir[2], 0.3f, 1.0f) * 255.0f);
-    for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
-        const bool turned = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2] >= 0.25f;
-        const float s = normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2];
-        const int facing = turned ? int(std::clamp(s, 0.0f, 1.0f) * 255.0f) : flat;
-        const int paint = int(std::clamp(std::max({colour[0], colour[1], colour[2]}) * t.paint[facing], 0.0f, 128.0f));
-        const float lit = t.painted[paint] * t.sunny[facing], up = t.lift[paint];
-        float k[3];
+    four::Points(normals, colour, count, [&](const float* normal, float* out) {
+        F k[3], alpha, relit[3], sunny, up, lit;
+        four::Columns(out, k[0], k[1], k[2], alpha);
+        const Turn turn = Facing(normal, r.dir);
+        const I facing = turn.turned ? four::Whole(four::Clamp(turn.side, 0.0f, 1.0f) * 255.0f) : I(flat);
+        __m128 row[4];
+        for (int i = 0; i < 4; i++)
+            row[i] = _mm_load_ps(t.relit[facing[i]]);
+        _MM_TRANSPOSE4_PS(row[0], row[1], row[2], row[3]);
+        relit[0] = row[0], relit[1] = row[1], relit[2] = row[2], sunny = row[3];
+        four::Pairs(t.dark, four::Whole(four::Clamp(Top(k) * four::Values(t.paint, facing), 0.0f, 128.0f)), up, lit);
+        lit *= sunny;
         for (int c = 0; c < 3; c++)
-            k[c] = std::max(colour[c], 0.0f) * t.relit[facing][c] * up * (t.coldField[c] + (t.warmField[c] - t.coldField[c]) * lit);
-        const float most = std::max({k[0], k[1], k[2], 255.0f});
-        for (int c = 0; c < 3; c++)
-            colour[c] = k[c] * (255.0f / most);
-    }
+            k[c] = four::Max(k[c], 0.0f) * relit[c] * up * (t.coldField[c] + (t.warmField[c] - t.coldField[c]) * lit);
+        const F scale = 255.0f / four::Max(Top(k), 255.0f);
+        four::Store(out, k[0] * scale, k[1] * scale, k[2] * scale, alpha);
+    });
 }
 
 void Shade(const Table& t, const Rays& r, const float* normals, float* colour, size_t count)
@@ -349,40 +413,60 @@ void Shade(const Table& t, const Rays& r, const float* normals, float* colour, s
         return ShadeField(t, r, normals, colour, count);
     // Flat ground is the middle: brightening it would burn out snow and sand.
     const float more = 0.16f * t.direction / (1.0f - r.level), less = 0.50f * t.direction / (1.0f + r.level);
-    for (size_t i = 0; i < count; i++, colour += 4, normals += 3) {
-        const float top = std::clamp(std::max({colour[0], colour[1], colour[2]}), 0.0f, 255.0f);
-        const int light = int(top);
+    four::Points(normals, colour, count, [&](const float* normal, float* out) {
+        F k[3], alpha, up, lit;
+        four::Columns(out, k[0], k[1], k[2], alpha);
+        const F top = four::Clamp(Top(k), 0.0f, 255.0f);
         // Paint with a colour of its own is the glow of a lamp and keeps it.
-        const float plain = 1.0f - 0.85f * Smooth(0.10f, 0.45f, (top - std::min({colour[0], colour[1], colour[2]})) / std::max(top, 1.0f));
-        const float n = normals[0] * normals[0] + normals[1] * normals[1] + normals[2] * normals[2];
-        const float s = std::clamp(normals[0] * r.dir[0] + normals[1] * r.dir[1] + normals[2] * r.dir[2], -1.0f, 1.0f);
-        const bool turned = n >= 0.25f;
+        const F plain = 1.0f - 0.85f * Own(k, top);
+        four::Pairs(t.dark, four::Whole(top), up, lit);
+        const Turn turn = Facing(normal, r.dir);
+        const F side = four::Clamp(turn.side, -1.0f, 1.0f);
         // A piece without surface directions counts as facing the sun.
-        const float facing = turned ? t.facing[int((s + 1.0f) * 127.5f)] : 1.0f;
-        const float lit = t.painted[light] * (1.0f - t.direction * (1.0f - facing));
-        float up = t.lift[light];
-        if (turned)
-            up *= 1.0f + (s - r.level) * (s > r.level ? more : less);
+        const F facing = turn.turned ? four::Values(t.facing, four::Whole((side + 1.0f) * 127.5f)) : F(1.0f);
+        lit *= 1.0f - t.direction * (1.0f - facing);
+        up *= turn.turned ? 1.0f + (side - r.level) * (side > r.level ? F(more) : F(less)) : F(1.0f);
         up *= 1.0f + t.glow * (1.0f - lit);
         for (int c = 0; c < 3; c++)
-            colour[c] = std::min(colour[c] * up * (1.0f + (t.cold[c] + (t.warm[c] - t.cold[c]) * lit - 1.0f) * plain), 255.0f);
-    }
+            k[c] = four::Min(k[c] * up * (1.0f + (t.cold[c] + (t.warm[c] - t.cold[c]) * lit - 1.0f) * plain), 255.0f);
+        four::Store(out, k[0], k[1], k[2], alpha);
+    });
 }
 
 // Adds the light of flames and spells, full up to nearest and falling evenly to nothing at their range, as on characters. Works where the camera sees things:
 // distances are the same there, and the converter has the positions on screen already. Returns how many reached the part.
 int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, const float* normals, const float* screen, float* colour, size_t count, float* ball)
 {
-    thread_local std::vector<float> seen;
-    seen.resize(count * 3);
-    float low[3] = {1e9f, 1e9f, 1e9f}, high[3] = {-1e9f, -1e9f, -1e9f}, axes[9];
-    for (size_t i = 0; i < count; i++) {
-        float* p = &seen[i * 3];
-        place::Unproject(screen + i * 4, p);
-        for (int c = 0; c < 3; c++) {
-            low[c] = std::min(low[c], p[c]);
-            high[c] = std::max(high[c], p[c]);
+    // Four points at a time in columns; the last few are filled up with the last one, which changes no bound.
+    struct Seen {
+        F at[3];
+    };
+    thread_local std::vector<Seen> room;
+    const size_t fours = (count + 3) / 4;
+    if (room.size() < fours)
+        room.resize(fours);
+    Seen* const seen = room.data();
+    F lows[3] = {F(1e9f), F(1e9f), F(1e9f)}, highs[3] = {F(-1e9f), F(-1e9f), F(-1e9f)};
+    for (size_t f = 0; f < fours; f++) {
+        float last[16];
+        const float* from = screen + f * 16;
+        if (f * 4 + 4 > count) {
+            for (size_t i = 0; i < 4; i++)
+                std::memcpy(last + i * 4, screen + std::min(f * 4 + i, count - 1) * 4, 16);
+            from = last;
         }
+        F s[4];
+        four::Columns(from, s[0], s[1], s[2], s[3]);
+        place::Unproject(s, seen[f].at);
+        for (int c = 0; c < 3; c++) {
+            lows[c] = four::Min(seen[f].at[c], lows[c]);
+            highs[c] = four::Max(seen[f].at[c], highs[c]);
+        }
+    }
+    float low[3], high[3], axes[9];
+    for (int c = 0; c < 3; c++) {
+        low[c] = std::min({lows[c][0], lows[c][1], lows[c][2], lows[c][3]});
+        high[c] = std::max({highs[c][0], highs[c][1], highs[c][2], highs[c][3]});
     }
     for (int a = 0; a < 3; a++) {
         const float* axis = spot.seen + a * 3;
@@ -407,41 +491,77 @@ int Burn(const area::Lamps& lamps, float strength, const place::Spot& spot, cons
             const float out = std::max({low[c] - at[c], at[c] - high[c], 0.0f});
             away += out * out;
         }
-        const float range = lamp.range, wide = range * range;
+        const float range = lamp.range, wide = range * range, soft = std::max(range - lamp.nearest, 1.0f);
         if (!(away < wide))
             continue;
         reached++;
-        for (size_t i = 0; i < count; i++) {
-            const float *p = &seen[i * 3], *n = normals + i * 3;
-            const float d[3] = {at[0] - p[0], at[1] - p[1], at[2] - p[2]};
-            const float square = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-            if (!(square < wide))
-                continue;
-            const float length = std::max(std::sqrt(square), 1.0f), fade = std::min((range - length) / std::max(range - lamp.nearest, 1.0f), 1.0f);
-            const float along = n[0] * (d[0] * axes[0] + d[1] * axes[1] + d[2] * axes[2]) + n[1] * (d[0] * axes[3] + d[1] * axes[4] + d[2] * axes[5]) +
-                                n[2] * (d[0] * axes[6] + d[1] * axes[7] + d[2] * axes[8]);
+        const Seen* point = seen;
+        four::Points(normals, colour, count, [&](const float* normal, float* out) {
+            const F* p = (point++)->at;
+            const F d[3] = {at[0] - p[0], at[1] - p[1], at[2] - p[2]};
+            const F square = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            I lit = square < wide;
+            if (!_mm_movemask_ps((__m128)lit))
+                return;
+            F n[3], k[3], alpha;
+            four::Columns(normal, n[0], n[1], n[2]);
+            const F length = four::Max(_mm_sqrt_ps(square), F(1.0f)), fade = four::Min((range - length) / soft, F(1.0f));
+            const F along = n[0] * (d[0] * axes[0] + d[1] * axes[1] + d[2] * axes[2]) + n[1] * (d[0] * axes[3] + d[1] * axes[4] + d[2] * axes[5]) +
+                            n[2] * (d[0] * axes[6] + d[1] * axes[7] + d[2] * axes[8]);
             // A little past the edge, or a flame in a wall's plane would not reach it.
-            const float facing = (along / length + 0.2f) / 1.2f;
-            if (!(facing > 0.0f))
-                continue;
+            const F facing = (along / length + 0.2f) / 1.2f;
+            lit &= facing > 0.0f;
+            if (!_mm_movemask_ps((__m128)lit))
+                return;
+            four::Columns(out, k[0], k[1], k[2], alpha);
             // The void around rooms is painted black and stays so.
-            const float painted = std::min(std::max({colour[i * 4], colour[i * 4 + 1], colour[i * 4 + 2]}) / 16.0f, 1.0f);
-            const float add = 230.0f * strength * fade * std::min(facing, 1.0f) * painted;
-            float* k = colour + i * 4;
+            const F painted = four::Min(Top(k) / 16.0f, F(1.0f));
+            const F add = (F)((I)(230.0f * strength * fade * four::Min(facing, F(1.0f)) * painted) & lit);
             for (int c = 0; c < 3; c++)
                 k[c] += add * lamp.colour[c];
             // Dimmed as a whole, or a flame turns yellow where it is brightest.
-            const float most = std::max({k[0], k[1], k[2]});
-            for (int c = 0; most > 255.0f && c < 3; c++)
-                k[c] *= 255.0f / most;
-        }
+            const F most = Top(k), dim = (lit & (most > 255.0f)) ? 255.0f / most : F(1.0f);
+            four::Store(out, k[0] * dim, k[1] * dim, k[2] * dim, alpha);
+        });
     }
     return reached;
 }
 
-// One line a minute, with the commonest params to tell scenery from effects.
+// What the area gives every part, read once a moment by each thread.
+struct Moment {
+    int64_t read;
+    bool lit, burns;
+    int from;  // the main light's direction in degrees, for the logs
+    area::Light main;
+    area::Lamps flames;
+};
+const Moment& Now(const LARGE_INTEGER& now, bool flames)
+{
+    static const int64_t second = [] {
+        LARGE_INTEGER hz;
+        QueryPerformanceFrequency(&hz);
+        return hz.QuadPart;
+    }();
+    thread_local Moment m{INT64_MIN / 2, false, false, 0, {}, {}};
+    if (now.QuadPart - m.read > second / 1000 || (flames && !m.burns)) {
+        m.lit = area::Main(m.main);
+        m.from = (int(std::lround(std::atan2(m.main.dir[1], m.main.dir[0]) * 57.29578f)) + 360) % 360;
+        m.burns = flames;
+        m.flames = flames ? area::Flames(double(now.QuadPart) / double(second)) : area::Lamps{};
+        m.read = now.QuadPart;
+    }
+    return m;
+}
+
+// One line a minute, with the commonest params of every 32nd part to tell scenery from effects.
 void Report(size_t count, uint32_t params, int sun, uint64_t ticks)
 {
+    thread_local uint64_t mine[3] = {};
+    mine[0]++;
+    mine[1] += count;
+    mine[2] += ticks;
+    if (mine[0] < 32)
+        return;
     static std::mutex lock;
     static uint64_t next, parts, vertices, spent;
     static struct {
@@ -451,9 +571,10 @@ void Report(size_t count, uint32_t params, int sun, uint64_t ticks)
     const std::unique_lock held(lock, std::try_to_lock);
     if (!held)
         return;
-    parts++;
-    vertices += count;
-    spent += ticks;
+    parts += mine[0];
+    vertices += mine[1];
+    spent += mine[2];
+    std::memset(mine, 0, sizeof mine);
     for (auto& k : kinds) {
         if (k.parts && k.params != params)
             continue;
@@ -543,14 +664,14 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
             Keep(clip, none, -1.0f, false, now);
         return;
     }
-    LARGE_INTEGER start, end, hz;
+    LARGE_INTEGER start, end;
     QueryPerformanceCounter(&start);
-    QueryPerformanceFrequency(&hz);
     // Stale only runs for parts that did not move.
-    Changed(GetTickCount64());
+    const uint64_t tick = GetTickCount64();
+    Changed(tick);
     uint64_t own[2];
     std::memcpy(own, mesh + 0x20, sizeof own);
-    if (own[0] && own[1] == count && count >= 40) {
+    if (own[0] && own[1] == count && count >= 40 && !Voted(reinterpret_cast<const uint8_t*>(own[0]), tick)) {
         const int piece = Find(reinterpret_cast<const uint8_t*>(own[0]), count);
         if (piece >= 0)
             Vote(size_t(piece), count);
@@ -561,11 +682,11 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     r.indoors = painted == kNoSun;
     r.field = painted == kField;
     place::Spot spot;
-    area::Light main;
-    const float* sun = main.dir;
+    const Moment& area = Now(start, t.flames > 0.0f);
+    const float* sun = area.main.dir;
     const bool placed = place::Find(clip, spot);
     int from = -1;
-    if (placed && area::Main(main)) {
+    if (placed && area.lit) {
         // The light on the characters, turned into the part's space.
         r.sun = true;
         r.level = 0.8f * std::max(sun[2], 0.0f);
@@ -574,7 +695,7 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
             const float length = std::sqrt(axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]);
             r.dir[a] = (axis[0] * sun[0] + axis[1] * sun[1] + axis[2] * sun[2]) / std::max(length, 1e-6f);
         }
-        from = (int(std::lround(std::atan2(sun[1], sun[0]) * 57.29578f)) + 360) % 360;
+        from = area.from;
     } else if (!r.indoors) {
         // The direction the map was painted with, 42 degrees high.
         const float at = (r.field ? 63.0f : float(painted)) * 0.0872665f;
@@ -589,11 +710,10 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     Shade(t, r, normals, colour, count);
     int burning = 0, reached = 0;
     if (placed && screen && t.flames > 0.0f) {
-        const area::Lamps all = area::Flames(double(start.QuadPart) / double(hz.QuadPart));
-        burning = all.count;
+        burning = area.flames.count;
         if (burning && count) {
             float ball[4];
-            reached = Burn(all, t.flames, spot, normals, screen, colour, count, ball);
+            reached = Burn(area.flames, t.flames, spot, normals, screen, colour, count, ball);
             Keep(clip, ball, ball[3], reached > 0, Seconds());
         }
     }
@@ -606,7 +726,11 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
 
 void SetReady() { g_ready = true; }
 
-void Redo() { g_redo.store(GetTickCount64() + 200, std::memory_order_relaxed); }
+void Redo()
+{
+    g_redo.store(GetTickCount64() + 200, std::memory_order_relaxed);
+    g_redoFrame.store(Frame() + 3, std::memory_order_relaxed);
+}
 
 // Once a tick is enough to notice another sun or camera.
 static bool Changed(uint64_t tick)
@@ -632,8 +756,10 @@ static bool Changed(uint64_t tick)
     if (change <= 0.02f)
         return false;
     std::memcpy(before, now, sizeof before);
-    if (light > 0.02f)
-        g_relit = tick;
+    if (light > 0.02f) {
+        g_relitAt = tick;
+        g_relit = Frame() + 1;
+    }
     Refill(nullptr);
     Redo();
     return true;
@@ -642,7 +768,7 @@ static bool Changed(uint64_t tick)
 bool Stale(const float* clip)
 {
     const uint64_t tick = GetTickCount64();
-    if (tick < g_redo.load(std::memory_order_relaxed))
+    if (tick < g_redo.load(std::memory_order_relaxed) || Frame() < g_redoFrame.load(std::memory_order_relaxed) || Waiting())
         return true;
     if (!On())
         return false;

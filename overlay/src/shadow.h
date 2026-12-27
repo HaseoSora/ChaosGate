@@ -11,7 +11,22 @@ namespace cg::shadow {
 void Install(uint64_t image);
 
 // The new shaders. A settings number of 0 gives the client's own result.
-extern const std::string_view kCount, kSelect, kDarken;
+extern const std::string_view kCount, kQuad, kSelect, kDarken;
+
+// One face of the client's shadow volumes. Points are x, y in the client's mask and the depth.
+struct Polygon {
+    uint64_t capacity;
+    const float (*points)[3];
+    uint64_t count;
+    uint8_t away, rest[7];
+};
+static_assert(sizeof(Polygon) == 0x20);
+// Moves faces outside a mask of this size to the end and returns how many are left; low and high grow around those.
+uint64_t Keep(Polygon* polygons, uint64_t count, const float* size, float* low, float* high);
+// The capture's top and bottom are 0 and 448. The fraction of each carries a corner of the box, 7 bits for x and for y, which
+// is as much as stays exact when the client multiplies with the render scale.
+constexpr float kHeight = 448.0f;
+void Carry(const float* low, const float* high, const float* size, float* capture);
 
 // The client's fog of a map part: 255 is clear air, line[0] * distance + line[1], never below line[2]. Null without fog.
 void Fog(const float* line);

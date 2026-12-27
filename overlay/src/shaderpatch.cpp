@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 
+#include "earlyz.h"
 #include "log.h"
 #include "smoothfields.h"
 #include "ultrawide.h"
@@ -171,8 +172,8 @@ uint64_t Fnv1a(const void* data, size_t size)
     return hash;
 }
 
-bool VkWanted() { return !VkList().empty(); }
-bool DxWanted() { return !DxList().empty(); }
+bool VkWanted() { return !VkList().empty() || earlyz::Armed(); }
+bool DxWanted() { return !DxList().empty() || earlyz::Armed(); }
 
 VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShaderModuleCreateInfo* ci,
                   const VkAllocationCallbacks* alloc, VkShaderModule* out)
@@ -184,7 +185,8 @@ VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShader
     for (const VkPatch& p : list)
         sized |= p.size == ci->codeSize;
     const auto* ink = ultrawide::MatchInk(ci->pCode, ci->codeSize / sizeof(uint32_t));
-    if (!sized && !ink)
+    bool early = earlyz::Match(ci->pCode, ci->codeSize / sizeof(uint32_t));
+    if (!sized && !ink && !early)
         return next(device, ci, alloc, out);
     const uint64_t hash = Fnv1a(ci->pCode, ci->codeSize);
 
@@ -198,11 +200,12 @@ VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShader
         } else {
             n = ApplyAll(list, ci->codeSize, hash, code, applied, kMaxChain);
         }
+        early = early && earlyz::Apply(code);
     } catch (...) {
         Log("shader patch: out of memory; original used");
         return next(device, ci, alloc, out);
     }
-    if (!n)
+    if (!n && !early)
         return next(device, ci, alloc, out);
 
     VkShaderModuleCreateInfo patched = *ci;
@@ -210,6 +213,8 @@ VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShader
     patched.codeSize = code.size() * sizeof(uint32_t);
     const VkResult r = next(device, &patched, alloc, out);
     Report(applied, n, r == VK_SUCCESS, long(r));
+    if (early)
+        earlyz::Report(r == VK_SUCCESS);
     return r == VK_SUCCESS ? r : next(device, ci, alloc, out);
 }
 
@@ -226,7 +231,7 @@ HRESULT CreateDx(CreatePipelineFn next, ID3D12Device2* device, const D3D12_PIPEL
     std::vector<unsigned char> buffers[2];
     const DxPatch* applied[kMaxChain];
     size_t n = 0, used = 0;
-    bool cached = false;
+    bool cached = false, early = false;
     try {
         for (size_t offset = 0; offset < desc->SizeInBytes;) {
             const size_t remaining = desc->SizeInBytes - offset;
@@ -252,14 +257,17 @@ HRESULT CreateDx(CreatePipelineFn next, ID3D12Device2* device, const D3D12_PIPEL
                 bool sized = false;
                 for (const DxPatch& p : list)
                     sized |= p.size == shader.BytecodeLength;
-                if (sized && shader.pShaderBytecode) {
+                const bool scene = shader.pShaderBytecode && earlyz::Match(static_cast<const uint32_t*>(shader.pShaderBytecode), shader.BytecodeLength / 4);
+                if ((sized || scene) && shader.pShaderBytecode) {
                     const uint64_t hash = Fnv1a(shader.pShaderBytecode, shader.BytecodeLength);
                     auto& buffer = buffers[used];
                     const auto* bytes = static_cast<const unsigned char*>(shader.pShaderBytecode);
                     buffer.assign(bytes, bytes + shader.BytecodeLength);
                     const size_t got = ApplyAll(list, shader.BytecodeLength, hash, buffer, applied + n, kMaxChain - n);
-                    if (got) {
+                    const bool less = scene && earlyz::Apply(buffer);
+                    if (got || less) {
                         n += got;
+                        early |= less;
                         ++used;
                         ::DxbcFixChecksum(buffer.data(), buffer.size());
                         part.value = {buffer.data(), buffer.size()};
@@ -273,7 +281,7 @@ HRESULT CreateDx(CreatePipelineFn next, ID3D12Device2* device, const D3D12_PIPEL
         Log("shader patch: out of memory; original used");
         return next(device, desc, iid, out);
     }
-    if (!n)
+    if (!n && !early)
         return next(device, desc, iid, out);
     if (cached) {
         Report(applied, n, false, long(S_FALSE));
@@ -283,6 +291,8 @@ HRESULT CreateDx(CreatePipelineFn next, ID3D12Device2* device, const D3D12_PIPEL
     const D3D12_PIPELINE_STATE_STREAM_DESC patched{desc->SizeInBytes, stream};
     const HRESULT hr = next(device, &patched, iid, out);
     Report(applied, n, SUCCEEDED(hr), long(hr));
+    if (early)
+        earlyz::Report(SUCCEEDED(hr));
     return SUCCEEDED(hr) ? hr : next(device, desc, iid, out);
 }
 

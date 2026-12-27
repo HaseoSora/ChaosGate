@@ -47,7 +47,7 @@ constexpr uint32_t kSets = 11;
 // Grids of different sizes kept at once; more frees them all after the overlay's earlier frames have finished.
 constexpr uint32_t kMaxGrids = 4;
 constexpr uint32_t kMaxImages = 16;
-constexpr VkFormat kGridFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+constexpr VkFormat kGridFormat = VK_FORMAT_R16G16B16A16_SFLOAT, kGlowMapFormat = VK_FORMAT_R8_UNORM;
 // Preset input and output. The chain's own passes default to this format, so its last pass needs no second pipeline.
 constexpr VkFormat kPresetFormat = VK_FORMAT_R8G8B8A8_UNORM;
 // Chain frames whose objects librashader keeps; RecordPreset waits when the GPU falls further behind.
@@ -152,13 +152,23 @@ struct PresetPass {
 #endif
 };
 
-// The glow's two small images and its pipelines; made when the glow is first on.
+// The glow's images and pipelines; made when the glow is first on.
 struct GlowPass {
     bool failed = false;
-    VkPipeline down = VK_NULL_HANDLE, blur = VK_NULL_HANDLE, add = VK_NULL_HANDLE;
-    PresetImage a, b;
-    // Reads the copy and a, for the last pass.
-    VkDescriptorSet both = VK_NULL_HANDLE;
+    // The first pass reads the swapchain image itself, and only the squares with light are copied.
+    bool direct = false;
+    VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkRenderPass downPass = VK_NULL_HANDLE, tilesPass = VK_NULL_HANDLE, copyPass = VK_NULL_HANDLE;
+    VkPipeline down = VK_NULL_HANDLE, blur = VK_NULL_HANDLE, tiles = VK_NULL_HANDLE, lit = VK_NULL_HANDLE, add = VK_NULL_HANDLE,
+               alpha = VK_NULL_HANDLE;
+    // The two small images, where alpha is not 1, what each square needs, and the picture under the light.
+    PresetImage a, b, marked, map, copy;
+    VkFramebuffer downFb = VK_NULL_HANDLE;
+    // The frame (one per swapchain image, or one for the copy), a, b, and the last pass.
+    std::vector<VkDescriptorSet> frame;
+    VkDescriptorSet readA = VK_NULL_HANDLE, readB = VK_NULL_HANDLE, over = VK_NULL_HANDLE;
 };
 
 } // namespace
@@ -243,13 +253,16 @@ void DestroyImage(Swap& s, PresetImage& img);
 void DestroyGlow(Swap& s)
 {
     GlowPass& p = s.glow;
-    if (p.down) s.f.DestroyPipeline(s.device, p.down, nullptr);
-    if (p.blur) s.f.DestroyPipeline(s.device, p.blur, nullptr);
-    if (p.add) s.f.DestroyPipeline(s.device, p.add, nullptr);
-    DestroyImage(s, p.a);
-    DestroyImage(s, p.b);
-    if (p.both && s.f.FreeDescriptorSets(s.device, s.pool, 1, &p.both) == VK_SUCCESS)
-        s.setsUsed--;
+    for (VkPipeline x : {p.down, p.blur, p.tiles, p.lit, p.add, p.alpha})
+        if (x) s.f.DestroyPipeline(s.device, x, nullptr);
+    if (p.downFb) s.f.DestroyFramebuffer(s.device, p.downFb, nullptr);
+    for (PresetImage* x : {&p.a, &p.b, &p.marked, &p.map, &p.copy})
+        DestroyImage(s, *x);
+    for (VkRenderPass x : {p.downPass, p.tilesPass, p.copyPass})
+        if (x) s.f.DestroyRenderPass(s.device, x, nullptr);
+    if (p.pool) s.f.DestroyDescriptorPool(s.device, p.pool, nullptr);
+    if (p.layout) s.f.DestroyPipelineLayout(s.device, p.layout, nullptr);
+    if (p.setLayout) s.f.DestroyDescriptorSetLayout(s.device, p.setLayout, nullptr);
     p = GlowPass{};
 }
 
@@ -349,13 +362,21 @@ bool MakeCopy(Swap& s, VkPhysicalDevice physical)
     return true;
 }
 
-VkPipeline MakePipeline(Swap& s, const uint32_t* frag, size_t fragSize, VkRenderPass pass, bool multiply = false)
+struct GlowStage {
+    VkPipelineLayout layout;
+    bool tiles = false;   // draws squares (post_glow_tile.vert) instead of the whole area
+    bool alpha = false;   // writes alpha only
+    uint32_t targets = 1;
+};
+
+VkPipeline MakePipeline(Swap& s, const uint32_t* frag, size_t fragSize, VkRenderPass pass, bool multiply = false, const GlowStage* glow = nullptr)
 {
     const Fns& f = s.f;
     VkShaderModule vert = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo vi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    vi.codeSize = sizeof(kPostVert);
-    vi.pCode = kPostVert;
+    const bool tiles = glow && glow->tiles;
+    vi.codeSize = tiles ? sizeof(kPostGlowTileVert) : sizeof(kPostVert);
+    vi.pCode = tiles ? kPostGlowTileVert : kPostVert;
     VkShaderModuleCreateInfo fi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     fi.codeSize = fragSize;
     fi.pCode = frag;
@@ -382,8 +403,9 @@ VkPipeline MakePipeline(Swap& s, const uint32_t* frag, size_t fragSize, VkRender
         rs.lineWidth = 1.0f;
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-        VkPipelineColorBlendAttachmentState ba{};
-        ba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendAttachmentState blend[2]{};
+        VkPipelineColorBlendAttachmentState& ba = blend[0];
+        ba.colorWriteMask = glow && glow->alpha ? VK_COLOR_COMPONENT_A_BIT : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
         if (multiply) {
             ba.blendEnable = VK_TRUE;
             ba.srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
@@ -394,8 +416,9 @@ VkPipeline MakePipeline(Swap& s, const uint32_t* frag, size_t fragSize, VkRender
             ba.alphaBlendOp = VK_BLEND_OP_ADD;
         }
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 1;
-        cb.pAttachments = &ba;
+        blend[1] = ba;
+        cb.attachmentCount = glow ? glow->targets : 1;
+        cb.pAttachments = blend;
         const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         VkPipelineDynamicStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         ds.dynamicStateCount = 2;
@@ -410,7 +433,7 @@ VkPipeline MakePipeline(Swap& s, const uint32_t* frag, size_t fragSize, VkRender
         gi.pMultisampleState = &ms;
         gi.pColorBlendState = &cb;
         gi.pDynamicState = &ds;
-        gi.layout = s.layout;
+        gi.layout = glow ? glow->layout : s.layout;
         gi.renderPass = pass;
         gi.subpass = 0;
         if (f.CreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &gi, nullptr, &out) != VK_SUCCESS)
@@ -454,8 +477,8 @@ bool NewSet(Swap& s, VkImageView gridView, VkDescriptorSet* out, VkImageView fir
 }
 
 // An offscreen pass whose image a later pass samples. preset: librashader also filters it linearly and copies it for
-// its history.
-bool MakeTargetPass(Swap& s, VkFormat format, bool preset, VkRenderPass* out)
+// its history. second: another image of the same size. inVertex: vertex shaders read it.
+bool MakeTargetPass(Swap& s, VkFormat format, bool preset, VkRenderPass* out, VkFormat second = VK_FORMAT_UNDEFINED, bool inVertex = false)
 {
     VkFormatProperties fp{};
     s.f.GetPhysicalDeviceFormatProperties(s.physical, format, &fp);
@@ -463,8 +486,9 @@ bool MakeTargetPass(Swap& s, VkFormat format, bool preset, VkRenderPass* out)
                                       (preset ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
     if ((fp.optimalTilingFeatures & need) != need)
         return false;
-    const VkPipelineStageFlags readers = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | (preset ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0);
-    VkAttachmentDescription a{};
+    const VkPipelineStageFlags readers = (inVertex ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) | (preset ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0);
+    VkAttachmentDescription both[2]{};
+    VkAttachmentDescription& a = both[0];
     a.format = format;
     a.samples = VK_SAMPLE_COUNT_1_BIT;
     a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -473,11 +497,14 @@ bool MakeTargetPass(Swap& s, VkFormat format, bool preset, VkRenderPass* out)
     a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     a.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    both[1] = a;
+    both[1].format = second;
+    const uint32_t count = second == VK_FORMAT_UNDEFINED ? 1 : 2;
+    const VkAttachmentReference ref[2] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
     VkSubpassDescription sp{};
     sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sp.colorAttachmentCount = 1;
-    sp.pColorAttachments = &ref;
+    sp.colorAttachmentCount = count;
+    sp.pColorAttachments = ref;
     // In: an earlier frame read the image. Out: this frame reads it.
     VkSubpassDependency dep[2]{};
     dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
@@ -492,8 +519,8 @@ bool MakeTargetPass(Swap& s, VkFormat format, bool preset, VkRenderPass* out)
     dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | (preset ? VK_ACCESS_TRANSFER_READ_BIT : 0);
     VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    ri.attachmentCount = 1;
-    ri.pAttachments = &a;
+    ri.attachmentCount = count;
+    ri.pAttachments = both;
     ri.subpassCount = 1;
     ri.pSubpasses = &sp;
     ri.dependencyCount = 2;
@@ -1369,51 +1396,163 @@ void RecordPreset(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index,
         Stamp(s, cmd, index, 2);
 }
 
-void DrawInto(Swap& s, VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer fb, VkExtent2D size, VkRect2D area, VkPipeline pipeline,
-              const VkDescriptorSet& set, const Constants& push)
+void BeginInto(Swap& s, VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer fb, VkExtent2D size, const VkRect2D& area)
 {
-    const Fns& f = s.f;
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     bi.renderPass = pass;
     bi.framebuffer = fb;
     bi.renderArea.extent = size;
-    f.CmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
-    f.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.layout, 0, 1, &set, 0, nullptr);
-    f.CmdPushConstants(cmd, s.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants), &push);
+    s.f.CmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
     const VkViewport vp{(float)area.offset.x, (float)area.offset.y, (float)area.extent.width, (float)area.extent.height, 0.0f, 1.0f};
-    f.CmdSetViewport(cmd, 0, 1, &vp);
-    f.CmdSetScissor(cmd, 0, 1, &area);
-    f.CmdDraw(cmd, 3, 1, 0, 0);
-    f.CmdEndRenderPass(cmd);
+    s.f.CmdSetViewport(cmd, 0, 1, &vp);
+    s.f.CmdSetScissor(cmd, 0, 1, &area);
+}
+
+void DrawGlow(Swap& s, VkCommandBuffer cmd, VkPipeline pipeline, const VkDescriptorSet& set, const Constants& push, uint32_t vertices = 3)
+{
+    const Fns& f = s.f;
+    f.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    f.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.glow.layout, 0, 1, &set, 0, nullptr);
+    f.CmdPushConstants(cmd, s.glow.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants), &push);
+    f.CmdDraw(cmd, vertices, 1, 0, 0);
+}
+
+// Three images to a set: what the pass reads, a second image, and what each square needs.
+bool MakeGlowPipelines(Swap& s, GlowPass& p)
+{
+    const Fns& f = s.f;
+    VkDescriptorSetLayoutBinding b[3]{};
+    for (uint32_t i = 0; i < 3; i++) {
+        b[i].binding = i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = i == 2 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
+        b[i].pImmutableSamplers = &s.sampler;
+    }
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 3;
+    li.pBindings = b;
+    if (f.CreateDescriptorSetLayout(s.device, &li, nullptr, &p.setLayout) != VK_SUCCESS) {
+        p.setLayout = VK_NULL_HANDLE;
+        return false;
+    }
+    const VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Constants)};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &p.setLayout;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &range;
+    if (f.CreatePipelineLayout(s.device, &pl, nullptr, &p.layout) != VK_SUCCESS) {
+        p.layout = VK_NULL_HANDLE;
+        return false;
+    }
+    if (!MakeTargetPass(s, kGridFormat, false, &p.downPass, kGlowMapFormat) ||
+        !MakeTargetPass(s, kGlowMapFormat, false, &p.tilesPass, VK_FORMAT_UNDEFINED, true) ||
+        (p.direct && !MakeTargetPass(s, s.stored, false, &p.copyPass)))
+        return false;
+    const GlowStage plain{p.layout}, two{p.layout, false, false, 2}, squares{p.layout, true}, alpha{p.layout, true, true};
+    p.down = MakePipeline(s, kPostGlowDownFrag, sizeof(kPostGlowDownFrag), p.downPass, false, &two);
+    p.blur = MakePipeline(s, kPostGlowBlurFrag, sizeof(kPostGlowBlurFrag), s.gridPass, false, &plain);
+    p.tiles = MakePipeline(s, kPostGlowTilesFrag, sizeof(kPostGlowTilesFrag), p.tilesPass, false, &plain);
+    p.add = MakePipeline(s, kPostGlowAddFrag, sizeof(kPostGlowAddFrag), s.mainPass, false, &squares);
+    p.alpha = MakePipeline(s, kPostGlowAlphaFrag, sizeof(kPostGlowAlphaFrag), s.mainPass, false, &alpha);
+    if (p.direct)
+        p.lit = MakePipeline(s, kPostGlowLitFrag, sizeof(kPostGlowLitFrag), p.copyPass, false, &squares);
+    return p.down && p.blur && p.tiles && p.add && p.alpha && (p.lit || !p.direct);
+}
+
+bool MakeGlowSets(Swap& s, const Target& t, GlowPass& p)
+{
+    const Fns& f = s.f;
+    const uint32_t frames = p.direct ? s.images : 1, count = frames + 3;
+    const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * count};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = count;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &ps;
+    if (f.CreateDescriptorPool(s.device, &pi, nullptr, &p.pool) != VK_SUCCESS) {
+        p.pool = VK_NULL_HANDLE;
+        return false;
+    }
+    std::vector<VkDescriptorSet> sets(count);
+    for (uint32_t i = 0; i < count; i++) {
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = p.pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &p.setLayout;
+        if (f.AllocateDescriptorSets(s.device, &ai, &sets[i]) != VK_SUCCESS)
+            return false;
+        const VkImageView first = i < frames       ? (p.direct ? t.views[i] : s.view)
+                                  : i == frames     ? p.a.view
+                                  : i == frames + 1 ? p.b.view
+                                  : p.direct        ? p.copy.view
+                                                    : s.view;
+        const VkImageView second = i == frames + 2 ? p.a.view : p.marked.view;
+        const VkDescriptorImageInfo img[3] = {{VK_NULL_HANDLE, first, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                              {VK_NULL_HANDLE, second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                              {VK_NULL_HANDLE, p.map.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstSet = sets[i];
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        for (w.dstBinding = 0; w.dstBinding < 3; w.dstBinding++) {
+            w.pImageInfo = &img[w.dstBinding];
+            f.UpdateDescriptorSets(s.device, 1, &w, 0, nullptr);
+        }
+    }
+    p.frame.assign(sets.begin(), sets.begin() + frames);
+    p.readA = sets[frames];
+    p.readB = sets[frames + 1];
+    p.over = sets[frames + 2];
+    return true;
 }
 
 bool MakeGlow(Swap& s, const Target& t, uint32_t index, const GlowPlan& plan)
 {
     GlowPass& p = s.glow;
     if (!p.down) {
-        p.down = MakePipeline(s, kPostGlowDownFrag, sizeof(kPostGlowDownFrag), s.gridPass);
-        p.blur = MakePipeline(s, kPostGlowBlurFrag, sizeof(kPostGlowBlurFrag), s.gridPass);
-        p.add = MakePipeline(s, kPostGlowAddFrag, sizeof(kPostGlowAddFrag), s.mainPass);
-        if (!p.down || !p.blur || !p.add)
+        // An sRGB swapchain's views decode, and the glow works on the stored values.
+        p.direct = !s.sourceSets.empty() && !s.srgb;
+        if (!MakeGlowPipelines(s, p))
             return false;
-        Log("glow: Vulkan passes made, %ux%u", plan.w, plan.h);
+        Log("glow: Vulkan passes made, %ux%u (%s read)", plan.w, plan.h, p.direct ? "direct" : "copy");
     }
-    if (p.both && p.a.w == plan.w && p.a.h == plan.h && p.b.image)
+    if (p.over && p.a.w == plan.w && p.a.h == plan.h)
         return true;
-    if (p.both) {
+    if (p.pool) {
         if (!WaitOthers(s, t, index))
             return false;
-        if (s.f.FreeDescriptorSets(s.device, s.pool, 1, &p.both) == VK_SUCCESS)
-            s.setsUsed--;
-        p.both = VK_NULL_HANDLE;
+        s.f.DestroyDescriptorPool(s.device, p.pool, nullptr);
+        p.pool = VK_NULL_HANDLE;
+        p.over = VK_NULL_HANDLE;
+    }
+    if (p.downFb) {
+        s.f.DestroyFramebuffer(s.device, p.downFb, nullptr);
+        p.downFb = VK_NULL_HANDLE;
     }
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    return EnsureImage(s, t, index, p.a, plan.w, plan.h, usage, s.gridPass, true, kGridFormat) &&
-           EnsureImage(s, t, index, p.b, plan.w, plan.h, usage, s.gridPass, true, kGridFormat) && NewSet(s, p.a.view, &p.both);
+    if (!EnsureImage(s, t, index, p.a, plan.w, plan.h, usage, s.gridPass, false, kGridFormat) ||
+        !EnsureImage(s, t, index, p.b, plan.w, plan.h, usage, s.gridPass, false, kGridFormat) ||
+        !EnsureImage(s, t, index, p.marked, plan.w, plan.h, usage, VK_NULL_HANDLE, false, kGlowMapFormat) ||
+        !EnsureImage(s, t, index, p.map, plan.tilesW, plan.tilesH, usage, p.tilesPass, false, kGlowMapFormat) ||
+        (p.direct && !EnsureImage(s, t, index, p.copy, s.extent.width, s.extent.height, usage, p.copyPass, false, s.stored)))
+        return false;
+    const VkImageView both[2] = {p.a.view, p.marked.view};
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = p.downPass;
+    fi.attachmentCount = 2;
+    fi.pAttachments = both;
+    fi.width = plan.w;
+    fi.height = plan.h;
+    fi.layers = 1;
+    if (s.f.CreateFramebuffer(s.device, &fi, nullptr, &p.downFb) != VK_SUCCESS) {
+        p.downFb = VK_NULL_HANDLE;
+        return false;
+    }
+    return MakeGlowSets(s, t, p);
 }
 
-// Bright parts into a, blurred across into b and down into a, then over the scene.
+// Bright parts into a, blurred across into b and down into a, then over the squares of the scene that get light.
 void RecordGlow(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer,
                 const GlowPlan& plan)
 {
@@ -1425,23 +1564,57 @@ void RecordGlow(Swap& s, const Target& t, VkCommandBuffer cmd, uint32_t index, V
         Log("glow: off, its Vulkan objects could not be made");
         return;
     }
+    const Fns& f = s.f;
     const bool timing = s.queries != VK_NULL_HANDLE;
     if (timing) {
-        s.f.CmdResetQueryPool(cmd, s.queries, index * kQueries + kGlowQuery, 2);
+        f.CmdResetQueryPool(cmd, s.queries, index * kQueries + kGlowQuery, 2);
         Stamp(s, cmd, index, kGlowQuery);
     }
-    if (CopyPicture(s, cmd, image, plan.Picture())) {
-        const VkExtent2D small{plan.w, plan.h};
+    if (p.direct) {
+        const VkImageMemoryBarrier toRead = ImageBarrier(image, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                                         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &toRead);
+    }
+    if (p.direct || CopyPicture(s, cmd, image, plan.Picture())) {
+        const VkExtent2D small{plan.w, plan.h}, map{plan.tilesW, plan.tilesH};
         const VkRect2D all{{0, 0}, small};
-        Constants c;
-        Fill(c, plan, s.extent.width, s.extent.height, 0.0f, 0.0f);
-        DrawInto(s, cmd, s.gridPass, p.a.fb, small, all, p.down, s.set, c);
-        Fill(c, plan, s.extent.width, s.extent.height, 1.0f, 0.0f);
-        DrawInto(s, cmd, s.gridPass, p.b.fb, small, all, p.blur, p.a.set, c);
-        Fill(c, plan, s.extent.width, s.extent.height, 0.0f, 1.0f);
-        DrawInto(s, cmd, s.gridPass, p.a.fb, small, all, p.blur, p.b.set, c);
         const VkRect2D picture{{(int32_t)plan.px, (int32_t)plan.py}, {(uint32_t)plan.pw, (uint32_t)plan.ph}};
-        DrawInto(s, cmd, s.mainPass, framebuffer, s.extent, picture, p.add, p.both, c);
+        const VkDescriptorSet frame = p.frame[p.direct ? index : 0];
+        const uint32_t squares = plan.tilesW * plan.tilesH * 6;
+        const float window = WindowAlpha(s.stored == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || s.stored == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+        Constants c;
+        Fill(c, plan, s.extent.width, s.extent.height, window, 0.0f, 0.0f);
+        BeginInto(s, cmd, p.downPass, p.downFb, small, all);
+        DrawGlow(s, cmd, p.down, frame, c);
+        f.CmdEndRenderPass(cmd);
+        Fill(c, plan, s.extent.width, s.extent.height, window, 1.0f, 0.0f);
+        BeginInto(s, cmd, s.gridPass, p.b.fb, small, all);
+        DrawGlow(s, cmd, p.blur, p.readA, c);
+        f.CmdEndRenderPass(cmd);
+        Fill(c, plan, s.extent.width, s.extent.height, window, 0.0f, 1.0f);
+        BeginInto(s, cmd, s.gridPass, p.a.fb, small, all);
+        DrawGlow(s, cmd, p.blur, p.readB, c);
+        f.CmdEndRenderPass(cmd);
+        BeginInto(s, cmd, p.tilesPass, p.map.fb, map, {{0, 0}, map});
+        DrawGlow(s, cmd, p.tiles, p.readA, c);
+        f.CmdEndRenderPass(cmd);
+        FillTiles(c, plan, kGlowLight);
+        if (p.direct) {
+            BeginInto(s, cmd, p.copyPass, p.copy.fb, s.extent, picture);
+            DrawGlow(s, cmd, p.lit, frame, c, squares);
+            f.CmdEndRenderPass(cmd);
+            const VkImageMemoryBarrier toDraw =
+                ImageBarrier(image, 0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            f.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
+                                 0, nullptr, 1, &toDraw);
+        }
+        BeginInto(s, cmd, s.mainPass, framebuffer, s.extent, picture);
+        DrawGlow(s, cmd, p.add, p.over, c, squares);
+        FillTiles(c, plan, kGlowAlpha);
+        DrawGlow(s, cmd, p.alpha, p.over, c, squares);
+        f.CmdEndRenderPass(cmd);
     }
     if (timing) {
         Stamp(s, cmd, index, kGlowQuery + 1);

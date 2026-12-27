@@ -58,8 +58,11 @@ Style HeadStyle(Style style);
 // colour is 4 floats a vertex, of which the first three are replaced; normal is 3 floats a vertex.
 void Angles(const Lights& lights, const float* matrix, const float* normal, float* colour, size_t count, float side = 0.0f);
 
-// Marks finished vertices (0x44 bytes each) as cel shaded.
-void Mark(const Draw& draw, uint8_t* vertex, size_t count);
+// Marks finished vertices (0x44 bytes each) as cel shaded. body: they do not glow by themselves.
+void Mark(const Draw& draw, uint8_t* vertex, size_t count, bool body = true);
+
+// While the soft glow is on, bodies are marked for it without cel shading too.
+void Glowing(bool on);
 
 // Builds the outline of a marked mesh: its triangles near and behind the silhouette, pushed out by the line width and
 // back in depth. The new indices follow the mesh's own vertices.

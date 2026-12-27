@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstring>
 #include <iterator>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
+#include "four.h"
 #include "ink.h"
 #include "spell.h"
 #include "steady.h"
@@ -17,6 +19,7 @@
 
 #include "area.h"
 #include "codewrite.h"
+#include "earlyz.h"
 #include "log.h"
 #include "memory.h"
 #include "place.h"
@@ -33,50 +36,84 @@ constexpr std::string_view kBegin = "@group(0) @binding(0) var tex: texture_2d<f
 constexpr std::string_view kLast = "o.depth = floor(i.pos.z * 4294967296.0) / 4294967296.0;";
 constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
-constexpr std::string_view kColourToon = "let vc = toon(i, t.rgb);";
+constexpr std::string_view kColourToon = "var vc = i.colour;\nif ((p & 0x2800000u) == 0x2000000u) { vc = toon(i, t.rgb, slope); }";
 constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
-constexpr std::string_view kAlphaMarked = "scene_mark(clamp(a / 128.0, 0.0, 1.0), select(2 - i32((p >> 29u) & 1u), 3, i.pos.w == 1.0 && (p & 0x40C00000u) == 0u)));\n"
-                                          "if ((p & 0x10000000u) != 0u && a < 0.75) { discard; }";
+constexpr std::string_view kAlphaMarked = "(floor(clamp(a * 0.498046875 + 0.375 - i.mark * 0.25, 0.0, 63.0)) * 4.0 + i.mark) / 255.0);\n"
+                                          "if (((p & 0x10000000u) != 0u) & (a < 0.75)) { discard; }";
+constexpr std::string_view kInput = "@location(7) @interpolate(linear) screen_uv: vec2<f32>,";
+constexpr std::string_view kInputMark = "\n@location(8) @interpolate(flat) mark: f32,\n@location(9) @interpolate(flat) toon_area: vec3f,";
+constexpr std::string_view kCorner = "o.screen_uv = v.uv;";
+constexpr std::string_view kCornerMark = "\no.mark = scene_mark(v.params, v.clip.w);\no.toon_area = toon_parts(-4.0 - v.pattern_blend.z).xyz * (127.0 / 63.0);";
 constexpr size_t kMaxText = 0x4000;
 
 // The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
 // angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
 // reads only when z > 0. z is -1 on an outline, else -4 minus the colour of the shadow.
-// The two lowest bits of the picture's alpha say scene (2), a sprite in the scene (1: glows, but its depth is no edge to
-// outline) or flat drawing over it (3, so that opaque stays 255); the present shader reads them. Blending reads this alpha
-// too, so it moves by the least that gives those bits.
+// The two lowest bits of the picture's alpha say scene (2), a lit body (1: outlines, but bright cloth is no light and does
+// not glow), a sprite in the scene (0: glows, but its depth is no edge to outline) or flat drawing over it (3, so that opaque
+// stays 255); the present shader reads them. Blending reads this alpha too, so it moves by the least that gives those bits.
 constexpr uint32_t kMarked = 1u << 25;
 // Set by Flat, unused by the client: nothing to see where alpha is 0, a sprite that writes depth, part of the scene.
 constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
-constexpr std::string_view kToon = R"(fn scene_mark(a: f32, m: i32) -> f32 { return f32(max((i32(a * 255.0 + 0.5) - m + 1) >> 2u, 0) * 4 + m) / 255.0; }
-fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
-fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
-let k = i.colour.r;
-let e = abs(i.colour.g);
-let w = fwidth(k) + 0.005;
-let v = fwidth(e) + 0.01;
-if ((i.params & 0x2800000u) != 0x2000000u) { return i.colour; }
-let c = unpack4x8unorm(i.region);
-let s = i.pattern_blend;
-if (s.z == -1.0) { return vec4<f32>(c.rgb * 128.0, i.colour.a); }
-let edge = part(s.y, 14u) * 2.0 - 1.0;
-let soft = part(s.x, 14u) * 0.5 + w;
-let lit = smoothstep(edge - soft, edge + soft, k);
-let far = smoothstep(edge - 0.45 - soft, edge - 0.45 + soft, k);
-let hue = mix(vec3<f32>(1.0), t / max(max(t.r, max(t.g, t.b)), 0.01), f32(u32(s.x) >> 21u) / 7.0);
-let m = f32(u32(s.y) >> 21u) / 7.0;
-let deep = part(s.x, 0u) * mix(1.0, mix(1.3, 0.62, dot(t, vec3<f32>(0.3, 0.59, 0.11))), m);
-let warm = smoothstep(-0.02, 0.18, t.r - t.b);
-let kind = mix(vec3<f32>(0.84, 0.94, 1.12), vec3<f32>(1.03, 0.92, 0.82), warm);
-let n = -4.0 - s.z;
-let area = mix(vec3<f32>(part(n, 0u), part(n, 7u), part(n, 14u)) * (127.0 / 63.0), vec3<f32>(1.0), 0.6 * warm * m);
-let dark = hue * mix(vec3<f32>(1.0), kind, m) * area * (vec3<f32>(1.0) - deep * vec3<f32>(1.0, 1.0, 0.92)) * (1.0 - (1.0 - far) * part(s.x, 7u));
-let rim = lit * (1.0 - smoothstep(0.3 - v, 0.3 + v, e)) * part(s.y, 0u);
-let h = (k + e) / (c.a * 2.0 + 0.01);
-let shine = lit * smoothstep(0.95 - w, 0.95 + w, h) * part(s.y, 7u);
-return vec4<f32>(c.rgb * 128.0 * (mix(dark, vec3<f32>(1.0), lit) + rim + shine), i.colour.a);
+// A character or a monster. Unused by the client.
+constexpr uint32_t kBody = 1u << 31;
+constexpr std::string_view kAfterTexture = "if ((i.params & (1u << 21u)) != 0u) {";
+// fxc moves a slope into the only branch that uses it, so every test that differs between points uses the slopes too.
+constexpr std::string_view kSlope = R"(var slope = vec2f();
+if ((i.params & 0x2800000u) == 0x2000000u) { slope = fwidth(vec2f(i.colour.r, abs(i.colour.g))); }
+)";
+// The client draws every part twice, the second time (bit 19) only to keep the points that fail the alpha test.
+constexpr std::string_view kDrop = R"(if ((i.params & 0x6800FFu) == 0x800BCu) {
+if ((select(t.a * 127.5, 128.0, t.a >= 1.0) * floor(i.colour.a + 0.03125) >= f32((i.params >> 1u) & 0x7F80u)) & (slope.x + slope.y >= 0.0)) { discard; return FOut(); }
 }
 )";
+constexpr std::string_view kToon = R"(fn scene_mark(p: u32, w: f32) -> f32 { return select(2.0 - f32((p >> 28u) & 2u) - f32(p >> 31u), 3.0, w == 1.0 && (p & 0x40C00000u) == 0u); }
+fn toon_parts(v: f32) -> vec4f {
+let q = floor(v * vec3f(1.0 / 128.0, 1.0 / 16384.0, 1.0 / 2097152.0));
+return vec4f((vec3f(v, q.xy) - q * 128.0) / 127.0, q.z / 7.0);
+}
+fn toon(i: VOut, t: vec3f, slope: vec2f) -> vec4f {
+let k = i.colour.r;
+let e = abs(i.colour.g);
+let w = slope.x + 0.005;
+let v = slope.y + 0.01;
+let c = unpack4x8unorm(i.region);
+let s = i.pattern_blend;
+if (s.z == -1.0) { return vec4f(c.rgb * 128.0, i.colour.a); }
+let x = toon_parts(s.x);
+let y = toon_parts(s.y);
+let at = k - (y.z * 2.0 - 1.0);
+let g = 0.5 / (x.z * 0.5 + w);
+let lit = smoothstep(0.0, 1.0, at * g + 0.5);
+var much = vec3f(1.0);
+if (lit < 1.0) {
+let far = smoothstep(0.0, 1.0, (at + 0.45) * g + 0.5);
+let hue = mix(vec3f(1.0), t / max(max(t.r, max(t.g, t.b)), 0.01), x.w);
+let m = y.w;
+let deep = x.x * mix(1.0, mix(1.3, 0.62, dot(t, vec3f(0.3, 0.59, 0.11))), m);
+let warm = smoothstep(-0.02, 0.18, t.r - t.b);
+let kind = mix(vec3f(0.84, 0.94, 1.12), vec3f(1.03, 0.92, 0.82), warm);
+let area = mix(i.toon_area, vec3f(1.0), 0.6 * warm * m);
+let dark = hue * mix(vec3f(1.0), kind, m) * area * (vec3f(1.0) - deep * vec3f(1.0, 1.0, 0.92)) * (1.0 - (1.0 - far) * x.y);
+much = mix(dark, much, lit);
+}
+if ((lit > 0.0) & (e < 0.3 + v)) { much = much + lit * (1.0 - smoothstep(0.3 - v, 0.3 + v, e)) * y.x; }
+if (lit > 0.0) { much = much + lit * smoothstep(0.95 - w, 0.95 + w, (k + e) / (c.a * 2.0 + 0.01)) * y.y; }
+return vec4f(c.rgb * 128.0 * much, i.colour.a);
+}
+)";
+
+// The client's text from kAfterTexture to the end of its alpha test in 0.1.825a. kDrop repeats that test.
+constexpr std::string_view kResult = "var o: FOut;";
+constexpr uint64_t kKnownTest = 0x6AB491463A8ACFEC;
+
+uint64_t Hash(std::string_view text)
+{
+    uint64_t h = 0xCBF29CE484222325;
+    for (const char c : text)
+        h = (h ^ uint8_t(c)) * 0x100000001B3;
+    return h;
+}
 
 size_t Count(std::string_view text, std::string_view part)
 {
@@ -116,14 +153,23 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
         return false;
     }
     std::string out = ink::Compact(source);
-    if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
-        Count(out, "25u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1) {
+    if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "let p = i.params;") != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
+        Count(out, "25u") != 0 || Count(out, "28u") != 0 || Count(out, "31u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1 ||
+        Count(out, kInput) != 1 || Count(out, kCorner) != 1 || Count(out, "@location(8)") != 0 || Count(out, "@location(9)") != 0 ||
+        Count(out, "mark") != 0 || Count(out, "slope") != 0 || Count(out, kAfterTexture) != 1) {
         why = "the shader changed";
         return false;
     }
+    const size_t from = out.find(kAfterTexture), to = out.find(kResult);
+    const bool known = to != std::string::npos && to > from && Hash(std::string_view(out).substr(from, to - from)) == kKnownTest;
     out.replace(out.find(kColour), kColour.size(), kColourToon);
     out.replace(out.find(kAlpha), kAlpha.size(), kAlphaMarked);
+    if (known)
+        out.insert(out.find(kAfterTexture), kDrop);
+    out.insert(known ? out.find(kDrop) : out.find(kAfterTexture), kSlope);
     out.insert(out.find(kFragment), kToon);
+    out.insert(out.find(kInput) + kInput.size(), kInputMark);
+    out.insert(out.find(kCorner) + kCorner.size(), kCornerMark);
     if (wide) {
         constexpr std::string_view pos = "o.pos = v.clip;";
         constexpr std::string_view fs = "fn fs(i: VOut) -> FOut {";
@@ -143,12 +189,22 @@ let scene = n >= 1u && n <= 16u && d.x == n * 512u && d.y == n * 448u;
 i.uv.x = select(i.uv.x, i.uv.x * 1.000019 + 0.000019, scene);
 i.screen_uv.x = select(i.screen_uv.x, i.screen_uv.x * 1.000019 + 0.000019, scene);)");
     }
+    // A line break after one of these separates nothing.
+    size_t kept = 0;
+    char last = 0;
+    for (const char c : out) {
+        if (c != '\n' || !std::strchr(";{},", last))
+            out[kept++] = c;
+        last = c;
+    }
+    out.resize(kept);
     if (out.size() > size) {
         why = "no room (" + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes)";
         return false;
     }
     out.resize(size, ' ');
     std::memcpy(text, out.data(), size);
+    why = known ? "" : "the alpha test changed, the second copy of each part runs in full";
     return true;
 }
 
@@ -223,10 +279,10 @@ void KeyDirection(const Lights& l, float side, float* light)
 uint32_t Bits(float v) { return uint32_t(std::clamp(v, 0.0f, 1.0f) * 127.0f + 0.5f); }
 
 // A unit vector's screen part as one whole number a float holds exactly.
-float PackSide(float x, float y)
+four::F PackSide(four::F x, four::F y)
 {
-    const auto part = [](float v) { return uint32_t(std::clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 4095.0f + 0.5f); };
-    return float(part(x) | part(y) << 12);
+    const auto part = [](four::F v) { return four::Whole(four::Clamp(v * 0.5f + 0.5f, 0.0f, 1.0f) * 4095.0f + 0.5f); };
+    return _mm_cvtepi32_ps(__m128i(part(x) | part(y) << 12));
 }
 void UnpackSide(float packed, float& x, float& y)
 {
@@ -281,7 +337,7 @@ Draw Describe(const Lights& l, const float* matrix, const Style& style)
     const float dim = Bright(l.ambient), much = dim > 0.02f ? std::clamp(style.place, 0.0f, 1.0f) : 0.0f;
     uint32_t tone = 0;
     for (int c = 0; c < 3; c++) {
-        const float turned = much > 0.0f ? std::pow(l.ambient[c] / dim * Bright(all) / std::max(all[c], 1.0f), 1.5f) : 1.0f;
+        const float part = much > 0.0f ? l.ambient[c] / dim * Bright(all) / std::max(all[c], 1.0f) : 1.0f, turned = part * std::sqrt(part);
         tone |= Bits((1.0f + (std::clamp(turned, 0.7f, 1.25f) - 1.0f) * much) * (63.0f / 127.0f)) << (7 * c);
     }
     d.tint = -4.0f - float(tone);
@@ -311,24 +367,30 @@ void Angles(const Lights& l, const float* m, const float* n, float* colour, size
     const Camera c = Look(m);
     float key[3];
     KeyDirection(l, side, key);
-    for (size_t i = 0; i < count; i++, n += 3, colour += 4) {
-        colour[0] = Dot(n, key);
-        colour[1] = Dot(n, c.view);
-        colour[2] = PackSide(Dot(n, c.right), Dot(n, c.up));
-    }
+    four::Points(n, colour, count, [&](const float* normal, float* out) {
+        four::F x, y, z, k[3], alpha;
+        four::Columns(normal, x, y, z);
+        four::Columns(out, k[0], k[1], k[2], alpha);
+        const auto along = [&](const float* axis) { return x * axis[0] + y * axis[1] + z * axis[2]; };
+        four::Store(out, along(key), along(c.view), PackSide(along(c.right), along(c.up)), alpha);
+    });
 }
 
-void Mark(const Draw& d, uint8_t* vertex, size_t count)
+void Mark(const Draw& d, uint8_t* vertex, size_t count, bool body)
 {
+    uint8_t style[16];
+    std::memcpy(style, &d.lit, 4);
+    std::memcpy(style + 4, &d.shade, 4);
+    std::memcpy(style + 8, &d.shine, 4);
+    std::memcpy(style + 12, &d.tint, 4);
+    const __m128i all = _mm_loadu_si128(reinterpret_cast<const __m128i*>(style));
+    const uint32_t bits = body ? kMarked | kBody : kMarked;
     for (size_t i = 0; i < count; i++, vertex += 0x44) {
         uint32_t params;
         std::memcpy(&params, vertex + 0x28, 4);
-        params |= kMarked;
+        params |= bits;
         std::memcpy(vertex + 0x28, &params, 4);
-        std::memcpy(vertex + 0x34, &d.lit, 4);
-        std::memcpy(vertex + 0x38, &d.shade, 4);
-        std::memcpy(vertex + 0x3C, &d.shine, 4);
-        std::memcpy(vertex + 0x40, &d.tint, 4);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(vertex + 0x34), all);
     }
 }
 
@@ -497,7 +559,7 @@ struct Output {
     float* data;
 };
 
-std::atomic<bool> g_ready{false}, g_on{false};
+std::atomic<bool> g_ready{false}, g_on{false}, g_glow{false};
 // Written by the plugin, read by the client's threads: a reader takes the newest finished copy.
 Style g_styles[8];
 std::atomic<uint32_t> g_style{0};
@@ -505,7 +567,7 @@ void (*g_light)(const Context*, Output*);
 void* (*g_lightMany)(Vec*, const Context*);
 
 // The converter lights a mesh and returns it on the same thread, so this tells Converted which mesh it has.
-thread_local bool t_head = false;
+thread_local bool t_head = false, t_shines = false;
 thread_local const void* t_mesh = nullptr;
 
 struct LightSet {
@@ -595,10 +657,17 @@ bool Head(const Context& c)
     return bone[0] == 1 && IsHead(c.normals->size, bone[1]);
 }
 
+// Things the client lights like a body, by their points: the two rings of the Chaos Gate and the symbol of a field.
+bool Shines(size_t points)
+{
+    return points == 944 || points == 822 || points == 644;
+}
+
 void Shade(const Context& c, float* colour, size_t count)
 {
     const auto* slot = reinterpret_cast<const uint64_t*>(c.lights);
     t_head = false;
+    t_shines = Shines(c.normals->size);
     if (!Wanted(*c.lights, uint32_t(slot[4])) || c.begin + count > c.normals->size)
         return;
     t_head = Head(c);
@@ -648,35 +717,47 @@ void* LightMany(Vec* out, const Context* c)
     return r;
 }
 
-// One line a minute: what was shaded and what it cost.
+// One line a minute: what was shaded and what it cost. A thread hands its numbers in after every 32nd part.
 void Report(const Vec& v, size_t added, bool head, uint64_t ticks)
 {
-    static std::atomic<uint64_t> next{0}, models{0}, lined{0}, heads{0}, spent{0}, most{0};
-    static std::atomic<uint32_t> nearest{UINT32_MAX}, farthest{0};
+    struct Sums {
+        uint64_t models = 0, lined = 0, heads = 0, spent = 0, most = 0;
+        uint32_t nearest = UINT32_MAX, farthest = 0;
+    };
+    const auto add = [](Sums& to, const Sums& s) {
+        to.models += s.models;
+        to.lined += s.lined;
+        to.heads += s.heads;
+        to.spent += s.spent;
+        to.most = std::max(to.most, s.most);
+        to.nearest = std::min(to.nearest, s.nearest);
+        to.farthest = std::max(to.farthest, s.farthest);
+    };
+    thread_local Sums mine;
     float w;
     std::memcpy(&w, v.data + 12, 4);
     const uint32_t at = uint32_t(std::clamp(w, 0.0f, 1e6f));
-    models.fetch_add(1, std::memory_order_relaxed);
-    lined.fetch_add(added != 0, std::memory_order_relaxed);
-    heads.fetch_add(head, std::memory_order_relaxed);
-    spent.fetch_add(ticks, std::memory_order_relaxed);
-    if (ticks > most.load(std::memory_order_relaxed))
-        most.store(ticks, std::memory_order_relaxed);
-    if (at < nearest.load(std::memory_order_relaxed))
-        nearest.store(at, std::memory_order_relaxed);
-    if (at > farthest.load(std::memory_order_relaxed))
-        farthest.store(at, std::memory_order_relaxed);
-    const uint64_t now = GetTickCount64();
-    uint64_t due = next.load(std::memory_order_relaxed);
-    if (now < due || !next.compare_exchange_strong(due, now + 60000) || !due)
+    add(mine, {1, added != 0, head, ticks, ticks, at, at});
+    if (mine.models < 32)
         return;
-    LARGE_INTEGER hz;
-    QueryPerformanceFrequency(&hz);
-    const uint64_t n = models.exchange(0);
-    Log("toon: %llu parts shaded in the last minute, %llu with a line, %llu heads, distance %u to %u, avg %.1f us, max %.1f us", n,
-        lined.exchange(0), heads.exchange(0), nearest.exchange(UINT32_MAX), farthest.exchange(0),
-        double(spent.exchange(0)) * 1e6 / double(hz.QuadPart) / double(std::max<uint64_t>(n, 1)),
-        double(most.exchange(0)) * 1e6 / double(hz.QuadPart));
+    static std::mutex lock;
+    static uint64_t next = 0;
+    static Sums all;
+    const std::unique_lock held(lock, std::try_to_lock);
+    if (!held)
+        return;
+    add(all, std::exchange(mine, {}));
+    const uint64_t now = GetTickCount64();
+    if (now < next)
+        return;
+    if (std::exchange(next, now + 60000)) {
+        LARGE_INTEGER hz;
+        QueryPerformanceFrequency(&hz);
+        const double us = 1e6 / double(hz.QuadPart);
+        Log("toon: %llu parts shaded in the last minute, %llu with a line, %llu heads, distance %u to %u, avg %.1f us, max %.1f us", all.models,
+            all.lined, all.heads, all.nearest, all.farthest, double(all.spent) * us / double(all.models), double(all.most) * us);
+        all = {};
+    }
 }
 
 // The client's lists come from the process heap, and it frees them there.
@@ -706,8 +787,12 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
         return;
     if (lights && scenery::On())
         place::Check(lights, matrix);
-    if (!Wanted(lights, params))
+    if (!Wanted(lights, params)) {
+        if (lights && !(params & kSkip) && !t_shines && g_glow.load(std::memory_order_relaxed))
+            for (size_t i = 0; i < r->vertices.size; i++)
+                r->vertices.data[i * 0x44 + 0x2B] |= kBody >> 24;
         return;
+    }
     LARGE_INTEGER start, end;
     QueryPerformanceCounter(&start);
     Style style = g_styles[g_style.load(std::memory_order_acquire)];
@@ -717,7 +802,7 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
     const Draw draw = Describe(*lights, matrix, style);
     if (head && inklog::On())
         LogHead(*lights, draw, r->vertices);
-    Mark(draw, r->vertices.data, r->vertices.size);
+    Mark(draw, r->vertices.data, r->vertices.size, !t_shines);
     size_t added = 0;
     if (style.line) {
         thread_local std::vector<uint8_t> vertex;
@@ -934,6 +1019,12 @@ std::atomic<int> g_state{kNotAsked};
 
 } // namespace
 
+void Glowing(bool on)
+{
+    if (g_glow.exchange(on) != on)
+        scenery::Redo();
+}
+
 void Install(bool vulkan)
 {
     static std::atomic<bool> done{false};
@@ -980,6 +1071,8 @@ void Install(bool vulkan)
         g_state = kNoMatch;
         return;
     }
+    if (!why.empty())
+        Log("toon: %s", why.c_str());
     if (!write(copy)) {
         Log("toon: off, the shader text could not be written (%lu)", GetLastError());
         g_state = kNoMatch;
@@ -993,6 +1086,9 @@ void Install(bool vulkan)
         return;
     }
     Log("toon: cel shading added to the scene shader at +0x%llX", (unsigned long long)(text - image));
+    // skip_hidden=0 is for graphics cards on which the promise in earlyz.h shows faults.
+    if (GetPrivateProfileIntW(L"celshading", L"skip_hidden", 1, ini.c_str()) != 0)
+        earlyz::Arm(copy);
     g_ready = true;
     g_state = kReady;
     HookFlat(uint64_t(image));
