@@ -35,7 +35,7 @@ constexpr std::string_view kBegin = "@group(0) @binding(0) var tex: texture_2d<f
 constexpr std::string_view kLast = "o.depth = floor(i.pos.z * 4294967296.0) / 4294967296.0;";
 constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
-constexpr std::string_view kColourToon = "var vc = i.colour;\nif ((p & 0x2800000u) == 0x2000000u) { vc = toon(i, t.rgb); }";
+constexpr std::string_view kColourToon = "var vc = i.colour;\nif ((p & 0x2800000u) == 0x2000000u) { vc = toon(i, t.rgb, slope); }";
 constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
 constexpr std::string_view kAlphaMarked = "(floor(clamp(a * 0.498046875 + 0.375 - i.mark * 0.25, 0.0, 63.0)) * 4.0 + i.mark) / 255.0);\n"
                                           "if (((p & 0x10000000u) != 0u) & (a < 0.75)) { discard; }";
@@ -56,18 +56,28 @@ constexpr uint32_t kMarked = 1u << 25;
 constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
 // A character or a monster. Unused by the client.
 constexpr uint32_t kBody = 1u << 31;
-// A slope needs the points beside it, and fxc moves it into a branch that alone uses it. So the tests that differ between
-// points use their slopes themselves.
+// The client draws every part twice, the second time (bit 19) only for the points that fail the alpha test, and drops all
+// others at the end of its shader. This drops them right after the texture is read, for the test nearly all parts have (0xBC:
+// texture times colour, at least the limit).
+// A slope needs the points beside it, and fxc moves it into a branch that alone uses it. So the slopes are taken before any
+// point is dropped, and the tests that differ between points use them.
+constexpr std::string_view kAfterTexture = "if ((i.params & (1u << 21u)) != 0u) {";
+constexpr std::string_view kEarly = R"(var slope = vec2f();
+if ((i.params & 0x2800000u) == 0x2000000u) { slope = fwidth(vec2f(i.colour.r, abs(i.colour.g))); }
+if ((i.params & 0x6800FFu) == 0x800BCu) {
+if ((select(t.a * 127.5, 128.0, t.a >= 1.0) * floor(i.colour.a + 0.03125) >= f32((i.params >> 1u) & 0x7F80u)) & (slope.x + slope.y >= 0.0)) { discard; return FOut(); }
+}
+)";
 constexpr std::string_view kToon = R"(fn scene_mark(p: u32, w: f32) -> f32 { return select(2.0 - f32((p >> 28u) & 2u) - f32(p >> 31u), 3.0, w == 1.0 && (p & 0x40C00000u) == 0u); }
 fn toon_parts(v: f32) -> vec4f {
 let q = floor(v * vec3f(1.0 / 128.0, 1.0 / 16384.0, 1.0 / 2097152.0));
 return vec4f((vec3f(v, q.xy) - q * 128.0) / 127.0, q.z / 7.0);
 }
-fn toon(i: VOut, t: vec3f) -> vec4f {
+fn toon(i: VOut, t: vec3f, slope: vec2f) -> vec4f {
 let k = i.colour.r;
 let e = abs(i.colour.g);
-let w = fwidth(k) + 0.005;
-let v = fwidth(e) + 0.01;
+let w = slope.x + 0.005;
+let v = slope.y + 0.01;
 let c = unpack4x8unorm(i.region);
 let s = i.pattern_blend;
 if (s.z == -1.0) { return vec4f(c.rgb * 128.0, i.colour.a); }
@@ -135,12 +145,13 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
     if (Count(out, kFragment) != 1 || Count(out, kColour) != 1 || Count(out, "let p = i.params;") != 1 || Count(out, "toon") != 0 || Count(out, "i.colour") != 1 ||
         Count(out, "25u") != 0 || Count(out, "28u") != 0 || Count(out, "31u") != 0 || Count(out, kAlpha) != 1 || Count(out, "if (i.pattern_blend.z > 0.0) {") != 1 ||
         Count(out, kInput) != 1 || Count(out, kCorner) != 1 || Count(out, "@location(8)") != 0 || Count(out, "@location(9)") != 0 ||
-        Count(out, "mark") != 0) {
+        Count(out, "mark") != 0 || Count(out, "slope") != 0 || Count(out, kAfterTexture) != 1) {
         why = "the shader changed";
         return false;
     }
     out.replace(out.find(kColour), kColour.size(), kColourToon);
     out.replace(out.find(kAlpha), kAlpha.size(), kAlphaMarked);
+    out.insert(out.find(kAfterTexture), kEarly);
     out.insert(out.find(kFragment), kToon);
     out.insert(out.find(kInput) + kInput.size(), kInputMark);
     out.insert(out.find(kCorner) + kCorner.size(), kCornerMark);
@@ -163,6 +174,15 @@ let scene = n >= 1u && n <= 16u && d.x == n * 512u && d.y == n * 448u;
 i.uv.x = select(i.uv.x, i.uv.x * 1.000019 + 0.000019, scene);
 i.screen_uv.x = select(i.screen_uv.x, i.screen_uv.x * 1.000019 + 0.000019, scene);)");
     }
+    // A line break after one of these separates nothing.
+    size_t kept = 0;
+    char last = 0;
+    for (const char c : out) {
+        if (c != '\n' || !std::strchr(";{},", last))
+            out[kept++] = c;
+        last = c;
+    }
+    out.resize(kept);
     if (out.size() > size) {
         why = "no room (" + std::to_string(out.size()) + " of " + std::to_string(size) + " bytes)";
         return false;
