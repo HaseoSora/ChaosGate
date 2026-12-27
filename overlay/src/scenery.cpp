@@ -118,6 +118,8 @@ std::atomic<uint32_t> g_look{1}, g_since{1};
 // When the area's light last changed, 0 once handled. Every part is redrawn within kView of it.
 std::atomic<uint64_t> g_relit{0};
 constexpr uint64_t kQuarter = 250, kView = 100;
+// When the votes are counted next.
+std::atomic<uint64_t> g_due{0};
 
 void Judge(uint64_t now)
 {
@@ -156,7 +158,6 @@ void Judge(uint64_t now)
 // Maps borrow props from other maps, so the pieces vote by size and one sun lights the whole map.
 void Vote(size_t piece, size_t count)
 {
-    static std::atomic<uint64_t> next{0};
     const uint64_t now = GetTickCount64();
     if (const uint64_t entered = g_entering.load(std::memory_order_relaxed)) {
         if (kSuns[piece].from != kField && now - entered < 20000)
@@ -167,17 +168,19 @@ void Vote(size_t piece, size_t count)
     g_points[piece].store(uint32_t(count), std::memory_order_relaxed);
     g_seen[piece].store(g_look.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_drawn[piece].store(now, std::memory_order_relaxed);
-    uint64_t due = next.load(std::memory_order_relaxed);
+    uint64_t due = g_due.load(std::memory_order_relaxed);
     const uint64_t relit = g_relit.load(std::memory_order_relaxed);
-    if ((now >= due || (relit && now >= relit + kView)) && next.compare_exchange_strong(due, now + kQuarter))
+    if ((now >= due || (relit && now >= relit + kView)) && g_due.compare_exchange_strong(due, now + kQuarter))
         Judge(now);
 }
 
-// A piece votes eight times a second, and at once when the light changes. Looking it up reads all over its memory.
+// Looking a piece up reads all over its memory, so it votes eight times a second. A new light only counts votes after it.
 bool Voted(const uint8_t* normals, uint64_t now)
 {
+    if (g_relit.load(std::memory_order_relaxed) || now >= g_due.load(std::memory_order_relaxed))
+        return false;
     static std::atomic<uint64_t> table[1024];
-    const uint64_t piece = (uint64_t(normals) >> 3) * 0x9E3779B97F4A7C15, turn = (now >> 7) + g_relit.load(std::memory_order_relaxed) + g_entering.load(std::memory_order_relaxed);
+    const uint64_t piece = (uint64_t(normals) >> 3) * 0x9E3779B97F4A7C15, turn = (now >> 7) + g_entering.load(std::memory_order_relaxed);
     std::atomic<uint64_t>& last = table[piece >> 54];
     const uint64_t key = (piece ^ turn * 0xFF51AFD7ED558CCD) | 1;
     if (last.load(std::memory_order_relaxed) == key)
