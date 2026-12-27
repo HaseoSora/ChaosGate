@@ -1,9 +1,12 @@
 #include "shadow.h"
 
+#include <emmintrin.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 #ifndef CG_INK_STANDALONE
 #include <windows.h>
@@ -49,12 +52,49 @@ fn hidden(depth: f32) -> f32 {
 }
 @fragment fn count(face: Face) -> @location(0) f32 {
     let uv = face.screen.xy / inputs.dimensions.xy;
-    let p = mix(inputs.capture.xy, inputs.capture.zw, uv);
+    var area = inputs.capture;
+    if (area.w > inputs.dimensions.w) { area = vec4<f32>(area.x, 0., area.z, inputs.dimensions.w); }
+    let p = mix(area.xy, area.zw, uv);
     if any(p < vec2<f32>(0.)) || any(p >= inputs.dimensions.zw) { discard; }
     let depth = textureLoad(scene_depth, vec2<i32>(p), 0).r;
     let fade = floor(hidden(depth) * 8. + 0.5);
     if face.z <= depth || fade > 7. { discard; }
     return face.increment * (1. - fade / 64.);
+}
+)";
+
+// The client's rectangle over the picture, cut down to the part shadows can reach (see Carry).
+const std::string_view kQuad = R"(
+struct Quad {
+    @builtin(position) screen: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+fn corner(index: u32) -> vec2<f32> {
+    let at = array<vec2<f32>, 6>(vec2<f32>(0.,0.), vec2<f32>(1.,0.),
+        vec2<f32>(0.,1.), vec2<f32>(0.,1.), vec2<f32>(1.,0.), vec2<f32>(1.,1.))[index];
+    let unit = inputs.dimensions.w / 7340032.;
+    let far = u32(max((inputs.capture.w - inputs.dimensions.w) / unit + 0.5, 0.));
+    if (inputs.weights.z <= 0. || far == 0u) { return at; }
+    let near = u32(inputs.capture.y / unit + 0.5);
+    let low = vec2<f32>(vec2<u32>(near & 127u, near >> 7u));
+    let high = vec2<f32>(vec2<u32>(far & 127u, far >> 7u) + vec2<u32>(1u));
+    return select(low, high, at > vec2<f32>(0.)) / 128.;
+}
+@vertex fn whole(@builtin(vertex_index) index: u32) -> Quad {
+    var result: Quad;
+    result.uv = corner(index);
+    result.screen = vec4<f32>(result.uv * vec2<f32>(2.,-2.) + vec2<f32>(-1.,1.), 0.,1.);
+    return result;
+}
+@vertex fn placed(@builtin(vertex_index) index: u32) -> Quad {
+    var result: Quad;
+    result.uv = corner(index);
+    var area = inputs.destination;
+    if (inputs.weights.z > 0. && area.w > inputs.dimensions.w) { area = vec4<f32>(area.x, 0., area.z, inputs.dimensions.w); }
+    let p = mix(area.xy, area.zw, result.uv);
+    result.screen = vec4<f32>(p / inputs.dimensions.zw * vec2<f32>(2.,-2.)
+        + vec2<f32>(-1.,1.), 0.,1.);
+    return result;
 }
 )";
 
@@ -116,6 +156,66 @@ float Pack(const Style& style, const float* ambient, uint32_t floor)
     return float(std::max(n, 1u));
 }
 
+void Carry(const float* low, const float* high, const float* size, float* capture)
+{
+    // The soft edge reaches 7 points of the finer mask further, and reading between points one more.
+    constexpr float kRoom = 9.0f / 1024.0f;
+    const auto step = [](float v) { return uint32_t(std::clamp(v, 0.0f, 127.0f)); };
+    uint32_t near_ = 0, far_ = 0;
+    for (int c = 0; c < 2; c++) {
+        near_ |= step(std::floor((low[c] / size[c] - kRoom) * 128.0f)) << 7 * c;
+        far_ |= step(std::ceil((high[c] / size[c] + kRoom) * 128.0f) - 1.0f) << 7 * c;
+    }
+    // 0 stands for the whole picture.
+    far_ = std::max(far_, 1u);
+    if (low[0] > high[0])
+        near_ = 0;
+    capture[1] = float(near_) / 16384.0f;
+    capture[3] = kHeight + float(far_) / 16384.0f;
+}
+
+uint64_t Keep(Polygon* polygons, uint64_t count, const float* size, float* low, float* high)
+{
+    const auto two = [](const float* a, const float* b) {
+        return _mm_loadh_pi(_mm_castsi128_ps(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(a))), reinterpret_cast<const __m64*>(b));
+    };
+    const __m128 zero = _mm_setzero_ps(), edge = two(size, size);
+    __m128 least = two(low, low), most = two(high, high);
+    for (uint64_t i = 0; i < count;) {
+        // Each face has its own memory, mostly over two cache lines.
+        if (i + 16 < count) {
+            const char* next = reinterpret_cast<const char*>(polygons[i + 16].points);
+            _mm_prefetch(next, _MM_HINT_T0);
+            _mm_prefetch(next + 40, _MM_HINT_T0);
+        }
+        const Polygon& p = polygons[i];
+        bool in = p.count >= 3;
+        if (in) {
+            const __m128 one = two(p.points[0], p.points[1]), other = two(p.points[2], p.points[p.count > 3 ? 3 : 2]);
+            __m128 a = _mm_min_ps(one, other), b = _mm_max_ps(one, other);
+            for (uint64_t k = 4; k < p.count; k++) {
+                const __m128 at = two(p.points[k], p.points[k]);
+                a = _mm_min_ps(a, at);
+                b = _mm_max_ps(b, at);
+            }
+            a = _mm_min_ps(a, _mm_movehl_ps(a, a));
+            b = _mm_max_ps(b, _mm_movehl_ps(b, b));
+            in = !(_mm_movemask_ps(_mm_or_ps(_mm_cmple_ps(b, zero), _mm_cmpge_ps(a, edge))) & 3);
+            if (in) {
+                least = _mm_min_ps(least, a);
+                most = _mm_max_ps(most, b);
+            }
+        }
+        if (in)
+            i++;
+        else
+            std::swap(polygons[i], polygons[--count]);
+    }
+    _mm_storel_pi(reinterpret_cast<__m64*>(low), least);
+    _mm_storel_pi(reinterpret_cast<__m64*>(high), most);
+    return count;
+}
+
 uint8_t FogCode(float slope, float base)
 {
     if (!(slope < 0.0f))
@@ -136,22 +236,25 @@ uint32_t FogFloor(float least)
 #ifndef CG_INK_STANDALONE
 namespace {
 
-// Each shader part: its length and how the text begins.
+// Each shader part: its length and how the text begins. The last two are the same text.
 struct Part {
     uint32_t length;
     std::string_view begins, ours;
 };
+constexpr std::string_view kQuadBegins = "\nstruct Quad {\n    @builtin(position) screen: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n}\nfn corner(";
 const Part kParts[] = {
     {0x3C1, "\n// Unfiltered float bindings", kCount},
     {0xE0, "\n@group(0) @binding(1) var winding", kSelect},
     {0x11F, "\n@group(0) @binding(1) var opacity", kDarken},
+    {0x341, kQuadBegins, kQuad},
+    {0x341, kQuadBegins, kQuad},
 };
 // text: pointer and length of each shader part. weights: mov qword [rbp+118h], 0, whose immediate is replaced.
 struct Places {
     uint32_t text[std::size(kParts)], call, pass, weights;
 };
 // Where client 0.1.825a has them; anywhere else is searched for and must match once.
-constexpr Places kKnown = {{0x3770F70, 0x37713D0, 0x3771538}, 0xB01E40, 0xB29FA0, 0xB2A7DA};
+constexpr Places kKnown = {{0x3770F70, 0x37713D0, 0x3771538, 0x37713C0, 0x3771528}, 0xB01E40, 0xB29FA0, 0xB2A7DA};
 constexpr char kPassSig[] = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 08 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 BD 70 02 00 00";
 constexpr char kCallSig[] = "E8 ?? ?? ?? ?? 90 48 89 FA 45 31 E4";
 constexpr char kWeightsSig[] = "C7 85 10 01 00 00 00 00 00 00 F3 0F 11 95 14 01 00 00";
@@ -159,11 +262,13 @@ constexpr uint32_t kWeightsSkip = 0x12;
 constexpr uint8_t kWeightsCode[] = {0x48, 0xC7, 0x85, 0x18, 0x01, 0x00, 0x00, 0, 0, 0, 0};
 
 struct Group {
-    uint8_t polygons[0x30];
+    uint8_t first[0x20];
+    Polygon* polygons;
+    uint64_t count;
     uint8_t opacity;
     uint8_t rest[7];
 };
-static_assert(sizeof(Group) == 0x38);
+static_assert(sizeof(Group) == 0x38 && offsetof(Group, polygons) == 0x20 && offsetof(Group, opacity) == 0x30);
 struct Shadows {
     uint64_t tapCapacity;
     float (*taps)[2];
@@ -218,6 +323,7 @@ void Report(const Shadows& s)
         s.capture[0], s.capture[1], s.capture[2], s.capture[3]);
 }
 
+// g and h are the size of the picture, i the render scale.
 void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i, uint64_t j,
            Shadows* s)
 {
@@ -235,11 +341,21 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
         return g_pass(a, b, c, d, e, f, g, h, i, j, s);
     // One centred tap. 128 is a full shadow; the client fades some with less.
     uint8_t opacity[kMost];
+    uint64_t polygons[kMost];
     const uint64_t groups = std::min(s->groupCount, kMost);
+    const float size[2] = {float(s->width), float(s->height)};
+    float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
     for (uint64_t n = 0; n < groups; n++) {
-        opacity[n] = s->groups[n].opacity;
-        s->groups[n].opacity = uint8_t(std::min(opacity[n] * 255u / 128u, 255u));
+        Group& group = s->groups[n];
+        opacity[n] = group.opacity;
+        polygons[n] = group.count;
+        group.opacity = uint8_t(std::min(opacity[n] * 255u / 128u, 255u));
+        group.count = std::max<uint64_t>(Keep(group.polygons, group.count, size, low, high), std::min<uint64_t>(group.count, 1));
     }
+    float capture[4];
+    std::memcpy(capture, s->capture, sizeof capture);
+    if (groups == s->groupCount && capture[1] == 0.0f && capture[3] == kHeight && uint32_t(h) == 448u * std::max(uint32_t(i), 1u))
+        Carry(low, high, size, s->capture);
     const uint8_t alpha = s->alpha;
     s->alpha = g_fog;
     s->width *= 4;
@@ -255,8 +371,11 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
     s->width /= 4;
     s->height /= 4;
     std::memcpy(s->taps[0], tap, sizeof tap);
-    for (uint64_t n = 0; n < groups; n++)
+    std::memcpy(s->capture, capture, sizeof capture);
+    for (uint64_t n = 0; n < groups; n++) {
         s->groups[n].opacity = opacity[n];
+        s->groups[n].count = polygons[n];
+    }
     return r;
 }
 
@@ -301,28 +420,31 @@ void Install(uint64_t image)
         return t->size == part.length && t->data >= data && t->data + part.length <= data + size &&
                std::string_view(t->data, part.length).starts_with(part.begins);
     };
-    // The text must be in the client once, and so must the pointer to it.
-    const auto search = [&](const Part& part) -> Text* {
+    // The text must be in the client once, and as many pointers to it as we have parts of it.
+    const auto search = [&](size_t which) -> Text* {
+        const Part& part = kParts[which];
         const size_t at = all.find(part.begins);
         if (at == std::string_view::npos || all.find(part.begins, at + 1) != std::string_view::npos)
             return nullptr;
-        Text* only = nullptr;
+        size_t before = 0, uses = 0, found = 0;
+        for (size_t n = 0; n < kCountOfParts; n++) {
+            uses += kParts[n].begins == part.begins;
+            before += n < which && kParts[n].begins == part.begins;
+        }
+        Text* mine = nullptr;
         for (size_t n = 0; n + sizeof(Text) <= size; n += 8) {
             Text* t = reinterpret_cast<Text*>(data + n);
-            if (t->data != data + at)
-                continue;
-            if (only)
-                return nullptr;
-            only = t;
+            if (t->data == data + at && found++ == before)
+                mine = t;
         }
-        return only && holds(only, part) ? only : nullptr;
+        return found == uses && holds(mine, part) ? mine : nullptr;
     };
     Text* text[kCountOfParts];
     for (size_t n = 0; known && n < kCountOfParts; n++) {
         char* at = reinterpret_cast<char*>(image + kKnown.text[n]);
         text[n] = reinterpret_cast<Text*>(at);
         if (at < data || at + sizeof(Text) > data + size || !holds(text[n], kParts[n]))
-            text[n] = search(kParts[n]);
+            text[n] = search(n);
         known = text[n] != nullptr;
     }
     if (!known) {
