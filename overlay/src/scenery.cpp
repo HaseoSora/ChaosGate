@@ -49,8 +49,10 @@ Style g_style{};
 // Pieces the game adds itself take the light of the map they stand in.
 std::atomic<uint8_t> g_sun{kNoSun};
 
-// Until when every part is made again, in milliseconds.
-std::atomic<uint64_t> g_redo{0};
+// Until when every part is made again: in milliseconds, and in frames for a slow PC.
+std::atomic<uint64_t> g_redo{0}, g_redoFrame{0};
+
+uint64_t Frame() { return stats.presents.load(std::memory_order_relaxed); }
 
 double Seconds()
 {
@@ -113,15 +115,17 @@ std::atomic<uint64_t> g_entering{0};
 constexpr size_t kPieces = std::size(kSuns);
 constexpr uint32_t kFew = 8, kMemory = 12;
 std::atomic<uint32_t> g_seen[kPieces], g_points[kPieces];
-std::atomic<uint64_t> g_drawn[kPieces];
+std::atomic<uint64_t> g_drawn[kPieces], g_frame[kPieces];
 std::atomic<uint32_t> g_look{1}, g_since{1};
-// When the area's light last changed, 0 once handled. Every part is redrawn within kView of it.
-std::atomic<uint64_t> g_relit{0};
+// When the area's light last changed, the first whole frame under it, 0 once handled, and the first frame from then on that
+// drew any of the map. The votes count after kView, and never before that frame is done.
+std::atomic<uint64_t> g_relitAt{0}, g_relit{0}, g_shown{0};
 constexpr uint64_t kQuarter = 250, kView = 100;
 // When the votes are counted next.
 std::atomic<uint64_t> g_due{0};
 
-void Judge(uint64_t now)
+// whole: every piece has voted under the new light.
+void Judge(uint64_t now, bool whole)
 {
     static int before = -1;
     const uint32_t look = g_look.load(std::memory_order_relaxed);
@@ -133,13 +137,13 @@ void Judge(uint64_t now)
             same += kSuns[i].from == current;
         }
     uint64_t relit = g_relit.load(std::memory_order_relaxed);
-    const bool light = relit && now >= relit + kView && g_relit.compare_exchange_strong(relit, 0);
-    // New light, or many pieces and none of the current map: maybe a new area.
-    const uint64_t from = light ? relit + 1 : here >= kFew && !same ? now - kQuarter + 1 : 0;
+    const bool light = whole && relit && g_relit.compare_exchange_strong(relit, 0);
+    // Many pieces and none of the current map: maybe a new area.
+    const uint64_t from = here >= kFew && !same ? now - kQuarter + 1 : 0;
     const uint32_t since = g_since.load(std::memory_order_relaxed);
     uint64_t votes[kField + 1] = {};
     for (size_t i = 0; i < kPieces; i++) {
-        if (g_drawn[i].load(std::memory_order_relaxed) < from)
+        if (light ? g_frame[i].load(std::memory_order_relaxed) < relit : g_drawn[i].load(std::memory_order_relaxed) < from)
             g_seen[i] = 0;
         const uint32_t seen = g_seen[i].load(std::memory_order_relaxed);
         // Dungeon props are common in towns, town pieces are rare in dungeons.
@@ -168,10 +172,18 @@ void Vote(size_t piece, size_t count)
     g_points[piece].store(uint32_t(count), std::memory_order_relaxed);
     g_seen[piece].store(g_look.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_drawn[piece].store(now, std::memory_order_relaxed);
+    const uint64_t frame = Frame(), relit = g_relit.load(std::memory_order_relaxed);
+    g_frame[piece].store(frame, std::memory_order_relaxed);
+    bool whole = false;
+    if (relit && frame >= relit) {
+        uint64_t shown = g_shown.load(std::memory_order_relaxed);
+        if (shown < relit && g_shown.compare_exchange_strong(shown, frame))
+            shown = frame;
+        whole = frame > shown && now >= g_relitAt.load(std::memory_order_relaxed) + kView;
+    }
     uint64_t due = g_due.load(std::memory_order_relaxed);
-    const uint64_t relit = g_relit.load(std::memory_order_relaxed);
-    if ((now >= due || (relit && now >= relit + kView)) && g_due.compare_exchange_strong(due, now + kQuarter))
-        Judge(now);
+    if ((now >= due || whole) && g_due.compare_exchange_strong(due, now + kQuarter))
+        Judge(now, whole);
 }
 
 // Looking a piece up reads all over its memory, so it votes eight times a second. A new light only counts votes after it.
@@ -707,7 +719,11 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
 
 void SetReady() { g_ready = true; }
 
-void Redo() { g_redo.store(GetTickCount64() + 200, std::memory_order_relaxed); }
+void Redo()
+{
+    g_redo.store(GetTickCount64() + 200, std::memory_order_relaxed);
+    g_redoFrame.store(Frame() + 3, std::memory_order_relaxed);
+}
 
 // Once a tick is enough to notice another sun or camera.
 static bool Changed(uint64_t tick)
@@ -733,8 +749,10 @@ static bool Changed(uint64_t tick)
     if (change <= 0.02f)
         return false;
     std::memcpy(before, now, sizeof before);
-    if (light > 0.02f)
-        g_relit = tick;
+    if (light > 0.02f) {
+        g_relitAt = tick;
+        g_relit = Frame() + 1;
+    }
     Refill(nullptr);
     Redo();
     return true;
@@ -743,7 +761,7 @@ static bool Changed(uint64_t tick)
 bool Stale(const float* clip)
 {
     const uint64_t tick = GetTickCount64();
-    if (tick < g_redo.load(std::memory_order_relaxed))
+    if (tick < g_redo.load(std::memory_order_relaxed) || Frame() < g_redoFrame.load(std::memory_order_relaxed))
         return true;
     if (!On())
         return false;
