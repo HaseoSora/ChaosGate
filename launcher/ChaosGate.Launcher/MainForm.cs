@@ -867,6 +867,8 @@ public sealed class MainForm : Form
     // Launch arguments from the last successful bridge update, used by the Play that follows it.
     private OfficialLaunch? _official;
 
+    public const string NoAnswerText = "The server doesn't answer. It may be down, or a download or stream is filling your connection.";
+
     private bool CheckBridge(BridgeResult r, string what)
     {
         switch (r.Status)
@@ -878,7 +880,7 @@ public sealed class MainForm : Form
                 SetBusy(false, (r.Error ?? "ChaosGate doesn't support this version of the official launcher yet.") + " Press \"Official launcher\" instead.");
                 return false;
             default:
-                SetBusy(false, what + ": " + (r.Error ?? "unknown error"));
+                SetBusy(false, r.Values.ContainsKey("no-answer") ? NoAnswerText : what + ": " + (r.Error ?? "unknown error"));
                 Program.Log("bridge: " + what + ": " + System.Text.RegularExpressions.Regex.Replace(r.Error ?? "unknown error", @"'[^']*[\\/]([^'\\/]+)'", "'$1'"));
                 return false;
         }
