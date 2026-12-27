@@ -85,8 +85,10 @@ struct Constants {
 };
 void Fill(Constants& c, const Plan& plan, uint32_t width, uint32_t height);
 
+// More alpha than this is a window the client drew over the scene (ink.cpp). Two bits of alpha have no room for that.
+constexpr float WindowAlpha(bool twoBits) { return twoBits ? 2.0f : 0.998f; }
 // The glow's passes: a blur along (dx, dy), else dx = dy = 0.
-void Fill(Constants& c, const GlowPlan& plan, uint32_t width, uint32_t height, float dx, float dy);
+void Fill(Constants& c, const GlowPlan& plan, uint32_t width, uint32_t height, float window, float dx, float dy);
 // Draws the glow's squares of one class (post_glow_tile.vert), six vertices each.
 enum : uint32_t { kGlowAlpha = 0, kGlowLight = 1 };
 void FillTiles(Constants& c, const GlowPlan& plan, uint32_t what);

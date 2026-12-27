@@ -304,7 +304,7 @@ void Fill(Constants& p, const Plan& plan, uint32_t width, uint32_t height)
     p.warp[1] = 0.75f * q.curvature;
 }
 
-void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, float dx, float dy)
+void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, float window, float dx, float dy)
 {
     p = {};
     p.picture[0] = plan.px;
@@ -319,6 +319,7 @@ void Fill(Constants& p, const GlowPlan& plan, uint32_t width, uint32_t height, f
     p.grid[2] = 1.0f / (float)width;
     p.grid[3] = 1.0f / (float)height;
     p.look[0] = 14.0f * plan.strength;
+    p.look[1] = window;
     p.look[3] = plan.srgb ? 1.0f : 0.0f;
 }
 

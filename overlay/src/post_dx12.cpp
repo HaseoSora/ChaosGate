@@ -1120,6 +1120,7 @@ void RecordGlow(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource
             picture{(LONG)plan.px, (LONG)plan.py, (LONG)(plan.px + plan.pw), (LONG)(plan.py + plan.ph)};
         const D3D12_GPU_DESCRIPTOR_HANDLE frame = p.direct ? g.bbSrvGpu[slot] : g.srvGpu;
         const UINT squares = plan.tilesW * plan.tilesH * 6;
+        const float window = WindowAlpha(g.copyFormat == DXGI_FORMAT_R10G10B10A2_UNORM);
         D3D12_RESOURCE_BARRIER b[4];
         UINT n = 0;
         const auto move = [&](int i, D3D12_RESOURCE_STATES to) {
@@ -1145,7 +1146,7 @@ void RecordGlow(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource
         flush();
         const D3D12_CPU_DESCRIPTOR_HANDLE both[2] = {p.rtv[kA], p.rtv[kMarked]};
         list->OMSetRenderTargets(2, both, FALSE, nullptr);
-        Fill(c, plan, t.width, t.height, 0.0f, 0.0f);
+        Fill(c, plan, t.width, t.height, window, 0.0f, 0.0f);
         DrawInto(list, all, p.down, frame, c);
 
         move(kA, read);
@@ -1153,14 +1154,14 @@ void RecordGlow(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource
         move(kB, draw);
         flush();
         list->OMSetRenderTargets(1, &p.rtv[kB], FALSE, nullptr);
-        Fill(c, plan, t.width, t.height, 1.0f, 0.0f);
+        Fill(c, plan, t.width, t.height, window, 1.0f, 0.0f);
         DrawInto(list, all, p.blur, p.srvGpu[kA], c);
 
         move(kB, read);
         move(kA, draw);
         flush();
         list->OMSetRenderTargets(1, &p.rtv[kA], FALSE, nullptr);
-        Fill(c, plan, t.width, t.height, 0.0f, 1.0f);
+        Fill(c, plan, t.width, t.height, window, 0.0f, 1.0f);
         DrawInto(list, all, p.blur, p.srvGpu[kB], c);
 
         move(kA, read);
