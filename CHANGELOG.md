@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.8.45
+
+- Plugin makers can update their own plugins without waiting for us. We still check every new plugin before it's listed.
+- The saved login is filled in at once, so a key press or click can't mess it up.
+- With the renderer on Automatic, ChaosGate also loads when your PC can't run Vulkan.
+- Plugin installs wait while your antivirus checks the new files.
+- Texture packs also change the start screen on DX12.
+- Fragment Ultrawide on Vulkan keeps the chat background in place at every chat size. By HaseoSora.
+- Inkwell: cleaner shadows, spells light up the room, and lights have a soft glow. Needs Inkwell 0.9.3.
+- Inkwell: water isn't dark anymore, and outlines also work with FXAA.
+- Inkwell: characters no longer turn blue when the game starts fast on DX12.
+- Inkwell runs faster.
+
 ## 0.8.44
 
 - Plugins no longer run out of memory watch slots. Custom HUD, Area Map and other plugins work together.
