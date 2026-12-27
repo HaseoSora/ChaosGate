@@ -973,7 +973,11 @@ std::atomic<int> g_state{kNotAsked};
 
 } // namespace
 
-void Glowing(bool on) { g_glow = on; }
+void Glowing(bool on)
+{
+    if (g_glow.exchange(on) != on)
+        scenery::Redo();
+}
 
 void Install(bool vulkan)
 {
