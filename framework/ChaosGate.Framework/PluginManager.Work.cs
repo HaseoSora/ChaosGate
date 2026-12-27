@@ -33,6 +33,7 @@ internal static partial class PluginManager
 
     private static readonly Dictionary<string, CopyJob> Copies = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentQueue<CopyJob> Copied = new();
+    private static readonly TimeSpan HeldFilesWait = TimeSpan.FromSeconds(20);
     private static Task<List<FolderHash>>? _scan;
 
     public static bool IsInstalling(string name) => Copies.ContainsKey(name);
@@ -351,7 +352,7 @@ internal static partial class PluginManager
     }
 
     // Worker.
-    private static void RunCopy(CopyJob j)
+    private static async Task RunCopy(CopyJob j)
     {
         try
         {
@@ -370,6 +371,15 @@ internal static partial class PluginManager
             {
                 m.Directory = j.Target;
                 j.Prepared = Prepare(m, j.Tree, j.Staging);
+            }
+            // The render thread cannot wait for held files, so its rename only runs after one here went through.
+            if (!j.TreeMismatch && j.Error == null && !j.Cancelled)
+            {
+                var free = $"{j.Target}.{NewTag()}.new";
+                j.Error = await PluginFiles.MoveWhenFree(j.Staging, free, HeldFilesWait, () => j.Cancelled,
+                    why => Host.Log($"{j.Name} {j.Version}: install waits, the new files are in use: {why}")).ConfigureAwait(false);
+                if (j.Error == null)
+                    j.Staging = free;
             }
         }
         catch (Exception ex)

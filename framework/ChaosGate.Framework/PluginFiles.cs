@@ -49,6 +49,30 @@ internal static class PluginFiles
                 CopyDirectory(d.FullName, Path.Combine(to, d.Name));
     }
 
+    /// <summary>Renames a folder, tried again until the window ends: a virus scanner holding a file inside blocks the rename. Null when done, else why not.</summary>
+    public static async Task<string?> MoveWhenFree(string from, string to, TimeSpan window, Func<bool> cancelled, Action<string> waiting)
+    {
+        var until = Environment.TickCount64 + (long)window.TotalMilliseconds;
+        for (var delay = 50; ; delay = Math.Min(delay * 2, 1000))
+        {
+            try
+            {
+                Directory.Move(from, to);
+                return null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (ex is DirectoryNotFoundException || cancelled())
+                    return ex.Message;
+                if (Environment.TickCount64 >= until)
+                    return ex.Message + " Another program may be using the files, often an antivirus.";
+                if (delay == 50)
+                    waiting(ex.Message);
+            }
+            await Task.Delay(delay).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>True for install staging names: "Name.tag.new" or "Name.tag.old" with an 8-digit hex tag, or the untagged legacy "Name.new" or "Name.old".</summary>
     public static bool ParseStaging(string folder, out string name, out bool isNew, out bool tagged)
     {
