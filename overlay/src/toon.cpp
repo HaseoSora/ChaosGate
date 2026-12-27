@@ -48,13 +48,15 @@ constexpr size_t kMaxText = 0x4000;
 // The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
 // angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
 // reads only when z > 0. z is -1 on an outline, else -4 minus the colour of the shadow.
-// The two lowest bits of the picture's alpha say scene (2), a lit model (1: outlines, but bright cloth is no light and does
+// The two lowest bits of the picture's alpha say scene (2), a lit body (1: outlines, but bright cloth is no light and does
 // not glow), a sprite in the scene (0: glows, but its depth is no edge to outline) or flat drawing over it (3, so that opaque
 // stays 255); the present shader reads them. Blending reads this alpha too, so it moves by the least that gives those bits.
 constexpr uint32_t kMarked = 1u << 25;
 // Set by Flat, unused by the client: nothing to see where alpha is 0, a sprite that writes depth, part of the scene.
 constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
-constexpr std::string_view kToon = R"(fn scene_mark(p: u32, w: f32) -> f32 { return select(2.0 - f32((p >> 28u) & 2u) - f32((p & 0x2800000u) == 0x2000000u), 3.0, w == 1.0 && (p & 0x40C00000u) == 0u); }
+// A character or a monster. Unused by the client.
+constexpr uint32_t kBody = 1u << 31;
+constexpr std::string_view kToon = R"(fn scene_mark(p: u32, w: f32) -> f32 { return select(2.0 - f32((p >> 28u) & 2u) - f32(p >> 31u), 3.0, w == 1.0 && (p & 0x40C00000u) == 0u); }
 fn part(v: f32, at: u32) -> f32 { return f32((u32(v) >> at) & 127u) / 127.0; }
 fn toon(i: VOut, t: vec3<f32>) -> vec4<f32> {
 let k = i.colour.r;
@@ -328,7 +330,7 @@ void Angles(const Lights& l, const float* m, const float* n, float* colour, size
     });
 }
 
-void Mark(const Draw& d, uint8_t* vertex, size_t count)
+void Mark(const Draw& d, uint8_t* vertex, size_t count, bool body)
 {
     uint8_t style[16];
     std::memcpy(style, &d.lit, 4);
@@ -336,10 +338,11 @@ void Mark(const Draw& d, uint8_t* vertex, size_t count)
     std::memcpy(style + 8, &d.shine, 4);
     std::memcpy(style + 12, &d.tint, 4);
     const __m128i all = _mm_loadu_si128(reinterpret_cast<const __m128i*>(style));
+    const uint32_t bits = body ? kMarked | kBody : kMarked;
     for (size_t i = 0; i < count; i++, vertex += 0x44) {
         uint32_t params;
         std::memcpy(&params, vertex + 0x28, 4);
-        params |= kMarked;
+        params |= bits;
         std::memcpy(vertex + 0x28, &params, 4);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(vertex + 0x34), all);
     }
@@ -510,7 +513,7 @@ struct Output {
     float* data;
 };
 
-std::atomic<bool> g_ready{false}, g_on{false};
+std::atomic<bool> g_ready{false}, g_on{false}, g_glow{false};
 // Written by the plugin, read by the client's threads: a reader takes the newest finished copy.
 Style g_styles[8];
 std::atomic<uint32_t> g_style{0};
@@ -518,7 +521,7 @@ void (*g_light)(const Context*, Output*);
 void* (*g_lightMany)(Vec*, const Context*);
 
 // The converter lights a mesh and returns it on the same thread, so this tells Converted which mesh it has.
-thread_local bool t_head = false;
+thread_local bool t_head = false, t_shines = false;
 thread_local const void* t_mesh = nullptr;
 
 struct LightSet {
@@ -608,10 +611,17 @@ bool Head(const Context& c)
     return bone[0] == 1 && IsHead(c.normals->size, bone[1]);
 }
 
+// Things the client lights like a body, by their points: the two rings of the Chaos Gate and the symbol of a field.
+bool Shines(size_t points)
+{
+    return points == 944 || points == 822 || points == 644;
+}
+
 void Shade(const Context& c, float* colour, size_t count)
 {
     const auto* slot = reinterpret_cast<const uint64_t*>(c.lights);
     t_head = false;
+    t_shines = Shines(c.normals->size);
     if (!Wanted(*c.lights, uint32_t(slot[4])) || c.begin + count > c.normals->size)
         return;
     t_head = Head(c);
@@ -731,8 +741,12 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
         return;
     if (lights && scenery::On())
         place::Check(lights, matrix);
-    if (!Wanted(lights, params))
+    if (!Wanted(lights, params)) {
+        if (lights && !(params & kSkip) && !t_shines && g_glow.load(std::memory_order_relaxed))
+            for (size_t i = 0; i < r->vertices.size; i++)
+                r->vertices.data[i * 0x44 + 0x2B] |= kBody >> 24;
         return;
+    }
     LARGE_INTEGER start, end;
     QueryPerformanceCounter(&start);
     Style style = g_styles[g_style.load(std::memory_order_acquire)];
@@ -742,7 +756,7 @@ void Converted(Result* r, const Lights* lights, uint32_t params, const float* ma
     const Draw draw = Describe(*lights, matrix, style);
     if (head && inklog::On())
         LogHead(*lights, draw, r->vertices);
-    Mark(draw, r->vertices.data, r->vertices.size);
+    Mark(draw, r->vertices.data, r->vertices.size, !t_shines);
     size_t added = 0;
     if (style.line) {
         thread_local std::vector<uint8_t> vertex;
@@ -958,6 +972,8 @@ enum State { kNotAsked, kReady, kUltrawide, kNoMatch };
 std::atomic<int> g_state{kNotAsked};
 
 } // namespace
+
+void Glowing(bool on) { g_glow = on; }
 
 void Install(bool vulkan)
 {

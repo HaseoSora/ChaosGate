@@ -12,6 +12,7 @@
 #include "ink.h"
 #include "log.h"
 #include "post_preset.h"
+#include "toon.h"
 #include "ultrawide.h"
 
 namespace cg::post {
@@ -398,5 +399,6 @@ extern "C" __declspec(dllexport) int CgGlow(int percent)
     if (!cg::ink::Marks())
         return 0;
     cg::post::SetGlow((float)percent / 100.0f);
+    cg::toon::Glowing(percent > 0);
     return 1;
 }
