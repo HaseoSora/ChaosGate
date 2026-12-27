@@ -170,6 +170,8 @@ void ReleaseCopy()
 
 void ReleasePreset();
 void Bind(const Target& t, ID3D12GraphicsCommandList* list);
+bool BindSamplers(const Target& t, ID3D12GraphicsCommandList* list);
+void SetRoot(ID3D12GraphicsCommandList* list);
 
 void ReleaseAll()
 {
@@ -218,13 +220,15 @@ bool MakeRoot()
     auto serialize = d3d12 ? (SerializeFn)(void*)GetProcAddress(d3d12, "D3D12SerializeRootSignature") : nullptr;
     if (!serialize)
         return false;
-    D3D12_DESCRIPTOR_RANGE range[2]{};
+    D3D12_DESCRIPTOR_RANGE range[3]{};
     for (UINT i = 0; i < 2; i++) {
         range[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         range[i].NumDescriptors = 1;
         range[i].BaseShaderRegister = i;
     }
-    D3D12_ROOT_PARAMETER params[3]{};
+    range[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
+    range[2].NumDescriptors = 2;
+    D3D12_ROOT_PARAMETER params[4]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -234,22 +238,11 @@ bool MakeRoot()
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[2] = params[1];
     params[2].DescriptorTable.pDescriptorRanges = &range[1];
-    // s0 for the copy, s1 for the grid (black border), as spirv-cross names them.
-    D3D12_STATIC_SAMPLER_DESC sampler[2]{};
-    for (UINT i = 0; i < 2; i++) {
-        sampler[i].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        sampler[i].AddressU = sampler[i].AddressV = sampler[i].AddressW = i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_BORDER;
-        sampler[i].BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
-        sampler[i].ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        sampler[i].MaxLOD = 0.0f;
-        sampler[i].ShaderRegister = i;
-        sampler[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    }
+    params[3] = params[1];
+    params[3].DescriptorTable.pDescriptorRanges = &range[2];
     D3D12_ROOT_SIGNATURE_DESC desc{};
-    desc.NumParameters = 3;
+    desc.NumParameters = 4;
     desc.pParameters = params;
-    desc.NumStaticSamplers = 2;
-    desc.pStaticSamplers = sampler;
     ID3DBlob* blob = nullptr;
     if (FAILED(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) || !blob)
         return false;
@@ -659,18 +652,23 @@ bool MakeSamplers(ID3D12Device* d)
         return g_samplerDevice == d;
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-    hd.NumDescriptors = 1;
+    hd.NumDescriptors = 2;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(d->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_samplers)))) {
         g_samplers = nullptr;
         return false;
     }
     g_samplerDevice = d;
-    D3D12_SAMPLER_DESC sd{};
-    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sd.MaxLOD = D3D12_FLOAT32_MAX;
-    d->CreateSampler(&sd, g_samplers->GetCPUDescriptorHandleForHeapStart());
+    // s0 for the copy, s1 for the grid (black border), as spirv-cross names them.
+    D3D12_CPU_DESCRIPTOR_HANDLE at = g_samplers->GetCPUDescriptorHandleForHeapStart();
+    for (int i = 0; i < 2; i++) {
+        D3D12_SAMPLER_DESC sd{};
+        sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = i == 0 ? D3D12_TEXTURE_ADDRESS_MODE_CLAMP : D3D12_TEXTURE_ADDRESS_MODE_BORDER;
+        sd.MaxLOD = D3D12_FLOAT32_MAX;
+        d->CreateSampler(&sd, at);
+        at.ptr += d->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    }
     return true;
 }
 
@@ -889,7 +887,7 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     }
     Constants c;
     Fill(c, plan, t.width, t.height);
-    list->SetGraphicsRootSignature(g.root);
+    SetRoot(list);
     list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
     list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -954,7 +952,7 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     p.frames++;
     Move(list, p.dst, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-    list->SetGraphicsRootSignature(g.root);
+    SetRoot(list);
     list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
     list->SetGraphicsRootDescriptorTable(1, p.dstSrvGpu);
     list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
@@ -975,13 +973,25 @@ void RecordPreset(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resour
     }
 }
 
+bool BindSamplers(const Target& t, ID3D12GraphicsCommandList* list)
+{
+    if (!MakeSamplers(t.device))
+        return false;
+    ID3D12DescriptorHeap* heaps[] = {t.srvHeap, g_samplers};
+    list->SetDescriptorHeaps(2, heaps);
+    return true;
+}
+
 void Bind(const Target& t, ID3D12GraphicsCommandList* list)
 {
-    if (t.device == g_chainDrewOn && g_frame - g_chainFrame <= (uint64_t)t.ring + kBindMargin && MakeSamplers(t.device)) {
-        ID3D12DescriptorHeap* heaps[] = {t.srvHeap, g_samplers};
-        list->SetDescriptorHeaps(2, heaps);
-    } else
+    if (t.device != g_chainDrewOn || g_frame - g_chainFrame > (uint64_t)t.ring + kBindMargin || !BindSamplers(t, list))
         list->SetDescriptorHeaps(1, &t.srvHeap);
+}
+
+void SetRoot(ID3D12GraphicsCommandList* list)
+{
+    list->SetGraphicsRootSignature(g.root);
+    list->SetGraphicsRootDescriptorTable(3, g_samplers->GetGPUDescriptorHandleForHeapStart());
 }
 
 bool MakeGlow(const Target& t, const GlowPlan& plan)
@@ -1046,7 +1056,7 @@ void RecordGlow(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource
     if (CopyPicture(t, list, bb, plan.Picture())) {
         const D3D12_RECT all{0, 0, (LONG)plan.w, (LONG)plan.h};
         Constants c;
-        list->SetGraphicsRootSignature(g.root);
+        SetRoot(list);
         list->SetGraphicsRootDescriptorTable(2, p.srvGpu[0]);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         Fill(c, plan, t.width, t.height, 0.0f, 0.0f);
@@ -1091,6 +1101,10 @@ void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb
         return;
     if (!Ensure(t))
         return;
+    if (!BindSamplers(t, list)) {
+        Fail("The DX12 sampler heap could not be made.");
+        return;
+    }
     if (glow.active)
         RecordGlow(t, list, bb, rtv, slot, glow);
     if (!plan.active)
@@ -1122,7 +1136,7 @@ void Record(const Target& t, ID3D12GraphicsCommandList* list, ID3D12Resource* bb
         list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, q + 1);
     Constants c;
     Fill(c, plan, t.width, t.height);
-    list->SetGraphicsRootSignature(g.root);
+    SetRoot(list);
     list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
     list->SetGraphicsRootDescriptorTable(1, g.srvGpu);
     list->SetGraphicsRootDescriptorTable(2, g.gridSrvGpu);
