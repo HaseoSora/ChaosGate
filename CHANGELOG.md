@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.45.1
+
+- ChaosGate updates itself again on Linux.
+
 ## 0.8.45
 
 - Ready for plugin updates that come straight from their makers. We still check every new plugin before it's listed.
