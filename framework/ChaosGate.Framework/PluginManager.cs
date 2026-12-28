@@ -848,7 +848,7 @@ internal static partial class PluginManager
             foreach (var stale in PluginFiles.TaggedOld(InstalledRoot, e.InternalName))
                 if (PluginFiles.Delete(stale) is { } why)
                     Host.Log($"{e.InternalName}: folder left in {stale}: {why}");
-            if (e.Installed != null)
+            if (e.Installed != null && Directory.Exists(e.Installed.Directory))
                 Directory.Delete(e.Installed.Directory, true);
             e.Error = null;
             e.InstallError = null;

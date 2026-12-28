@@ -49,6 +49,11 @@ internal static class PluginFiles
                 CopyDirectory(d.FullName, Path.Combine(to, d.Name));
     }
 
+    public const string HeldHint = " Another program may be using the files, often an antivirus.";
+
+    /// <summary>True when a refused rename may work a little later: Windows refuses it while anything inside the folder is open.</summary>
+    public static bool MayBeHeld(Exception ex) => ex is UnauthorizedAccessException or IOException and not DirectoryNotFoundException;
+
     /// <summary>Renames a folder, tried again until the window ends: a virus scanner holding a file inside blocks the rename. Null when done, else why not.</summary>
     public static async Task<string?> MoveWhenFree(string from, string to, TimeSpan window, Func<bool> cancelled, Action<string> waiting)
     {
@@ -62,10 +67,10 @@ internal static class PluginFiles
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                if (ex is DirectoryNotFoundException || cancelled())
+                if (!MayBeHeld(ex) || cancelled())
                     return ex.Message;
                 if (Environment.TickCount64 >= until)
-                    return ex.Message + " Another program may be using the files, often an antivirus.";
+                    return ex.Message + HeldHint;
                 if (delay == 50)
                     waiting(ex.Message);
             }

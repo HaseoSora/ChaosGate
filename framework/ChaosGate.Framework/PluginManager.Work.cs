@@ -23,6 +23,11 @@ internal static partial class PluginManager
 
         // Render thread only.
         public bool ReleaseInFlight, TrackSource, MissedScan;
+        // The swap of the folders; it goes on over several frames when a rename is refused.
+        public bool Swapping, WasLoaded;
+        public string? From, Old;
+        public long RetryUntil;
+        public int RetryDelay;
 
         // Written by the worker before it queues the job.
         public string SourceHash = "", TreeStamp = "", Tree = "";
@@ -34,6 +39,9 @@ internal static partial class PluginManager
     private static readonly Dictionary<string, CopyJob> Copies = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentQueue<CopyJob> Copied = new();
     private static readonly TimeSpan HeldFilesWait = TimeSpan.FromSeconds(20);
+    // Shorter, because the installed version is off while its folder is swapped.
+    private static readonly TimeSpan HeldSwapWait = TimeSpan.FromSeconds(3);
+    private const int SettleMs = 150;
     private static Task<List<FolderHash>>? _scan;
 
     public static bool IsInstalling(string name) => Copies.ContainsKey(name);
@@ -45,7 +53,15 @@ internal static partial class PluginManager
     {
         while (Copied.TryDequeue(out var j))
         {
-            try { FinishCopy(j); }
+            try
+            {
+                if (j.MissedScan)
+                    Interlocked.Exchange(ref _dirtySince, Environment.TickCount64);
+                if (!j.Swapping)
+                    FinishCopy(j);
+                if (j.Swapping)
+                    SwapIn(j);
+            }
             catch (Exception ex) { Host.Log($"{j.Name}: install finish failed: {ex}"); }
         }
         if (Preparing.Count > 0)
@@ -379,7 +395,11 @@ internal static partial class PluginManager
                 j.Error = await PluginFiles.MoveWhenFree(j.Staging, free, HeldFilesWait, () => j.Cancelled,
                     why => Host.Log($"{j.Name} {j.Version}: install waits, the new files are in use: {why}")).ConfigureAwait(false);
                 if (j.Error == null)
+                {
                     j.Staging = free;
+                    // Antivirus and file watchers open a folder again right after it was renamed, and the next rename is refused then.
+                    await Task.Delay(SettleMs).ConfigureAwait(false);
+                }
             }
         }
         catch (Exception ex)
@@ -414,6 +434,8 @@ internal static partial class PluginManager
             InFlight.Remove(name);
         j.ReleaseInFlight = false;
         Host.Log($"{name} {j.Version}: install cancelled while its files were copied");
+        if (j.Old != null && PluginFiles.RestoreOld(InstalledRoot, name) is { } restored)
+            Host.Log(restored);
         var done = j.Done;
         j.Done = null;
         if (done == null)
@@ -433,14 +455,11 @@ internal static partial class PluginManager
         }
     }
 
+    // Render thread. Checks the copied files and stops the installed version; SwapIn does the rest.
     private static void FinishCopy(CopyJob j)
     {
         if (j.ReleaseInFlight)
             InFlight.Remove(j.Name);
-        if (j.MissedScan)
-            Interlocked.Exchange(ref _dirtySince, Environment.TickCount64);
-        string? oldDir = null;
-        var ok = false;
         try
         {
             if (!Copies.TryGetValue(j.Name, out var current) || !ReferenceEquals(current, j))
@@ -486,8 +505,8 @@ internal static partial class PluginManager
                 j.Done?.Invoke(e, false);
                 return;
             }
-            var wasLoaded = e.Loaded;
-            var from = e.NameConflict ? null : e.Installed?.Version;
+            j.WasLoaded = e.Loaded;
+            j.From = e.NameConflict ? null : e.Installed?.Version;
             Unload(e);
             // The new version asks again in Initialize if it still swaps textures or wants ultrawide, Smooth Fields, HUD layout or cel shading. Key requests stay,
             // so the overlay keeps preparing the texture across the update's restart.
@@ -497,40 +516,114 @@ internal static partial class PluginManager
                  | State.CelShading.RemoveAll(n => n.Equals(j.Name, StringComparison.OrdinalIgnoreCase))
                  | State.HudLayout.RemoveAll(n => n.Equals(j.Name, StringComparison.OrdinalIgnoreCase))) > 0)
                 SaveState();
-            var old = $"{j.Target}.{NewTag()}.old";
-            try
+            j.Swapping = true;
+        }
+        finally
+        {
+            if (!j.Swapping)
             {
-                var hadTarget = Directory.Exists(j.Target);
-                if (hadTarget)
-                {
-                    // Stale while the plugin folder exists; removed so a later restore finds a single old copy.
-                    foreach (var stale in PluginFiles.TaggedOld(InstalledRoot, j.Name))
-                        if (PluginFiles.Delete(stale) is { } why)
-                            Host.Log($"{j.Name}: folder left in {stale}: {why}");
-                    Directory.Move(j.Target, old);
-                }
-                try
-                {
-                    Directory.Move(j.Staging, j.Target);
-                }
-                catch
-                {
-                    if (hadTarget && !Directory.Exists(j.Target))
-                    {
-                        try { Directory.Move(old, j.Target); }
-                        catch (Exception rex) { Host.Log($"{j.Name}: previous version left in {old}, restored at the next start: {rex.Message}"); }
-                    }
-                    throw;
-                }
-                if (hadTarget)
-                    oldDir = old;
+                j.Prepared?.Discard();
+                Discard(j.Name, j.Staging, j.Cleanup);
+            }
+        }
+    }
+
+    private enum Renamed { Yes, Later, No }
+
+    // Render thread. Later: something inside the folder is open in another program, and the job is queued again.
+    private static Renamed Rename(CopyJob j, string from, string to, out string? why)
+    {
+        why = null;
+        try
+        {
+            Directory.Move(from, to);
+            j.RetryUntil = 0;
+            return Renamed.Yes;
+        }
+        catch (Exception ex)
+        {
+            var held = PluginFiles.MayBeHeld(ex);
+            var now = Environment.TickCount64;
+            if (held && j.RetryUntil == 0)
+            {
+                j.RetryUntil = now + (long)(j.Old != null || Directory.Exists(j.Target) ? HeldSwapWait : HeldFilesWait).TotalMilliseconds;
+                j.RetryDelay = 25;
+                Host.Log($"{j.Name} {j.Version}: install waits, a folder is in use: {ex.Message}");
+            }
+            if (held && now < j.RetryUntil)
+            {
+                Task.Delay(j.RetryDelay).ContinueWith(_ => Copied.Enqueue(j));
+                j.RetryDelay = Math.Min(j.RetryDelay * 2, 400);
+                return Renamed.Later;
+            }
+            j.RetryUntil = 0;
+            why = ex.Message + (held ? PluginFiles.HeldHint : "");
+            return Renamed.No;
+        }
+    }
+
+    // Render thread. The installed folder becomes the old copy.
+    private static Renamed TakeOut(CopyJob j)
+    {
+        try
+        {
+            // Stale while the plugin folder exists; removed so a later restore finds a single old copy.
+            foreach (var stale in PluginFiles.TaggedOld(InstalledRoot, j.Name))
+                if (PluginFiles.Delete(stale) is { } why)
+                    Host.Log($"{j.Name}: folder left in {stale}: {why}");
+        }
+        catch (Exception ex)
+        {
+            j.Error = ex.Message;
+            return Renamed.No;
+        }
+        var old = $"{j.Target}.{NewTag()}.old";
+        var done = Rename(j, j.Target, old, out j.Error);
+        if (done == Renamed.Yes)
+            j.Old = old;
+        return done;
+    }
+
+    // Render thread. Swaps the folders and loads the new version, or puts the old one back.
+    private static void SwapIn(CopyJob j)
+    {
+        var e = j.Entry;
+        var ok = false;
+        var later = false;
+        try
+        {
+            if (j.Cancelled)
+                return;
+            Copies.Remove(j.Name);
+            if (j.Error == null && j.RetryUntil != 0 && !StagingIntact(j))
+                j.Error = "the copied files changed before install";
+            if (j.Error == null)
+            {
+                var done = j.Old == null && Directory.Exists(j.Target) ? TakeOut(j) : Renamed.Yes;
+                if (done == Renamed.Yes)
+                    done = Rename(j, j.Staging, j.Target, out j.Error);
+                ok = done == Renamed.Yes;
+                later = done == Renamed.Later;
+            }
+            if (!ok && !later && j.Old != null && !Directory.Exists(j.Target))
+            {
+                later = Rename(j, j.Old, j.Target, out var why) == Renamed.Later;
+                if (why != null)
+                    Host.Log($"{j.Name}: previous version left in {j.Old}, restored at the next start: {why}");
+            }
+            if (later)
+            {
+                Copies[j.Name] = j;
+                return;
+            }
+            if (ok)
+            {
                 e.Error = null;
                 e.InstallError = null;
-                ok = true;
             }
-            catch (Exception ex)
+            else
             {
-                e.InstallError = "Install failed: " + ex.Message;
+                e.InstallError = "Install failed: " + j.Error;
                 Host.Log($"{j.Name}: {e.InstallError}");
             }
             TreeCache.Remove(j.Target);
@@ -546,7 +639,7 @@ internal static partial class PluginManager
                     ForgetThirdOrigin(j.Name);
                 // A rename keeps names, sizes and times, so the staging folder's stamps hold for the target.
                 TreeCache[j.Target] = (j.TreeStamp, j.Tree);
-                if (AddUpdated(State.Updated, j.Name, from, j.Version, DateTime.UtcNow))
+                if (AddUpdated(State.Updated, j.Name, j.From, j.Version, DateTime.UtcNow))
                     SaveState();
             }
             Rescan();
@@ -558,7 +651,7 @@ internal static partial class PluginManager
                 DiscardPrepared(cur);
                 (cur.Prepared, j.Prepared) = (j.Prepared, null);
             }
-            if (cur.Installed != null && (wasLoaded || IsEnabled(cur)))
+            if (cur.Installed != null && (j.WasLoaded || IsEnabled(cur)))
                 Load(cur);
             // Done may switch the plugin on.
             j.Done?.Invoke(cur, ok);
@@ -567,8 +660,11 @@ internal static partial class PluginManager
         }
         finally
         {
-            j.Prepared?.Discard();
-            Discard(j.Name, ok ? null : j.Staging, oldDir, j.Cleanup);
+            if (!later)
+            {
+                j.Prepared?.Discard();
+                Discard(j.Name, ok ? null : j.Staging, ok ? j.Old : null, j.Cleanup);
+            }
         }
     }
 
