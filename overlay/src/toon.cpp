@@ -836,6 +836,18 @@ void* Baked(void* a, void* b, void* c, uint64_t d, void* e, uint64_t f)
 
 int32_t Rel(uint64_t to, uint64_t next) { return int32_t(int64_t(to - next)); }
 
+// The mist of a field lies flat over the screen like the HUD. 0x18 kind of texture, 0x28 its name, 0x30 the name's length.
+bool Mist(const uint8_t* draw)
+{
+    constexpr std::string_view kTexture = "field_eff";
+    uint64_t kind, length;
+    const char* name;
+    std::memcpy(&kind, draw + 0x18, 8);
+    std::memcpy(&name, draw + 0x28, 8);
+    std::memcpy(&length, draw + 0x30, 8);
+    return kind == 1ull << 63 && length == kTexture.size() && std::memcmp(name, kTexture.data(), kTexture.size()) == 0;
+}
+
 // A flat piece as the client is about to write it. 0x08 points of 0x18 bytes (x, y, colour at 0x14), 0x10 their number, 0x60 depth
 // write, 0x61 depth test (1 always), 0x67 blend (A - B) * C + D, 0x6D alpha test (fail 0xFF none).
 uint32_t Flat(uint8_t* draw, uint32_t params)
@@ -856,6 +868,11 @@ uint32_t Flat(uint8_t* draw, uint32_t params)
     std::memcpy(&points, draw + 0x08, 8);
     std::memcpy(&count, draw + 0x10, 8);
     const bool textured = params & 8;
+    if (over && textured && !scene && draw[0x6D] == 0xFF && Mist(draw)) {
+        draw[0x6D] = 3;
+        draw[0x6E] = 0;
+        return params;
+    }
     if (!over || (textured && !scene) || draw[0x6D] != 0xFF || (count != 2 && count != 4))
         return params;
     const uint8_t* last = points + (count - 1) * 0x18;
