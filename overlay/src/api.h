@@ -45,11 +45,8 @@ struct CrtState {
     float controls[14];
     Vec2 picturePos, pictureSize;
 };
-// Mirrors post::Params. kind 0 off, 1 scanlines, 2 CRT Lottes Fast, 3 a .slangp preset; resolution 0 512x448,
-// 1 1024x896, 2 the picture's own size. A 40-byte struct (API level 17) stops after saturation. For kind 3: the preset's
-// path, the librashader folder (required) and parameter overrides "name=value;..." (UTF-8, copied during
-// the call), and the area it draws: 0 the picture, 1 the whole window. overlay (every kind): 0 draws the filter before
-// the overlay's windows, over the game's picture only; 1 after them, over both.
+// Mirrors post::Params. A 40-byte struct (API level 17) stops after saturation. The strings are for kind 3 and copied during the call.
+// kind: 0 off, 1 scanlines, 2 CRT Lottes Fast, 3 a .slangp preset. resolution: 0 512x448, 1 1024x896, 2 the picture's own.
 struct PostFilterParams {
     uint32_t kind, resolution;
     float thickness, scanline, mask, curvature, sharpness, corners, gain, saturation;
@@ -245,9 +242,8 @@ struct NativeApi {
     void* ext0;
 #endif
 
-    // v13: texture swap at upload (texswap.h). State: -1 unavailable (DX12 hooks not installed, or texture swap off after
-    // a fault; can change mid-session and then stays), 0 off, 1 log only, 2 on, 3 on with log. Unavailable also refuses
-    // adds, enables and text pages.
+    // v13: texture swap at upload (texswap.h). State: -1 unavailable, 0 off, 1 log only, 2 on, 3 on with log.
+    // -1 can come mid-session, then stays and refuses adds, enables and text pages.
     int32_t (*texSwapState)();
     uint32_t (*texSwapAdd)(const TexSwapKey* key, const void* rgba, uint32_t stride, const char* name);
     void (*texSwapRemove)(uint32_t id);
@@ -281,28 +277,22 @@ struct NativeApi {
     uint32_t (*texStreamOpen)(const char* path, const TexStreamRow* rows, uint32_t count, uint32_t maxScale);
     void (*texStreamClose)(uint32_t handle);
 
-    // v20: root capture by hardware breakpoint or entry trap (memory.h). rootMode: 0 breakpoints, 1 entry traps,
-    // 2 unavailable, 3 not decided yet. rootArmEx returns 1 when armed; *reason: 0 armed, 1 slot busy, 2 outside the
-    // image, 3 not patchable, 4 mode not decided or module snapshot failed (try again), 5 unavailable, 6 no thread armed,
-    // 7 inside a code patch.
-    // 2, 3, 5 and 6 are permanent for that address in this session.
+    // v20: root capture (memory.h). rootMode: 0 breakpoints, 1 entry traps, 2 unavailable, 3 not decided yet. *reason: 0 armed, 1 slot busy,
+    // 2 outside the image, 3 not patchable, 4 try again, 5 unavailable, 6 no thread armed, 7 in a code patch. 2, 3, 5, 6 are permanent.
     uint8_t (*rootMode)();
     uint8_t (*rootArmEx)(int32_t slot, uint64_t address, uint32_t* reason);
     // Code writes shared with root traps (codewrite.h). 0 done, 1 bytes differ, 2 VirtualProtect failed,
     // 3 refused (range, or overlap with a root trap or another patch).
     uint8_t (*codeSwap)(uint64_t address, uint32_t len, const uint8_t* from, const uint8_t* to, uint8_t restore);
 
-    // v21: the game's CRT filter (crt.h), read only; 1 when available. The post filter over the whole finished frame
-    // (post.h): set replaces the request (kind 0 turns it off); status 0 off, 1 running, 2 waiting while the game's CRT
-    // filter is on, 3 not available on this renderer, 4 off after a renderer error, 5 the game's CRT setting not readable.
+    // v21: the game's CRT filter (crt.h), read only, and the post filter over the finished frame (post.h). Status: 0 off, 1 running,
+    // 2 waits for the game's CRT filter, 3 not on this renderer, 4 off after an error, 5 the game's CRT setting not readable.
     uint8_t (*crtState)(CrtState* out, uint32_t size);
     void (*postFilterSet)(const PostFilterParams* p, uint32_t size);
     uint8_t (*postFilterStatus)();
 
-    // v23: code caves (codewrite.h), executable blocks near the client image reached by a jmp from a code patch. caveAt
-    // gives the address to build for, or 0 with *reason 1 bad key or capacity, 2 no memory near the image, 3 arena full,
-    // 4 too many blocks. caveWrite writes the block once: 0 done or already the same bytes, 1 other bytes there,
-    // 2 VirtualProtect failed, 3 refused, 4 written but the page stayed writable (do not use). Blocks are never freed.
+    // v23: code caves (codewrite.h). caveAt *reason: 1 bad key or capacity, 2 no memory near the image, 3 arena full, 4 too many blocks.
+    // caveWrite: 0 done, 1 other bytes there, 2 VirtualProtect failed, 3 refused, 4 written but still writable (do not use).
     uint64_t (*caveAt)(const char* key, uint32_t capacity, uint8_t fresh, uint32_t* reason);
     uint8_t (*caveWrite)(const char* key, uint64_t address, uint32_t capacity, const uint8_t* bytes, uint32_t len);
 
@@ -317,19 +307,15 @@ struct NativeApi {
     // Values of ultrawide::State.
     uint8_t (*ultrawideState)();
 
-    // HUD layout (hudlayout.h). state: 0 off (not requested for this start), 1 ready, 3 hooks not installed yet (2 is not used).
-    // set replaces the layout (count 0 clears), 0 when refused. seenGroups: bit i when group i was drawn in the last
-    // half second. seenClips copies HUD clips drawn in the last second, most drawn first, and keeps clip discovery on
-    // for three seconds.
+    // HUD layout (hudlayout.h). state: 0 off, 1 ready, 3 hooks not installed yet. set: count 0 clears; returns 0 when refused.
+    // seenGroups covers the last half second, seenClips the last second; reading clips keeps their discovery on for three seconds.
     uint8_t (*hudLayoutState)();
     uint8_t (*hudLayoutSet)(const HudGroup* groups, uint32_t count, uint32_t size);
     uint32_t (*hudLayoutSeenGroups)();
     uint32_t (*hudLayoutSeenClips)(HudSeen* out, uint32_t max);
 
-    // Panel layout. uiPanelsBegin(owner) before a plugin's Draw and uiPanelsEnd() after it (after uiRecover): the
-    // windows it began and what it drew on the foreground list are moved and scaled by the matching uiPanelMove. flags
-    // bit 1 hides the panel. uiPanelsSet (any thread) replaces the moves from the next uiPanelsBegin. uiPanelsSeen copies
-    // the panels drawn last frame; they are measured only while moves are set or it was called in the last 120 frames.
+    // Panel layout: uiPanelsBegin(owner) before a plugin's Draw, uiPanelsEnd() after it and after uiRecover. flags bit 1 hides.
+    // uiPanelsSet (any thread) counts from the next begin. uiPanelsSeen measures only while moves are set or it was called lately.
     void (*uiPanelsBegin)(const char* owner);
     void (*uiPanelsEnd)();
     uint8_t (*uiPanelsSet)(const UiPanelMove* moves, uint32_t count, uint32_t size);

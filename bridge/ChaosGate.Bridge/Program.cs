@@ -10,8 +10,7 @@ using System.Windows.Forms;
 
 namespace ChaosGate.Bridge;
 
-// Runs the official patcher's own update, settings and notes code, so ChaosGate never reimplements their protocol.
-// Output lines: PROGRESS <pct> <label> | RESULT <key>=<value> | NOTES <base64> | ERROR <message>
+// Runs the official patcher's own code. Output: PROGRESS <pct> <label> | RESULT <key>=<value> | NOTES <base64> | ERROR <message>
 // Exit codes: 0 ok, 1 failed, 2 official patcher layout not supported, 3 official patcher update staged.
 internal static class Program
 {

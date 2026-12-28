@@ -5,9 +5,8 @@
 
 namespace cg::roottrap {
 
-// One-byte int3 entry traps. A site is published once per address with an immutable trampoline (the displaced push,
-// then an absolute jump back) and is never freed or reused, so a thread that fetched the int3 before a disarm still
-// resolves. All exits leave game code and registers untouched apart from the redirect.
+// One-byte int3 entry traps, one site per address with an immutable trampoline.
+// Sites are never freed or reused, so a thread that fetched the int3 before a disarm still resolves.
 
 constexpr uint32_t kClientSites = 64;
 constexpr int kSelfTestSite = (int)kClientSites;

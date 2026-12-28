@@ -3,9 +3,8 @@
 #include <string>
 #include <string_view>
 
-// Outlines from scene depth, added to the client's present shader. The client compiles that shader from WGSL text in its
-// own image, so one edit before the renderer starts serves Vulkan and DX12. The strength and shape arrive in
-// effects.crt.w, which the client always sends as 0: no outlines until a plugin feeds it.
+// Outlines from scene depth, as an edit of the present shader's WGSL text in the client's image, so it serves both renderers.
+// effects.crt.w carries the settings; the client always sends 0 there.
 namespace cg::ink {
 
 // Edits the text in the loaded client. Call before the client makes its shaders; later calls do nothing.

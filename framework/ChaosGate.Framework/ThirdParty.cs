@@ -218,8 +218,7 @@ internal static class ThirdParty
     }
 
     // UTS #39 skeleton: NFD, every code point to its prototype, NFD again.
-    // With raise, a small letter without a capital (script l, math small l) maps to its prototype raised,
-    // and anything else whose prototype is l (I, 1, |) to I, so later raising keeps the two apart.
+    // raise keeps l apart from what only looks like it (I, 1, |) once letters are raised.
     private static string Skeleton(string s, bool raise = false)
     {
         var sb = new StringBuilder(s.Length + 8);
@@ -344,7 +343,7 @@ internal static class ThirdParty
         p.History = null;
     }
 
-    /// <summary>Drops control and format characters (keeping newlines when lines is set) and, without lines, line and paragraph separators; trims, and cuts to max UTF-16 units without splitting a pair.</summary>
+    /// <summary>Drops control and format characters (newlines stay when lines is set), trims, and cuts to max UTF-16 units.</summary>
     internal static string Clip(string s, int max, bool lines)
     {
         if (max <= 0)

@@ -4,9 +4,8 @@ using Microsoft.Win32;
 
 namespace ChaosGate.Launcher;
 
-// Under Wine on Linux the game's Vulkan goes through Wine's own vulkan-1.dll, which loads no Windows layers. The Khronos
-// loader in the prefix's system32, an override for the client only and an HKLM layer entry make the overlay load.
-// Wine reports every process as elevated, so the loader ignores the layer path variables and the HKCU hive.
+// Wine's own vulkan-1.dll loads no Windows layers, so the client gets the Khronos loader from the prefix's system32.
+// Wine reports every process as elevated, so the loader reads the layer from HKLM only.
 public static class WineMode
 {
     public const string UndoArg = "--wine-undo";

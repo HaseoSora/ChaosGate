@@ -24,9 +24,8 @@ struct Target {
     VkQueue queue;
 };
 
-// Before or after the overlay's pass, in the same command buffer, with the image in the present layout. Copies the
-// picture out of the swapchain image (or, for Lottes on a sampled swapchain, reads it into the grid) and draws the
-// filter back into it through the overlay's pass.
+// Before or after the overlay's pass, in the same command buffer, with the image in the present layout.
+// Copies the picture out (or reads it, for Lottes on a sampled swapchain) and draws the filter back into it.
 void Record(Swap*& s, const Target& t, VkCommandBuffer cmd, uint32_t index, VkImage image, VkFramebuffer framebuffer);
 // The command buffer was not submitted: its timestamps will not be written.
 void Disarm(Swap* s, uint32_t index);

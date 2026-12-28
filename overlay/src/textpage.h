@@ -4,9 +4,8 @@
 #include <unordered_map>
 #include <vector>
 
-// Text pages: 128 x H RGBA8 uploads holding one string in fixed 7x16 (half-width) and 14x16 (full-width) cells,
-// 18 half-width units per page line, page rows stored bottom-up, every texel one of 16 palette colours (a 4bpp level).
-// No Vulkan here; the caller owns all game data it passes in.
+// Text pages: 128 x H RGBA8 uploads of one string in 7x16 (half-width) and 14x16 (full-width) cells, 18 half-width units a line.
+// Page rows are stored bottom-up, and every texel is one of 16 palette colours (a 4bpp level).
 namespace cg::textpage {
 
 constexpr uint32_t kPageW = 128;
@@ -67,10 +66,8 @@ Counts Decode(const Font& f, const uint8_t* levels, uint32_t h);
 // Bytes of one composed line block: 16k rows of 128k RGBA texels.
 inline size_t LineBytes(uint32_t k) { return size_t(kPageW) * k * 4 * kCellH * k; }
 
-// Composes every non-blank line at scale k into dst, one line block after another in image row order (so the first
-// block row is the lowest glyph row). pal is RGBA byte order. font or glyphs null, or glyphs->k != k: nearest upscale
-// of the levels. lines[] receives the page line of each block. Returns the number of blocks. Rows are built in cached
-// memory first; dst may be write-combined.
+// Composes every non-blank line at scale k into dst, lowest glyph row first, and returns the number of blocks.
+// Without a glyph set of that scale: a nearest upscale. dst may be write-combined, so rows are built in cached memory.
 uint32_t Compose(const uint32_t pal[16], const Font* font, const Glyphs* glyphs, const uint8_t* levels, uint32_t h, uint32_t k,
                  bool bgra, uint8_t* dst, uint32_t lines[kMaxLines], Counts* counts);
 

@@ -2,8 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace ChaosGate.Launcher;
 
-// .NET ends the process when icu.dll loads but lacks a function or its data. Proton's icu.dll only forwards to
-// icuuc68.dll and icuin68.dll, which some Wine builds do not ship. The data check is the call .NET makes itself.
+// .NET ends the process when icu.dll loads but lacks a function or its data, as with some Wine builds.
 // Runs before anything uses a culture; .NET reads the switch once.
 internal static class WineIcu
 {

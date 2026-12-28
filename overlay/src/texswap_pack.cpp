@@ -91,9 +91,8 @@ std::atomic<uint64_t> g_decodes{0}, g_decodeNs{0}, g_decodeMaxNs{0};
 std::atomic<uint32_t> g_readFaults{0};
 #endif
 
-// Lock order: g_regLock, then g_cache.lock, g_queue.lock or g_open.lock; no two of the last three are held together.
-// Pack::fileLock is held alone. All outlive static destruction: the worker may still run when the module's globals go.
-// Art is cached at the size it is written at: entry id and target size. Registry ids never repeat in a session.
+// Lock order: g_regLock, then one of g_cache.lock, g_queue.lock and g_open.lock. Pack::fileLock is held alone.
+// All outlive static destruction, as the worker may still run then.
 uint64_t ArtKey(uint32_t id, uint32_t w, uint32_t h) { return (uint64_t(id) << 32) | (uint64_t(w) << 16) | h; }
 
 using Pixels = std::shared_ptr<const std::vector<uint8_t>>;

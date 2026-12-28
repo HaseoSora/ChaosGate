@@ -133,7 +133,7 @@ bool Load(Secret& name, Secret& pass)
     return !name.empty() && !pass.empty();
 }
 
-// The server creates (or recreates) account "name" when "name_C" is typed; case unknown, so both.
+// Names ending in _C are never filled in.
 bool CreateName(const std::string& name)
 {
     const size_t n = name.size();

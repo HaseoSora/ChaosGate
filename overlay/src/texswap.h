@@ -7,10 +7,8 @@
 
 namespace cg::texswap {
 
-// Watches the app's buffer-to-image uploads and can replace the staged pixels of a known texture before
-// the copy runs. Off when overlay.ini [texswap] has enabled=0 and log=0 at device creation.
-// With enabled=1, a texture seen at its upload is remembered with its pixels, and registry changes are written into it
-// while the game runs (layer-owned command buffers submitted ahead of the app's next vkQueueSubmit).
+// Replaces the staged pixels of known textures before the app's copy runs. Off when [texswap] has enabled=0 and log=0.
+// Registry changes reach textures already seen, through command buffers submitted ahead of the app's next vkQueueSubmit.
 
 enum State : int32_t { Off = 0, LogOnly = 1, On = 2, OnWithLog = 3 };
 
@@ -29,10 +27,8 @@ struct Info {
     uint32_t lastFormat;
 };
 
-// scale: 0 not shown, 1 shown at the texture's size, k shown through a k-times HD image.
-// loaded: the layer holds a texture the key matches. pending: the entry should show there and is waiting for a submit.
-// flags: kShownNoHd, a texture shown at its size would not be promoted at a later start either;
-// kShownOther, another entry is the one meant to show on a texture the key matches.
+// scale: 0 not shown, 1 the texture's size, k a k-times HD image. pending: it should show and waits for a submit.
+// flags: kShownNoHd, would not be promoted at a later start either; kShownOther, another entry is meant to show there.
 enum : uint32_t { kShownNoHd = 1, kShownOther = 2 };
 struct Shown {
     uint32_t scale, loaded, pending, flags;
@@ -41,23 +37,19 @@ struct Shown {
 State Current();
 
 // Any thread. rgba is straight-alpha RGBA8, stride 0 = packed. Returns 0 when refused.
-// width x height is the key's size, or k times it (k = 2..8, same k on both sides) for HD art: the copy is then left
-// as is and the texture's view is built on a layer-owned k-times image holding the art.
+// The size is the key's, or k times it (k = 2..8 on both sides) for HD art, shown through an image of the layer's own.
 uint32_t Add(const Key* key, const void* rgba, uint32_t width, uint32_t height, uint32_t stride, const char* name);
 void Remove(uint32_t id);
 uint8_t Enable(uint32_t id, uint8_t on);
 uint8_t GetInfo(uint32_t id, Info* out);
 uint8_t GetShown(uint32_t id, Shown* out);
 
-// Text pages: 128 x H uploads holding one string. A plugin reads the game's font and pushes it here; the layer then
-// decodes each page to glyph ids and shows it through a k-times HD image composed from HD glyph cells. Needs swaps on.
-// Mode: TextOff inert; TextCount decodes and counts only; TextUpscale shows pages as a nearest k-times upscale (looks
-// like the game); TextGlyphs composes from the glyph set (cells without a set at the page's scale: nearest).
+// Text pages: 128 x H uploads holding one string, shown through a k-times HD image of glyph cells. Needs swaps on.
+// TextCount only counts, TextUpscale is a nearest upscale, TextGlyphs composes from the glyph set.
 enum TextModeValue : uint32_t { TextOff = 0, TextCount = 1, TextUpscale = 2, TextGlyphs = 3 };
 
-// Glyph cells hold 4bpp levels, one byte per pixel, top row first: half 7x16, full 14x16 per glyph.
-// palette: texel value of each level as the page holds it, RGBA byte order.
-// halfLen and fullLen (bytes behind half and full) are optional; size tells whether they are present.
+// Glyph cells hold 4bpp levels, one byte per pixel, top row first: half 7x16, full 14x16. palette is RGBA byte order.
+// halfLen and fullLen are optional; size tells whether they are present.
 struct TextFont {
     uint32_t size;
     uint32_t palette[16];
@@ -92,9 +84,8 @@ uint8_t SetTextGlyphs(const TextGlyphSet* glyphs);
 uint8_t SetTextMode(uint32_t mode, uint32_t scale);
 uint8_t GetTextStats(TextStats* out);
 #ifdef CG_TEST
-// Bytes staged, ring-full refusals, pool blocks allocated and freed, slot waits, deferred rewrites, live rings, slots,
-// GPU first writes, GPU first writes not sent, most time one submit interval spent on text pages (us), GPU first writes not
-// sent whose pages were read on the CPU instead.
+// In order: bytes staged, ring-full refusals, pool blocks allocated and freed, slot waits, deferred rewrites, live rings, slots,
+// GPU first writes, those not sent, most time in a submit interval (us), those not sent and read on the CPU.
 void TextInternals(uint64_t out[12]);
 #endif
 

@@ -1,6 +1,5 @@
-// Converts a texture pack (FGATLAS1 stream-atlases.bin + stream-pixels.bin, RGBA8 art) to FGATLAS2: opaque art becomes
-// BC1, art with alpha BC3, and art whose sides are not multiples of 4 stays RGBA8. Art identical to the game's texture
-// stays RGBA8 unless --bc-identical or --drop-identical. Prints sizes and the decode error.
+// Converts a texture pack from FGATLAS1 to FGATLAS2: opaque art becomes BC1, art with alpha BC3.
+// Art with sides that are not multiples of 4, or identical to the game's texture, stays RGBA8.
 #include <windows.h>
 
 #include <algorithm>

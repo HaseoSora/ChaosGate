@@ -15,9 +15,8 @@ public enum CelShadingRequestState
 
 public sealed partial class PluginContext
 {
-    /// <summary>Asks for the overlay's cel shading, drawn shadows, scenery light and outlines from the next game start, or
-    /// withdraws the request (API level 25). Disabling, updating or uninstalling withdraws it. Render thread only. True
-    /// when they will be on; Fragment Ultrawide requires the compatible Vulkan overlay.</summary>
+    /// <summary>Asks for Inkwell's shading from the next game start, or withdraws it (API level 25). Render thread only.
+    /// True when it will be on; with Fragment Ultrawide that needs the Vulkan overlay.</summary>
     public bool RequestCelShading(bool wanted) => PluginManager.RequestCelShading(Manifest.InternalName, wanted);
 
     /// <summary>Why <see cref="RequestCelShading"/> answered as it did (API level 26). Render thread only.</summary>

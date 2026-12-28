@@ -74,9 +74,8 @@ VkFormat StoredFormat(VkFormat f, bool* srgb)
     }
 }
 
-// A librashader chain built on a detached worker thread: preset parsed, shaders compiled, LUT uploads recorded into
-// cb. The render thread frees it once done is set; one still running at exit is leaked. thread is a duplicate of the
-// worker's handle, signalled when it ends, also when the process kills it at exit.
+// A librashader chain built on a detached worker thread. The render thread frees it once done is set; at exit it is leaked.
+// thread is a duplicate of the worker's handle, signalled also when the process kills it at exit.
 struct PresetJob {
     uint32_t gen = 0;
     std::string path, library, why;

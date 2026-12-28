@@ -41,9 +41,8 @@ struct ArtSrc {
     std::shared_ptr<const std::vector<uint8_t>> px;
     uint32_t w = 0, h = 0;
 };
-// Called with g_regLock held. Ready: *src holds e's art at a size CheapScale turns into w x h. Pack rows and every other
-// ratio are made on the pack worker; until then Waiting, and the ready count moves once it is done. Failed: e's art
-// cannot be had at w x h.
+// g_regLock held. Ready: *src holds e's art at a size CheapScale turns into w x h. Failed: it cannot be had.
+// Waiting: the pack worker makes it, and the ready count moves once it is done.
 ArtState LiveArt(const Entry& e, uint32_t w, uint32_t h, ArtSrc* src);
 // Called with g_regLock held, after a texture began to wait for e's art at w x h: brings the next live pass.
 void WantArt(const Entry& e, uint32_t w, uint32_t h);

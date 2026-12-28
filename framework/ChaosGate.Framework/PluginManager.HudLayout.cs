@@ -3,8 +3,7 @@ namespace ChaosGate;
 public sealed partial class PluginContext
 {
     /// <summary>Asks for the HUD layout hooks from the next game start, or withdraws the request (API level 23).
-    /// <see cref="HudLayout.Set"/> moves the game's HUD only while they are on. Disabling, updating or uninstalling
-    /// withdraws it. Render thread only. True when they will be on.</summary>
+    /// Disabling, updating or uninstalling withdraws it. Render thread only. True when they will be on.</summary>
     public bool RequestHudLayout(bool wanted) => PluginManager.RequestHudLayout(Manifest.InternalName, wanted);
 }
 

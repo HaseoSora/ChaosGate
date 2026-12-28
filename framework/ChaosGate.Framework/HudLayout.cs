@@ -41,9 +41,8 @@ public sealed class HudGroup
     public bool Hidden { get; set; }
 }
 
-/// <summary>Moves, scales or hides one plugin panel: a window a plugin draws, keyed "&lt;InternalName&gt;/&lt;window name&gt;",
-/// or everything it draws over the screen outside its windows, "&lt;InternalName&gt;/#overlay". Window coordinates; the
-/// panel scales around its top-left corner. Only the picture moves: clicks still reach the panel where its plugin put it.</summary>
+/// <summary>Moves, scales or hides one plugin window ("&lt;InternalName&gt;/&lt;window name&gt;") or all it draws outside windows
+/// ("&lt;InternalName&gt;/#overlay"). Only the picture moves: clicks still land where the plugin put it.</summary>
 public readonly record struct PanelMove(string Key, float OffsetX, float OffsetY, float Scale = 1f, bool Hidden = false);
 
 /// <summary>A panel drawn in the last frame, where its plugin drew it: the bounds of what it drew, and the point a
@@ -71,10 +70,8 @@ public enum HudLayoutStatus
     Unavailable = 5,
 }
 
-/// <summary>Moves, scales and hides parts of the game's HUD (API level 23). The game draws each part of its HUD with its
-/// own clip rect; a <see cref="HudGroup"/> names those rects, and ChaosGate draws them elsewhere. Game memory is not
-/// changed. The first plugin to set a layout owns it until <see cref="Clear"/> or unload. Groups move only from a game
-/// start after a plugin called <see cref="PluginContext.RequestHudLayout"/>; panels need no request.</summary>
+/// <summary>Moves, scales and hides parts of the game's HUD (API level 23) by their clip rects. One plugin owns the layout at a time.
+/// Groups need <see cref="PluginContext.RequestHudLayout"/> before the game starts; panels do not.</summary>
 public static unsafe class HudLayout
 {
     public const int Width = 4096, Height = 3584, MaxGroups = 24;

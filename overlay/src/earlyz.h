@@ -4,9 +4,8 @@
 #include <string_view>
 #include <vector>
 
-// The scene shader writes its depth, rounded down to whole PS2 units, so the card has to run it for hidden points as well.
-// The promise that this depth is never larger than the point's own lets the card skip them, with the same picture.
-// With a dxcompiler.dll on the PATH the client makes DXIL on DX12, which stays as it is; else it uses Windows' fxc.
+// The scene shader writes its depth rounded down, so the card runs it for hidden points too. The promise that it is never larger
+// than the point's own lets the card skip them. DXIL (a dxcompiler.dll on the PATH) stays as it is.
 namespace cg::earlyz {
 
 // Takes the edited text of the scene shader. Does nothing when it writes the depth in another way or twice.

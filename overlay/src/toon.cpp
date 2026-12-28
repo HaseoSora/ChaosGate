@@ -38,6 +38,8 @@ constexpr std::string_view kFragment = "@fragment\nfn fs(i: VOut) -> FOut {";
 constexpr std::string_view kColour = "let vc = i.colour;";
 constexpr std::string_view kColourToon = "var vc = i.colour;\nif ((p & 0x2800000u) == 0x2000000u) { vc = toon(i, t.rgb, slope); }";
 constexpr std::string_view kAlpha = "clamp(a / 128.0, 0.0, 1.0));";
+// The two lowest bits of alpha: 0 a sprite, 1 a lit body, 2 scene, 3 flat drawing over it. The present shader reads them.
+// Blending reads this alpha too, so it moves by the least that gives those bits.
 constexpr std::string_view kAlphaMarked = "(floor(clamp(a * 0.498046875 + 0.375 - i.mark * 0.25, 0.0, 63.0)) * 4.0 + i.mark) / 255.0);\n"
                                           "if (((p & 0x10000000u) != 0u) & (a < 0.75)) { discard; }";
 constexpr std::string_view kInput = "@location(7) @interpolate(linear) screen_uv: vec2<f32>,";
@@ -46,12 +48,8 @@ constexpr std::string_view kCorner = "o.screen_uv = v.uv;";
 constexpr std::string_view kCornerMark = "\no.mark = scene_mark(v.params, v.clip.w);\no.toon_area = toon_parts(-4.0 - v.pattern_blend.z).xyz * (127.0 / 63.0);";
 constexpr size_t kMaxText = 0x4000;
 
-// The client sets params bit 25 only on water, together with bit 23; bit 25 alone is ours. Marked vertices carry the light
-// angle in colour.r, the view angle in colour.g, the lit colour in region, and the style in pattern_blend, which the client
-// reads only when z > 0. z is -1 on an outline, else -4 minus the colour of the shadow.
-// The two lowest bits of the picture's alpha say scene (2), a lit body (1: outlines, but bright cloth is no light and does
-// not glow), a sprite in the scene (0: glows, but its depth is no edge to outline) or flat drawing over it (3, so that opaque
-// stays 255); the present shader reads them. Blending reads this alpha too, so it moves by the least that gives those bits.
+// params bit 25 alone is ours; the client sets it only on water, with bit 23. Marked vertices: light angle in colour.r, view angle
+// in colour.g, lit colour in region, style in pattern_blend (z: -1 on an outline, else -4 minus the shadow's colour).
 constexpr uint32_t kMarked = 1u << 25;
 // Set by Flat, unused by the client: nothing to see where alpha is 0, a sprite that writes depth, part of the scene.
 constexpr uint32_t kClear = 1u << 28, kSprite = 1u << 29, kInScene = 1u << 30;
@@ -838,9 +836,8 @@ void* Baked(void* a, void* b, void* c, uint64_t d, void* e, uint64_t f)
 
 int32_t Rel(uint64_t to, uint64_t next) { return int32_t(int64_t(to - next)); }
 
-// A flat piece of the picture as the client is about to write it: HUD, fades and sprites that stand in the scene.
-// 0x08 points of 0x18 bytes (x, y on a 512x448 canvas, colour at 0x14), 0x10 their number, 0x60 depth write, 0x61 depth
-// test (1 always), 0x67 blend (A - B) * C + D (A 0xFF none, C 0 source alpha, D 1 picture), 0x6D alpha test (fail 0xFF none).
+// A flat piece as the client is about to write it. 0x08 points of 0x18 bytes (x, y, colour at 0x14), 0x10 their number, 0x60 depth
+// write, 0x61 depth test (1 always), 0x67 blend (A - B) * C + D, 0x6D alpha test (fail 0xFF none).
 uint32_t Flat(uint8_t* draw, uint32_t params)
 {
     const bool over = draw[0x67] != 0xFF && draw[0x69] == 0 && draw[0x6A] == 1 && !draw[0x60];

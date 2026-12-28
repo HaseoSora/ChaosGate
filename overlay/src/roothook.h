@@ -5,8 +5,7 @@
 
 namespace cg::roothook {
 
-// Recording entry hooks: a 5-byte jmp at a function's entry leads to a stub near the image that stores the argument
-// registers and a hit count, runs the displaced instructions and jumps back. No register is changed.
+// Recording entry hooks: a 5-byte jmp at the entry leads to a stub that stores the arguments and changes no register.
 // Stubs are never freed or rewritten, so a thread that took the jmp before a disarm still resolves.
 
 constexpr uint32_t kMaxSites = 512;

@@ -1,7 +1,6 @@
 #version 450
-// Soft glow, first pass: the bright parts of the picture at an eighth of its size, and how light the scene is around them.
-// Alpha of the copy is 254/255 on the scene, 2/3 on what does not glow itself, 0 on the HUD (mark in ink.cpp) and more than
-// look.y on the client's own windows.
+// Soft glow, first pass: the bright parts at an eighth of the size, and how light the scene is around them.
+// Alpha: 254/255 scene, 2/3 does not glow itself, 0 HUD (mark in ink.cpp), more than look.y the client's own windows.
 #extension GL_GOOGLE_include_directive : require
 #include "post_common.glsl"
 // 0 where all is scene or window, 1 where all is HUD, else 0.5.

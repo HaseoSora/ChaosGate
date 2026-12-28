@@ -4,9 +4,8 @@
 #include <string>
 #include <vector>
 
-// Cel shading for models. The client lights each vertex on the CPU and sends only the colour; the caves here send the light
-// and view angles instead, and an edit of the client's scene shader draws the bands per pixel. Off until a plugin calls
-// CgToonStyle.
+// Cel shading for models: caves send the light and view angles in place of the colour, and an edited scene shader draws the bands.
+// Off until a plugin calls CgToonStyle.
 namespace cg::toon {
 
 // Edits the scene shader and hooks the model converter. Call before the client makes its shaders; later calls do nothing.

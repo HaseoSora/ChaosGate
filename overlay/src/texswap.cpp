@@ -285,9 +285,10 @@ struct Fill {
     uint32_t rows = 0, ringWaits = 0;
 };
 
-// Lock order: d->opLock, g_regLock, g_textLock, g_devLock, d->resLock, d->lock, g_logLock. The texture pack cache and
-// queue locks are leaves under g_regLock.
-// A read-back buffer being made on its own thread; vkAllocateMemory can take a millisecond.
+// Lock order: d->opLock, g_regLock, g_textLock, g_devLock, d->resLock, d->lock, g_logLock.
+// The texture pack cache and queue locks are leaves under g_regLock.
+
+// A read-back buffer made on its own thread; vkAllocateMemory can take a millisecond.
 struct LateMake {
     size_t bytes = 0;
     Staging buf;
@@ -915,9 +916,8 @@ void DropLive(Dev* d, VkImage image)
 
 void LiveNote(const char* why, uint32_t w, uint32_t h) { HdNote("live change not applied; texture keeps its current look:", why, w, h); }
 
-// Called with g_regLock held. Promotes the image to a k-times HD image holding art (scaled), or the game's pixels
-// upscaled when art is null. pack: a texture pack row whose art a live write brings once loaded. False after a fallback,
-// or when pack art cannot follow; both are logged. *gpu is set when the caller records the upscale after the game's copy.
+// g_regLock held. Promotes the image to a k-times HD image of art, or of the game's pixels when art is null.
+// False after a logged fallback. *gpu: the caller records the upscale after the game's copy.
 bool Promote(Dev* d, VkCommandBuffer cmd, VkImage gameImg, uint32_t k, Entry* art, uint64_t exact, uint64_t mask, long long us,
              bool* forGood, VkImageLayout layout, GpuCopy* gpu, Entry* pack = nullptr)
 {
@@ -1212,9 +1212,8 @@ bool WriteStaged(Dev* d, const Staged& s, const uint8_t* rgba)
 // Pump records the layer's command buffers and runs inside the app's vkQueueSubmit; without either nothing is written.
 bool LiveWritesRun(const Dev* d) { return d->setLoaderData && d->QueueSubmit; }
 
-// Called with g_regLock held. Writes the entry's art at the texture's size into the staged upload. With follows, art that
-// needs a shrink or an area average comes from the pack worker: false with *later set while it is made, and a live
-// write brings it. Without, or when the worker could not make it, it is scaled here.
+// g_regLock held. Writes the entry's art at the texture's size into the staged upload.
+// With follows, resized art comes from the pack worker: false with *later set until a live write brings it.
 bool WriteHit1x(Dev* d, Entry& e, const Staged& s, long long us, bool follows, bool* later)
 {
     *later = false;
@@ -2012,9 +2011,8 @@ struct StagedSrc {
     uint32_t rowTexels;
 };
 
-// A page past the frame budget: its HD image is made now and first written on the GPU (nearest upscale of the staged
-// page, plus a copy into the readback ring); its levels are decoded and the page sharpened a submit or two later. False
-// when the readback ring has no room, so the caller reads the page on the CPU instead.
+// A page past the frame budget: written on the GPU first, decoded and sharpened a submit or two later.
+// False when the readback ring has no room; the caller then reads the page on the CPU.
 bool GpuFirst(Dev* d, VkImage dstImage, const Img& img, const Staged& s, const textpage::Font& font, uint32_t k,
               const StagedSrc& src, const char** why)
 {
@@ -2356,9 +2354,8 @@ TextResult InspectText(Dev* d, VkImage dstImage, const Img& img, const Staged& s
     return TextResult::Done;
 }
 
-// Runs while the copy is being recorded: wgpu has already filled and flushed the staging buffer,
-// and the GPU reads it only at the later vkQueueSubmit.
-// *gpu is set when an HD copy is to be recorded right after the game's copy.
+// Runs while the copy is recorded: the staging buffer is already filled, and the GPU reads it only at the later vkQueueSubmit.
+// *gpu: an HD copy is to be recorded right after the game's copy.
 void Inspect(Dev* d, VkCommandBuffer cmd, VkBuffer srcBuffer, VkImage dstImage, VkImageLayout layout, uint32_t count,
              const VkBufferImageCopy* r, GpuCopy* gpu)
 {
@@ -2810,9 +2807,8 @@ bool GameReadableLocked(Live& lv, VkQueue queue, VkImageLayout* layout, bool* ga
 // Submits a full ring may wait before a write takes a buffer of its own.
 constexpr uint32_t kMaxRingWaits = 8;
 
-// Runs inside the app's vkQueueSubmit, before its batches: the queue is externally synchronised by the app here, and
-// every command buffer submitted earlier is ordered before the layer's write. A registry change walks every live image;
-// otherwise only those waiting for pack worker art (once it moved) or for a later submit are looked at.
+// Runs inside the app's vkQueueSubmit, before its batches, so the app synchronises the queue and earlier work is ordered first.
+// A registry change walks every live image, otherwise only those waiting for art or a later submit.
 void Pump(Dev* d, VkQueue queue)
 {
     std::lock_guard<std::mutex> ol(d->opLock);
@@ -3572,10 +3568,8 @@ void CountGpuQueuedLocked(Dev* d)
     d->textGpuQueued = n;
 }
 
-// Runs inside the app's vkQueueSubmit, before its batches, like Pump. First uploads of new pages all go out here, since
-// the app's batches may sample them; rewrites after a look change share the frame budget and wait when it is spent.
-// Assumes the client draws on one queue: with several, a first write could go out on a queue that runs after another
-// queue's use of the page.
+// Runs inside the app's vkQueueSubmit, before its batches. First uploads all go out here, since those batches may sample them.
+// Assumes the client draws on one queue; with several, a first write could come after another queue's use of the page.
 void PumpText(Dev* d, VkQueue queue)
 {
     std::lock_guard<std::mutex> ol(d->opLock);
@@ -4470,8 +4464,7 @@ bool IsStagingInfo(const VkBufferCreateInfo* ci)
     return true;
 }
 
-// Drops the uncached host-visible types from a staging buffer's memory type bits. gpu-allocator then cannot take the
-// BAR type for its CpuToGpu allocation and falls back to the first HOST_VISIBLE|HOST_COHERENT type left, a cached one.
+// Drops the uncached host-visible types from a staging buffer, so gpu-allocator takes a cached one and not the BAR type.
 // counted: a real buffer, not a GetDeviceBufferMemoryRequirements probe.
 void SteerUpload(Dev* d, uint32_t* bits, bool counted)
 {

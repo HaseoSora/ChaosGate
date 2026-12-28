@@ -5,9 +5,8 @@
 #include "inklog.h"
 #include "toon.h"
 
-// One calm light per model. The strength of a flame, lamp or spell jumps between frames, so the shading must not follow
-// whichever light is strongest: the area's main light gives the direction, and without one the lights are blended. The result
-// glides, and flicker is softened.
+// One calm light per model, as flames and spells change strength every frame.
+// The area's main light gives the direction; without one the lights are blended.
 namespace cg::steady {
 
 // Lights gets its direction in slot 0 and a mark in that direction's lowest bits. matrix is the model's, seconds any clock.

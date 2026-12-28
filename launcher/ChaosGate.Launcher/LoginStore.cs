@@ -11,7 +11,7 @@ public static class LoginStore
     public static string FilePath => Path.Combine(LauncherSettings.HomeDir, "login.dat");
     public static bool Exists => File.Exists(FilePath);
 
-    // The server creates (or recreates) account "name" when "name_C" is typed at login; case unknown, so both.
+    // Names ending in _C are never saved or filled in.
     public static bool IsCreateName(string? username)
     {
         var u = (username ?? "").TrimEnd();

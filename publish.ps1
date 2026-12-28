@@ -1,15 +1,5 @@
-# Builds everything into -Out. Out\data (settings, saved login, logs, plugins) is kept.
-# -PluginsOnly works while the game runs: installed plugins pick up the new version without a restart.
-# -Package makes a clean public build in a temp folder and zips it next to -Out, with only the $Shared plugins (none by default).
-# -Release -Plugins A,B builds those plugins public, signs them and updates pluginmaster.json in -ReleaseOut (-SeedList: start from this list when none is published yet). A version that is in the
-# published testing list is promoted as tested (same zip). With -Testing it updates pluginmaster-testing.json in -TestingOut instead.
-# With -Prebuilt <folder> it takes <folder>\<plugin> as built instead of building plugins\<plugin>.
-# -ReleaseApp -Notes "..." builds the package, signs it and writes ChaosGate-<version>.zip and chaosgate-release.json to -AppReleaseOut.
-# With -Beta it makes a test version for the rolling beta release in -BetaOut.
-# -Revoke Name -UpTo 1.2.3|all -Reason "..." (or -Unrevoke Name) edits the published plugin list (-Testing: the testing list,
-# where -UpTo must not be a version the main list released, nor all for a main-list plugin, unless -Force);
-# -OverlayOff/-OverlayOn <client> edits the kill list in the latest release's chaosgate-release.json. Both print the upload line. One mode per run.
-# CHAOSGATE_PRIVATE_WORDS (comma separated) adds words that must not appear in a package or release.
+# Builds everything into -Out and keeps Out\data. -PluginsOnly works while the game runs. One mode per run.
+# The modes for releases are in docs\PLUGINS.md.
 param(
     [string]$Out = (Join-Path $PSScriptRoot 'dist'),
     [string]$LlvmMingw = $env:LLVM_MINGW,

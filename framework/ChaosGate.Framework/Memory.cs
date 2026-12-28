@@ -161,8 +161,8 @@ public sealed unsafe partial class GameMemory
     public bool Probe(nint addr, int len) =>
         Available && len > 0 && Native.Api->ProbeMem((ulong)addr, (uint)len) != 0;
 
-    /// <summary>Interlocked compare-exchange of the aligned u32 at addr (API level 14); observed gets the value found, equal to expected when it swapped.
-    /// False, with observed 0, when unavailable, unloaded, or refused: unaligned, in a loaded image, not committed private read-write memory, or faulted.</summary>
+    /// <summary>Compare-exchange of the aligned u32 at addr (API level 14); observed gets the value found, expected when it swapped.
+    /// False, with observed 0, when unavailable or refused: only private read-write memory outside loaded images is taken.</summary>
     public bool CompareExchange(nint addr, uint value, uint expected, out uint observed)
     {
         observed = 0;
@@ -178,9 +178,8 @@ public sealed unsafe partial class GameMemory
     /// <summary>How roots are captured in this session (API level 16).</summary>
     public RootCaptureMode RootCapture => Available ? (RootCaptureMode)Native.Api->RootMode() : RootCaptureMode.Unavailable;
 
-    /// <summary>Arms a root at a function in the client exe. A function start takes an entry hook, of which there are plenty;
-    /// any other address needs one of the four hardware breakpoints, slot (0-3) first. The watch's Slot says which it got.
-    /// Returns null when no breakpoint is free or the address is outside the exe.</summary>
+    /// <summary>Arms a root in the client exe: an entry hook at a function start, else one of four hardware breakpoints, slot first.
+    /// Null when no breakpoint is free or the address is outside the exe.</summary>
     public RootWatch? ArmRoot(int slot, nint address) => ArmRoot(slot, address, out _);
 
     /// <summary>As <see cref="ArmRoot(int, nint)"/>, with the reason when it returns null (API level 16).

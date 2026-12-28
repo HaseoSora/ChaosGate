@@ -3,17 +3,15 @@
 
 namespace cg::memory {
 
-// Memory services for plugins (api level 3): guarded reads and signature scans;
-// root capture uses recording entry hooks, hardware breakpoints (DR0..DR3) for addresses that cannot be hooked, and
-// one-byte entry traps where the host does not deliver breakpoints.
+// Memory services for plugins (api level 3): guarded reads, signature scans and root capture.
+// Roots use entry hooks, breakpoints where no hook fits, and int3 traps where the host delivers no breakpoints.
 
 // Runtime base of the main exe (0 when unavailable), and a preferred-base address translated to runtime.
 uint64_t ImageBase();
 uint64_t AbsAddress(uint64_t idaAddress);
 
-// Cached AOB scan over the exe's header area plus non-writable sections; unique hits are also kept in sigcache.txt
-// per exe build and checked against the pattern before use. Pattern: hex bytes, "??" or "?" wildcards, any spacing.
-// 0 on no match.
+// AOB scan over the exe's header area and non-writable sections; "??" or "?" is a wildcard. 0 on no match.
+// Unique hits are kept in sigcache.txt per exe build and checked before use.
 uint64_t Resolve(const char* id, const char* pattern);
 // Same, but looks at rva first: the scan runs only when the pattern is not there, and never without an id.
 uint64_t ResolveNear(const char* id, const char* pattern, uint32_t rva);
@@ -23,9 +21,8 @@ uint32_t Read(uint64_t addr, void* out, uint32_t len);
 // 1 when the whole range is readable right now.
 uint8_t Probe(uint64_t addr, uint32_t len);
 
-// Interlocked compare-exchange of the aligned u32 at addr: value is stored when it holds expected. Only committed private
-// PAGE_READWRITE memory outside every loaded image is accepted. Returns 1 with *observed = the value found there (the
-// exchange happened when it equals expected), 0 when refused or the access faulted.
+// Compare-exchange of the aligned u32 at addr, only in private PAGE_READWRITE memory outside every loaded image.
+// 0 when refused or faulted, else 1 with *observed = the value found there.
 uint8_t CompareExchange(uint64_t addr, uint32_t value, uint32_t expected, uint32_t* observed);
 
 // Root capture mode, decided once per process on its own thread.
@@ -38,9 +35,8 @@ uint8_t RootMode();
 constexpr uint32_t kArmed = 0, kSlotBusy = 1, kOutsideImage = 2, kNotPatchable = 3, kArmPending = 4, kArmUnavailable = 5,
                    kNoThreadArmed = 6, kCodePatched = 7;
 
-// Arms a root at an address: an execute breakpoint inside any loaded PE image, or in trap mode an entry trap on a
-// function start (push r64 with a .pdata entry) in the client exe. Each hit records the Win-x64 integer argument
-// registers plus the entry RSP and counts one hit. Never blocks on the mode decision.
+// Arms a root: a breakpoint in any loaded image, or in trap mode an entry trap on a function start in the client exe.
+// Records the integer argument registers and the entry RSP. Never blocks on the mode decision.
 uint8_t ArmEx(int32_t slot, uint64_t address, uint32_t* reason);
 uint8_t Arm(int32_t slot, uint64_t address);
 // Arms by entry hook on any free slot from 4 up; when the address cannot be hooked, on a breakpoint slot, preferred first.

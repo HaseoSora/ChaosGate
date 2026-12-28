@@ -25,6 +25,8 @@ constexpr std::string_view kShade = "* ambient_visibility(uv);";
 constexpr std::string_view kShadeInk = "* ambient_visibility(uv) * ink(uv);";
 // The alpha of fs_srgb and fs_plain.
 constexpr std::string_view kSolid[] = {"p.pos.xy))), 1.0);", "p.pos.xy)), 1.0);"};
+// With the glow on, mark gives alpha 0 on the HUD, 2/3 on what does not glow itself and 254/255 elsewhere.
+// The client draws its own windows later with alpha 1.
 constexpr std::string_view kMarked[] = {"p.pos.xy))), mark(p.pos.xy));", "p.pos.xy)), mark(p.pos.xy));"};
 constexpr size_t kMaxText = 0x4000;
 
@@ -44,14 +46,8 @@ let m = vec2<u32>(saturate(vec2<f32>(s.a + d.a, s.a)) * 255. + 0.5);
 let keep = abs(d.a) < 0.002 || (h.a < 0.1 && all(abs(d.rgb) < vec3<f32>(0.002)));
 return vec4<f32>(s.rgb + d.rgb, f32((m.x & 252u) | select(3u, m.y & 3u, keep)) / 255.);)";
 
-// Stored Z is linear across a flat surface on screen, so its second difference is 0 on floors and walls at any angle.
-// It is positive on the nearer side of a silhouette: the line sits on the object and is a darker shade of it.
-// The two samples of a pair must be the same whole number of texels away, or the slope of the floor shows up.
-// Lines come after the spells, so they fade where a fire is burnt out to white.
-// crt.w: bits 0-6 strength in percent, 7-11 width in quarter pixels, 12-16 threshold, 17-21 distance fade (31 = none), 22 the glow is on.
-// The two lowest bits of alpha are scene_mark's (toon.cpp): 1 and 2 get lines. While the glow (post.h) is on, mark hands on
-// 0 for the HUD, 2/3 for what does not glow itself and 254/255 for the rest in the frame's alpha. The client draws its own
-// windows (Options) after this shader, which makes alpha 1 there. The glow puts 0 and 2/3 back to 1.
+// Stored Z is linear across a flat surface on screen, so its second difference is 0 there and positive on a silhouette's near side.
+// crt.w: bits 0-6 strength in percent, 7-11 width in quarter pixels, 12-16 threshold, 17-21 distance fade (31 = none), 22 glow on.
 constexpr std::string_view kInk = R"(fn scene_at(p: vec2<i32>) -> vec4<f32> {
 let c = textureLoad(src, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(src)) - vec2<i32>(1)), 0);
 return vec4<f32>(c.rgb, f32(u32(c.a * 255.0 + 0.5) & 3u));

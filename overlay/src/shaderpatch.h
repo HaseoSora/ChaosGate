@@ -7,10 +7,10 @@
 #include <windows.h>
 #include <d3d12.h>
 
-// Shared shader-module patch registry for vkCreateShaderModule and ID3D12Device2::CreatePipelineState.
-// A patch matches on the game's original module (size in bytes and FNV-1a 64 hash) and edits the working copy.
-// Same-module patches run in list order on one copy; a refused result falls back to the original.
-// Rewrites the DXBC container hash (bytes 4..19); defined in ultrawide_dx12_world.inc.
+// Patches match the game's original module by size and FNV-1a 64 hash and edit one working copy in list order.
+// A refused result falls back to the original.
+
+// Rewrites the DXBC container hash (bytes 4..19).
 void DxbcFixChecksum(unsigned char* blob, size_t size);
 
 namespace cg::shaderpatch {

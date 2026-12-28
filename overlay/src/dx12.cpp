@@ -1149,9 +1149,8 @@ void AddQueueVt(void** vt)
     }
 }
 
-// Committed pages marked guard or no-access are never touched: reading a stack guard page would use it up. Wine does not
-// report memory mapped outside its view as committed, so there the rest is read under SEH, within a fault budget, and a
-// page that faulted is not read again. On Windows memory that is not committed always faults and is skipped.
+// Guard and no-access pages are never touched: reading a stack guard page would use it up.
+// Wine does not report memory mapped outside its view as committed, so there the rest is read under SEH, within a fault budget.
 struct ReadCache {
     struct Region {
         uint64_t start = 0, end = 0;

@@ -11,11 +11,7 @@ using System.Xml;
 
 namespace ChaosGate.Dx12Loader;
 
-// The DX12 renderer has no layer mechanism, so the overlay DLL is loaded into the running client with LoadLibraryW.
-// Usage: ChaosGate.Dx12Loader --data <dir> --name <process name>... [--pid <id>] [--since <unix ms>] [--launcher <process name>] [--settings <settings.xml>] [--auto yes] --dll <path>
-//        ChaosGate.Dx12Loader --vulkan-devices
-// --auto yes: the renderer Automatic in settings.xml counts as DX12.
-// Output lines: STATUS <text for the launcher> | LOG <text for the launcher log> | DEVICES <count, -1 when unknown>
+// DX12 has no layer mechanism, so the overlay DLL is loaded into the running client. Output: STATUS, LOG and DEVICES lines.
 // Exit codes: 0 loaded and active, 1 failed, 2 loaded but the overlay did not start.
 internal static class Program
 {
@@ -326,9 +322,8 @@ internal static class Program
         return false;
     }
 
-    // The overlay starts its DX12 entry when it finds the request event. Its init thread sets the started event first, then
-    // ready once its hooks are in, failed when they could not go in, or inert when the Vulkan layer has this process.
-    // settle: the overlay waits a moment before its hooks. It changes the shaders at once.
+    // The overlay answers the request event with started, then ready, failed, or inert when the Vulkan layer has this process.
+    // settle: the overlay waits a moment before its hooks, but changes the shaders at once.
     private static int Inject(int pid, string dll, bool settle)
     {
         using (settle ? new EventWaitHandle(true, EventResetMode.ManualReset, @"Local\ChaosGateDx12Settle." + pid) : null)

@@ -15,10 +15,8 @@ bool Install(ID3D12Device* dev);
 void BeforeExecute(ID3D12CommandQueue* q, ExecuteFn orig, UINT n, ID3D12CommandList* const* lists);
 // TexSwapState for DX12 mode: Unavailable until the hooks are in.
 int32_t ApiState();
-// The game's device was removed or replaced: releases every layer object on it, so the game can create a new device.
-// A device that is not removed gets up to waitMs for the work already queued on it; while that runs longer, the layer keeps
-// it and swaps nothing until a later upload finds the work done. Registry entries stay; swaps start again on the next device
-// the game presents with.
+// The game's device was removed or replaced: releases every layer object on it. Registry entries stay.
+// A device still running work after waitMs is kept, and swaps wait until a later upload finds it done.
 void DeviceLost(uint32_t waitMs);
 // The device of the game's first present. Another one taken before it is let go.
 void Presents(ID3D12Device* dev);

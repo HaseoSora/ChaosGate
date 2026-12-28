@@ -2,9 +2,8 @@ namespace ChaosGate;
 
 public sealed partial class PluginContext
 {
-    /// <summary>Asks for Smooth Fields from the next game start, or withdraws the request (API level 24): the game's
-    /// small copies of the frame (the blurred distance in fields) read the frame averaged over each copy texel. Vulkan
-    /// only. Disabling, updating or uninstalling withdraws it. Render thread only. True when it will be on.</summary>
+    /// <summary>Asks for Smooth Fields from the next game start, or withdraws the request (API level 24). Vulkan only.
+    /// Disabling, updating or uninstalling withdraws it. Render thread only. True when it will be on.</summary>
     public bool RequestSmoothFields(bool wanted) => PluginManager.RequestSmoothFields(Manifest.InternalName, wanted);
 }
 

@@ -93,8 +93,7 @@ public sealed unsafe partial class GameInfo
     /// <summary>Posts a key press or release to the game window; works without focus.</summary>
     public void PostKey(int virtualKey, bool down) => Native.Api->PostKey((uint)virtualKey, down ? (byte)1 : (byte)0);
 
-    /// <summary>The IME is attached to the game window: a text field has focus. That is the login box, chat, names, forms,
-    /// the BBS, the shortcut message, the About text and the text fields in Options; not the developer console.
+    /// <summary>A text field of the game has focus (login, chat, forms, Options; not the developer console).
     /// Plugins that synthesize input must hold off while this is true.</summary>
     public bool TextInputOpen => Native.Api->TextInputActive() != 0;
 
@@ -102,8 +101,8 @@ public sealed unsafe partial class GameInfo
     /// window as messages, so input trackers should ignore them.</summary>
     public bool OverlayMenuOpen => Native.Api->MenuOpen() != 0;
 
-    /// <summary>Changes a display setting live through the client's console command handler (API level 5); false when refused. Accepted:
-    /// "hdr on|off", "exposure 0.5-2", "ssao 0-1", "shadow_distance 0-24000", "distant_lod on|off", "presentation_filter linear|nearest", "deflicker on|off".</summary>
+    /// <summary>Changes a display setting live (API level 5); false when refused. "hdr on|off", "exposure 0.5-2", "ssao 0-1",
+    /// "shadow_distance 0-24000", "distant_lod on|off", "presentation_filter linear|nearest", "deflicker on|off".</summary>
     public bool SetDisplay(string command)
     {
         if (Native.Api == null || string.IsNullOrWhiteSpace(command))
@@ -158,7 +157,7 @@ public sealed partial class PluginContext
     private ContentUpdate? _contentUpdate;
 
     /// <summary>Lists an update of something the plugin installs itself, such as a texture pack, on its card and on the Updates page
-    /// (API level 27, any thread); null clears it. start runs on the render thread when the player presses Update; without it the button is greyed out, for an update that is running.</summary>
+    /// (API level 27, any thread); null clears it. start runs on the render thread; without it the Update button is greyed out.</summary>
     public void OfferUpdate(string? text, Action? start = null) =>
         Volatile.Write(ref _contentUpdate, string.IsNullOrWhiteSpace(text) ? null : new ContentUpdate(text.Trim(), start));
 

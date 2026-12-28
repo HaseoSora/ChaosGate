@@ -2,9 +2,8 @@
 #include <cstdint>
 #include <string_view>
 
-// Drawn cast shadows. The client counts shadow volumes into a mask of the console's size and darkens the picture through
-// it several times, slightly moved, for a soft look. Our shaders make the mask four times as fine, fade shadows with the fog and
-// cut a clean edge. One unused shader number carries the settings. Off until a plugin calls CgToonShadow.
+// Drawn cast shadows: our shaders make the client's shadow mask four times as fine, fade it with the fog and cut a clean edge.
+// One unused shader number carries the settings. Off until a plugin calls CgToonShadow.
 namespace cg::shadow {
 
 // Called by toon::Install. Before the client makes its shaders; image is the client's base.

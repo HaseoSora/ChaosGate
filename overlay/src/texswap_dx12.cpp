@@ -294,9 +294,8 @@ struct Fill {
     uint32_t rows = 0, ringWaits = 0;
 };
 
-// Lock order: g_execLock, g_regLock, g_lock, g_resLock. A tag is never released with g_lock held: its last release takes
-// g_lock. g_resLock (rings, pool blocks, text slots) is a leaf. The texture pack cache and queue locks are leaves under
-// g_regLock. Containers are never destroyed: the module is pinned and textures may be released after static destruction.
+// Lock order: g_execLock, g_regLock, g_lock, g_resLock. A tag's last release takes g_lock, so never release one with it held.
+// g_resLock and the texture pack locks are leaves. Containers are never destroyed: textures may be released after them.
 SRWLOCK g_lock = SRWLOCK_INIT;
 SRWLOCK g_resLock = SRWLOCK_INIT;
 auto& g_owns = *new std::vector<std::shared_ptr<Own>>;
@@ -714,9 +713,8 @@ struct Staged {
     uint32_t w, h, f;
 };
 
-// Called with g_regLock held. Writes the entry's art at the texture's size into the game's staging buffer. With follows,
-// art that needs a shrink or an area average is written only once the pack worker has it cached; until then false with
-// *later set. Without, or when the worker could not make it, it is scaled here.
+// g_regLock held. Writes the entry's art at the texture's size into the game's staging buffer.
+// With follows, resized art waits for the pack worker: false with *later set until it is cached.
 bool WriteHit1x(Entry& e, const Staged& s, long long us, bool follows, bool* later)
 {
     *later = false;
@@ -766,9 +764,8 @@ bool UpscaleReady();
 
 void DropDevice(DWORD waitMs);
 
-// Whether dev is the game's device: the one its swapchain presents with. Until the first present that is the first device
-// to upload or view a texture, as the start screen's textures can come earlier. When the game presents with another
-// device, the layer lets go of the old one and takes the new one.
+// Whether dev is the game's device: the one its swapchain presents with.
+// Until the first present it is the first one to upload or view a texture, as the start screen's textures come earlier.
 bool GameDevice(ID3D12Device* dev)
 {
     ID3D12Device* cur = Device();
@@ -2783,9 +2780,8 @@ void DropFill(Fill& f)
 // Submits a full ring may wait before a write takes a buffer of its own.
 constexpr uint32_t kMaxRingWaits = 8;
 
-// Called with g_execLock held. Brings the copies in line with the registry: a registry change walks every copy, otherwise
-// only those waiting for pack worker art (once it moved) or for the next execute. Writes are staged up to
-// kStreamBytesPerSubmit an execute and queued once complete.
+// g_execLock held. Brings the copies in line with the registry; without a change only those waiting for art or the next execute.
+// Writes are staged up to kStreamBytesPerSubmit an execute and queued once complete.
 void SyncLive()
 {
     const uint64_t gen = g_regGen.load(), ready = StreamReadyGen();
@@ -4222,9 +4218,8 @@ void SafeRelease(T*& p)
 // Fence value the old device's queue must pass before the layer lets go of that device; 0 when none is signalled.
 uint64_t g_dropAt = 0;
 
-// Called with g_execLock held. A fence signalled on the queue the layer writes on passes only after every list queued
-// there before it, the game's lists that read layer copies and pages included. Only the call that first signals waits up to
-// ms; later calls only look, so uploads on the new device are not held up. False while that work is still running.
+// g_execLock held. The fence passes after every list queued before it. False while that work still runs.
+// Only the first call waits up to ms, so uploads on the new device are not held up.
 bool DrainQueueLocked(DWORD ms)
 {
     if (!g_fence)
@@ -4253,10 +4248,8 @@ bool DrainQueueLocked(DWORD ms)
     }
 }
 
-// Called with g_execLock held. D3D12CreateDevice hands back a removed device while any reference to it lives, so every
-// layer object on it goes. Game textures of the old device keep their tags; those find no copy or page any more.
-// A device that is not removed may still run queued work for waitMs; past that the layer keeps it, swaps nothing, and
-// lets go at a later call once that work is done.
+// g_execLock held. D3D12CreateDevice hands back a removed device while any reference lives, so every layer object on it goes.
+// A device still running work past waitMs is kept and swaps nothing until a later call.
 void DropDeviceLocked(DWORD waitMs)
 {
     ID3D12Device* dev = Device();

@@ -2,11 +2,8 @@
 #include <cstdint>
 #include <windows.h>
 
-// Moves and scales groups of the client's HUD. The HUD is drawn into its own target with one scissor rect per part;
-// groups and rules are in 4096x3584 HUD units whatever the target's size. While a moved group's scissor is set, the
-// viewport and scissor move with it.
-// Off unless overlay.ini [hudlayout] enabled=1, read once at start. With ultrawide armed, groups move from where
-// ultrawide puts them.
+// Moves and scales groups of the client's HUD by their scissor rects, in 4096x3584 HUD units whatever the target's size.
+// Off unless overlay.ini [hudlayout] enabled=1. With ultrawide armed, groups move from where ultrawide puts them.
 namespace cg::hudlayout {
 
 constexpr uint32_t kMaxGroups = 24;
