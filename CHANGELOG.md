@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.45.2
+
+- Inkwell: spell effects, status icons, rain and mist no longer cut gaps into the outlines.
+
 ## 0.8.45.1
 
 - ChaosGate updates itself again on Linux.
