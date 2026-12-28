@@ -70,6 +70,7 @@ internal sealed class AppUpdater
     public int FailAfterRestoreMoves { get; set; } = -1;
     public static int PlainSwaps, TwoRenames;
     public static bool NoLinks { get; set; }
+    public static string? StopInSwap { get; set; }
     public Action? BeforeTrialKill { get; set; }
     public static bool OnWine { get; set; } = HasWine();
 #else
@@ -520,25 +521,20 @@ internal sealed class AppUpdater
     public IEnumerable<string> FilesInUse()
     {
         foreach (var rel in InUseChecks)
-        {
-            var path = Full(rel);
-            if (!File.Exists(path))
-                continue;
-            var busy = false;
-            try
-            {
-                using var f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-            }
-            catch (IOException)
-            {
-                busy = true;
-            }
-            catch (UnauthorizedAccessException)
-            {
-                busy = true;
-            }
-            if (busy)
+            if (File.Exists(Full(rel)) && InUse(Full(rel)))
                 yield return rel;
+    }
+
+    private static bool InUse(string path)
+    {
+        try
+        {
+            using var f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
         }
     }
 
@@ -721,7 +717,7 @@ internal sealed class AppUpdater
         {
             Thread.Sleep(150 * attempt);
             // Wine never renames over a running exe or a loaded dll, and the hard link to one can't be deleted again.
-            if (!OnWine)
+            if (!OnWine || !InUse(to))
             {
                 if (Swap(from, to, keep))
                     return;
@@ -729,11 +725,15 @@ internal sealed class AppUpdater
                 if (attempt < 2)
                     continue;
             }
-            // Wine and drives without hard links need two moves. A rename to its own name fails while another program holds the file.
+            // Those and drives without hard links need two moves. A rename to its own name fails while another program holds the file.
             try
             {
                 File.Move(from, from, overwrite: true);
                 File.Move(to, keep, overwrite: true);
+#if CHAOSGATE_TEST
+                if (StopInSwap == Path.GetFileName(to))
+                    throw new InvalidOperationException("stopped inside the swap of " + StopInSwap);
+#endif
                 File.Move(from, to);
 #if CHAOSGATE_TEST
                 PlainSwaps++;
