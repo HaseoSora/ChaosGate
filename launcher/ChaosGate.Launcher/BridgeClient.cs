@@ -39,6 +39,8 @@ public static class BridgeClient
             RedirectStandardError = true,
             StandardOutputEncoding = new UTF8Encoding(false),
         };
+        if (!WineMode.IsWine)
+            psi.Environment["CHAOSGATE_RELAY"] = "1";
         psi.ArgumentList.Add(verb);
         psi.ArgumentList.Add("--root");
         psi.ArgumentList.Add(root);

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Windows.Forms;
@@ -104,19 +105,19 @@ public sealed class Worker : MarshalByRefObject
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             SetStatic(T("LauncherConfig"), "FilePath", Path.Combine(root, "Data", "launcher.json"));
 
-            switch (verb)
-            {
-                case "check-patcher": return CheckPatcher(exe);
-                case "update": return Update();
-                case "settings": return Settings();
-                case "notes": return Notes();
-                default:
-                    Out("ERROR unknown verb " + verb);
-                    return Program.Failed;
-            }
+            // The launcher leaves this out under Wine.
+            if (Environment.GetEnvironmentVariable("CHAOSGATE_RELAY") == "1")
+                Relay.Start();
+            try { return Ask(verb, exe); }
+            catch (Exception ex) when (Relay.Running && !Relay.Unanswered && IsLineFailure(ex)) { }
+            // The server answered but the relay did not work here, so the official code connects by itself.
+            Relay.Stop();
+            return Ask(verb, exe);
         }
         catch (Exception ex)
         {
+            if (IsLineFailure(ex))
+                Out("RESULT no-answer=1");
             Exception inner = ex;
             while ((inner is TargetInvocationException || inner is TypeInitializationException) && inner.InnerException != null)
                 inner = inner.InnerException;
@@ -130,6 +131,35 @@ public sealed class Worker : MarshalByRefObject
             Out("ERROR " + (string.IsNullOrEmpty(inner.Message) ? inner.GetType().Name : inner.Message));
             return Program.Failed;
         }
+        finally
+        {
+            Relay.Stop();
+        }
+    }
+
+    private int Ask(string verb, string exe)
+    {
+        switch (verb)
+        {
+            case "check-patcher": return CheckPatcher(exe);
+            case "update": return Update();
+            case "settings": return Settings();
+            case "notes": return Notes();
+            default:
+                Out("ERROR unknown verb " + verb);
+                return Program.Failed;
+        }
+    }
+
+    // The official code drops the cause of "Unable to retrieve patch...".
+    private static bool IsLineFailure(Exception ex)
+    {
+        for (; ex != null; ex = ex.InnerException)
+            if (ex is WebException web
+                    ? web.Response == null && web.Status != WebExceptionStatus.TrustFailure && web.Status != WebExceptionStatus.SecureChannelFailure
+                    : ex is SocketException || ex.Message == "Unable to retrieve patch...")
+                return true;
+        return false;
     }
 
     // Official launcher builds whose Launcher.Execute public path this bridge mirrors.

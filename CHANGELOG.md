@@ -5,6 +5,7 @@
 - Plugin makers can update their own plugins without waiting for us. We still check every new plugin before it's listed.
 - The saved login is filled in at once, so a key press or click can't mess it up.
 - With the renderer on Automatic, ChaosGate also loads when your PC can't run Vulkan.
+- Play and the server light keep working when a download or stream fills your connection.
 - Plugin installs wait while your antivirus checks the new files.
 - Texture packs also change the start screen on DX12.
 - Fragment Ultrawide on Vulkan keeps the chat background in place at every chat size. By HaseoSora.
