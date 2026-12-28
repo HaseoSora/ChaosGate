@@ -71,6 +71,9 @@ internal sealed class AppUpdater
     public static int PlainSwaps, TwoRenames;
     public static bool NoLinks { get; set; }
     public Action? BeforeTrialKill { get; set; }
+    public static bool OnWine { get; set; } = HasWine();
+#else
+    private static readonly bool OnWine = HasWine();
 #endif
 
     private readonly Action<string> _log;
@@ -568,6 +571,8 @@ internal sealed class AppUpdater
             SaveState(state);
         }
         ForceDeleteDir(PreviousDir);
+        if (OnWine)
+            MoveAside(PreviousDir);
         if (Directory.Exists(PreviousDir))
             throw new IOException("The old rollback copy in data\\update\\previous could not be removed. Delete it and try again.");
         Directory.CreateDirectory(PreviousDir);
@@ -715,12 +720,16 @@ internal sealed class AppUpdater
         for (var attempt = 0; ; attempt++)
         {
             Thread.Sleep(150 * attempt);
-            if (Swap(from, to, keep))
-                return;
-            PutBack(keep, to);
-            if (attempt < 2)
-                continue;
-            // Drives without hard links need two moves. A rename to its own name fails while another program holds the file.
+            // Wine never renames over a running exe or a loaded dll, and the hard link to one can't be deleted again.
+            if (!OnWine)
+            {
+                if (Swap(from, to, keep))
+                    return;
+                PutBack(keep, to);
+                if (attempt < 2)
+                    continue;
+            }
+            // Wine and drives without hard links need two moves. A rename to its own name fails while another program holds the file.
             try
             {
                 File.Move(from, from, overwrite: true);
@@ -1175,6 +1184,21 @@ internal sealed class AppUpdater
     }
 
     // ---- helpers ----
+
+    private static bool HasWine() => NativeLibrary.TryGetExport(NativeLibrary.Load("ntdll.dll"), "wine_get_version", out _);
+
+    // The folder can hold a second name of the running exe, which Wine moves but does not delete. CleanFailed deletes it later.
+    private void MoveAside(string dir)
+    {
+        try
+        {
+            if (Directory.Exists(dir))
+                Directory.Move(dir, Path.Combine(UpdateDir, "failed-" + Guid.NewGuid().ToString("N")[..8]));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
 
     private void CleanFailed()
     {
