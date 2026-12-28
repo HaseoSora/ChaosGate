@@ -840,10 +840,15 @@ int32_t Rel(uint64_t to, uint64_t next) { return int32_t(int64_t(to - next)); }
 // write, 0x61 depth test (1 always), 0x67 blend (A - B) * C + D, 0x6D alpha test (fail 0xFF none).
 uint32_t Flat(uint8_t* draw, uint32_t params)
 {
-    const bool over = draw[0x67] != 0xFF && draw[0x69] == 0 && draw[0x6A] == 1 && !draw[0x60];
+    const bool blend = draw[0x67] != 0xFF && draw[0x69] == 0 && draw[0x6A] == 1, over = blend && !draw[0x60];
     const bool scene = draw[0x61] != 1;
-    if (over)
+    // Points that fail this test write no depth, so the see-through ones can go.
+    const bool tested = blend && scene && draw[0x6D] == 1;
+    if (over || tested)
         params |= kClear;
+    // Nothing of a glow passes. Colour only keeps the marks below it.
+    if (tested && draw[0x6E] == 0)
+        draw[0x6D] = 3;
     if (scene)
         params |= draw[0x60] ? kInScene | kSprite : kInScene;
     const uint8_t* points;
