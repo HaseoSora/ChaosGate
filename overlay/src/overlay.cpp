@@ -713,7 +713,10 @@ void DrawUi(const FrameInfo& t)
             MarkOwnWindow();
             char key[32];
             UINT scan = MapVirtualKeyW(g_toggleKey, MAPVK_VK_TO_VSC);
-            if (!GetKeyNameTextA((LONG)((scan & 0xFF) << 16 | (g_toggleKey == VK_INSERT ? 1 << 24 : 0)), key, sizeof(key)))
+            // Without the extended flag these keys get the names of their number pad twins.
+            const bool extended = (g_toggleKey >= VK_PRIOR && g_toggleKey <= VK_DOWN) || g_toggleKey == VK_INSERT || g_toggleKey == VK_DELETE
+                                  || g_toggleKey == VK_DIVIDE || g_toggleKey == VK_NUMLOCK;
+            if (!GetKeyNameTextA((LONG)((scan & 0xFF) << 16 | (extended ? 1 << 24 : 0)), key, sizeof(key)))
                 snprintf(key, sizeof(key), "0x%02X", g_toggleKey);
             ImGui::Text("ChaosGate loaded. Press %s to open.", key);
             ImGui::End();
