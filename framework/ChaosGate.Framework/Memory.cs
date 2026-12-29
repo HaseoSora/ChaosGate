@@ -1,5 +1,3 @@
-using System.Runtime.InteropServices;
-
 namespace ChaosGate;
 
 /// <summary>The Win-x64 integer argument registers captured at a root hit.</summary>
