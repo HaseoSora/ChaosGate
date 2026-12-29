@@ -541,6 +541,8 @@ internal static unsafe partial class Installer
                 Ui.SameLine(0, 10 * Z);
                 Ui.AlignTextToFramePadding();
                 Ui.TextDisabled(c.SkippedTesting == 1 ? "1 testing update skipped" : $"{c.SkippedTesting} testing updates skipped");
+                if (Ui.IsItemHovered() && PluginManager.SkippedTestingText is { } skipped)
+                    Ui.SetTooltip(skipped);
             }
         }
         Ui.Spacing();
@@ -556,9 +558,9 @@ internal static unsafe partial class Installer
             Ui.TextDisabled(_search.Length > 0 || _tag > 0 ? "No plugins match."
                 : _page switch
                 {
-                    Page.Installed => "No plugins installed.",
-                    Page.Updates => "Up to date.",
-                    _ => "No plugins.",
+                    Page.Installed => "No plugins installed. Open ALL PLUGINS to add some.",
+                    Page.Updates => "No updates.",
+                    _ => "No plugins found. Open UPDATES and press Check for updates.",
                 });
         }
         foreach (var e in list)
@@ -761,7 +763,7 @@ internal static unsafe partial class Installer
             // The status badge shows DOWNLOADING or INSTALLING.
         }
         else if (e.UpdateAvailable)
-            Ui.TextColored(T.Warn, $"Version {e.Offer!.Version} available" + (e.OfferIsRemote ? " from GitHub." : e.OfferIsThirdParty ? $" from {e.ThirdParty!.RepoName}." : "."));
+            Ui.TextColored(T.Warn, $"Version {e.Offer!.Version} is available" + (e.OfferIsRemote ? " from GitHub." : e.OfferIsThirdParty ? $" from {e.ThirdParty!.RepoName}." : "."));
         else if (e.UpdateBlocked)
             Ui.TextColored(T.Warn, $"Version {e.Newest!.Version} {PluginManager.NotOffered(e, e.Newest)}.");
         if (e.Content is { } content)
@@ -980,7 +982,7 @@ internal static unsafe partial class Installer
             {
                 Heading(name);
             }
-            Ui.TextDisabled(plugins.Count == 0 ? "No plugins" : string.Join(", ", plugins));
+            Ui.TextDisabled(plugins.Count == 0 ? "No plugins" : string.Join(", ", plugins.Select(DisplayName)));
             if (Ui.PrimaryButton("Apply"))
             {
                 var missing = plugins.Where(p => !PluginManager.Entries.TryGetValue(p, out var x) || x.Installed == null).ToList();
@@ -988,7 +990,7 @@ internal static unsafe partial class Installer
                 if (missing.Count == 0)
                     Notifications.Add("Profile applied", name, NotifyKind.Success);
                 else
-                    Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing.Select(p => PluginManager.Entries.TryGetValue(p, out var x) ? x.Display.Name : p))}.", NotifyKind.Warning);
+                    Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing.Select(DisplayName))}.", NotifyKind.Warning);
             }
             Ui.SameLine();
             if (Ui.Button("Overwrite with enabled plugins##replace"))
@@ -1347,11 +1349,13 @@ internal static unsafe partial class Installer
             Notifications.Add("Reloading plugins", $"{count} active");
         }
         Ui.SameLine();
-        if (Ui.Button("Open plugin folder"))
+        if (Ui.Button("Open installed plugins folder"))
             OpenFolder(PluginManager.InstalledRoot);
 
         DrawRepos();
     }
+
+    private static string DisplayName(string plugin) => PluginManager.Entries.TryGetValue(plugin, out var e) ? e.Display.Name : plugin;
 
     private static void DrawAbout()
     {

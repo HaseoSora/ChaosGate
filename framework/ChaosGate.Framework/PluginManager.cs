@@ -855,7 +855,7 @@ internal static partial class PluginManager
         }
         catch (Exception ex)
         {
-            e.Error = "uninstall failed: " + ex.Message;
+            e.Error = "Its files could not be deleted: " + ex.Message;
         }
         Rescan();
     }
@@ -1255,7 +1255,7 @@ internal static partial class PluginManager
             // Locked, not broken: keep it untouched and try again next session.
             _keepStateFile = true;
             Host.Log($"plugins.json could not be opened, so it is not saved this session: {ex.Message}");
-            Notifications.Add("Plugin settings not loaded", "plugins.json could not be opened. Changes are not saved this session.", NotifyKind.Warning);
+            Notifications.Add("Enabled plugins not loaded", "The list of enabled plugins could not be opened. Changes are not saved this session.", NotifyKind.Warning);
             return;
         }
         catch (Exception ex)
@@ -1266,14 +1266,14 @@ internal static partial class PluginManager
         {
             var name = Path.GetFileName(copy);
             Host.Log($"plugins.json unreadable, starting fresh; the old file is kept as {name}: {problem}");
-            Notifications.Add("Plugin settings reset", $"plugins.json could not be read. The old file is kept as {name}.", NotifyKind.Warning);
+            Notifications.Add("Enabled plugins reset", $"The list of enabled plugins could not be read. The old file is kept as {name}.", NotifyKind.Warning);
             SaveState();
         }
         else
         {
             _keepStateFile = true;
             Host.Log($"plugins.json unreadable and no copy could be kept, so it is not saved this session: {problem}");
-            Notifications.Add("Plugin settings not loaded", "plugins.json could not be read. Changes are not saved this session.", NotifyKind.Warning);
+            Notifications.Add("Enabled plugins not loaded", "The list of enabled plugins could not be read. Changes are not saved this session.", NotifyKind.Warning);
         }
     }
 

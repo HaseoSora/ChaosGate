@@ -259,7 +259,7 @@ internal static partial class PluginManager
         RemoteStatus = $"Checked at {DateTime.Now:HH:mm}: {official} official"
                        + (State.Testing && testingCount > 0 ? $", {testingCount} testing" : "")
                        + (refused > 0 ? $", {refused} refused" : "")
-                       + (updates > 0 ? $", {updates} update(s)" : ", no updates")
+                       + (updates > 0 ? $", {updates} update{(updates == 1 ? "" : "s")}" : ", no updates")
                        + (State.Testing && _testingProblem != null ? $". Testing list: {_testingProblem}" : "");
     }
 

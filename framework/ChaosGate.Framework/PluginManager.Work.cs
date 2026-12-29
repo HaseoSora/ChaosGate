@@ -201,7 +201,7 @@ internal static partial class PluginManager
     private const long QuickChangeMs = 5000, ReloadWindowMs = 60_000;
     private const int MaxReloadsPerWindow = 6;
 
-    public const string ReloadPausedText = "Hot reload paused: the plugin keeps changing its own files. Turn it off and on to resume.";
+    public const string ReloadPausedText = "Reload paused: it keeps changing its own files. Turn the plugin off and on to resume.";
 
     // A plugin that changes its own folder after each load would reload forever; it stays paused until loaded some other way.
     private static bool ReloadHeld(PluginEntry e)
@@ -218,7 +218,7 @@ internal static partial class PluginManager
         }
         e.ReloadPaused = true;
         Host.Log($"{e.InternalName}: hot reload paused, its files keep changing after it loads");
-        Notifications.Add("Hot reload paused", $"{e.Display.Name} keeps changing its own files. Turn it off and on to resume.", NotifyKind.Warning);
+        Notifications.Add("Reload paused", $"{e.Display.Name} keeps changing its own files. Turn the plugin off and on to resume.", NotifyKind.Warning);
         return true;
     }
 

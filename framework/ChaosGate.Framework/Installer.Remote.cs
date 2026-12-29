@@ -51,7 +51,7 @@ internal static partial class Installer
         Ui.SameLine(0, 6 * Z);
         Widgets.Badge("TESTING", T.Warn);
         if (Ui.IsItemHovered())
-            Ui.SetTooltip("An official test version. It is signed, but tested less than a normal release.");
+            Ui.SetTooltip("An official testing version. It is signed, but tested less than a normal release.");
     }
 
     // Released and History come from the signed list, current or cached; nothing is shown for local copies.
@@ -177,6 +177,6 @@ internal static partial class Installer
         if (repos.Count > 0)
             Ui.TextColored(T.Warn, ThirdParty.Warning);
         if (PluginManager.ThirdPartyWaiting)
-            Ui.TextDisabled(PluginManager.OfficialListPending ? "Waiting for the official plugin list." : "Third-party repositories need the official plugin list.");
+            Ui.TextDisabled(PluginManager.OfficialListPending ? "Waiting for the official plugin list." : "Third-party plugins show once the official plugin list has loaded.");
     }
 }
