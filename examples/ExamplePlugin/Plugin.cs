@@ -20,8 +20,9 @@ public sealed class Config
 public sealed class Plugin : IChaosPlugin
 {
     private const uint WM_KEYDOWN = 0x100;
-    private static readonly string[] KeyNames = { "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12" };
-    private static readonly int[] KeyCodes = { 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B };
+    private static readonly string[] KeyNames = { "F5", "F6", "F7", "F8", "F9", "F11" };
+    // F10 arrives as WM_SYSKEYDOWN, and F12 hides the game's UI.
+    private static readonly int[] KeyCodes = { 0x74, 0x75, 0x76, 0x77, 0x78, 0x7A };
 
     private PluginContext _ctx = null!;
     private Config _config = new();
