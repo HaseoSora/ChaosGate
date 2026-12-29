@@ -119,7 +119,7 @@ The plugin class is public, has a constructor without parameters and implements 
 
 - `Manifest`: the plugin's `plugin.json`.
 - `Log.Info(...)`, `Log.Error(...)`: written to `data\logs\overlay-<pid>.log`.
-- `LoadConfig<T>()`, `SaveConfig<T>(config)`: `data\pluginConfigs\<InternalName>\config.json`. Only public properties are saved. `Vector2` and `Vector4` have none, so store numbers or `float[]`. Saving writes a file, so wait until a value stops changing instead of saving every frame.
+- `LoadConfig<T>()`, `SaveConfig<T>(config)`: `data\pluginConfigs\<InternalName>\config.json`. Only public properties are saved. `Vector2` and `Vector4` have none, so store numbers or `float[]`. Saving writes a file, so wait until a value stops changing instead of saving every frame. Applying a profile puts back an older `config.json`, so keep notes, history and other data in a file of their own.
 - `ConfigDirectory`: the plugin's own folder for other files.
 - `Update` event: every frame on the render thread, before `Draw`.
 - `WindowMessage` event: every window message on the window thread, before the game sees it. Set `Handled = true` (and `Result`) to keep it from the game.
