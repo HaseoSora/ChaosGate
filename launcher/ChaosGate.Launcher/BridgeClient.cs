@@ -28,7 +28,7 @@ public static class BridgeClient
                                                    CancellationToken cancel = default)
     {
         if (!Available)
-            return new BridgeResult(BridgeStatus.Unsupported, "ChaosGate.Bridge.exe is missing.", new(), null);
+            return new BridgeResult(BridgeStatus.Unsupported, MainForm.MissingFilesText, new(), null);
         cancel.ThrowIfCancellationRequested();
 
         var psi = new ProcessStartInfo(BridgePath)
@@ -46,7 +46,7 @@ public static class BridgeClient
         psi.ArgumentList.Add(root);
 
         var limit = QuietLimit(verb);
-        using var p = Process.Start(psi) ?? throw new IOException("Bridge did not start.");
+        using var p = Process.Start(psi) ?? throw new IOException("ChaosGate.Bridge.exe did not start. Try again.");
         using var quiet = new CancellationTokenSource();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel, quiet.Token);
         // Killing the bridge ends the pipe reads below, which do not observe tokens themselves.
@@ -89,7 +89,7 @@ public static class BridgeClient
         await p.WaitForExitAsync(CancellationToken.None);
         cancel.ThrowIfCancellationRequested();
         if (quiet.IsCancellationRequested)
-            throw new TimeoutException("The official launcher code stopped responding.");
+            throw new TimeoutException("The official launcher stopped responding. Try again.");
         var errText = (await stderr).Trim();
         if (error == null && errText.Length > 0)
             error = errText.Split('\n')[0].Trim();

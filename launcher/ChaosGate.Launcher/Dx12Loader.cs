@@ -62,7 +62,7 @@ public static class Dx12Loader
     {
         var exe = loaderPath ?? LoaderPath;
         if (!File.Exists(exe))
-            return new(Failed, "The DX12 loader is missing. Download ChaosGate again.", "dx12 overlay: ChaosGate.Dx12Loader.exe missing");
+            return new(Failed, MainForm.MissingFilesText, "dx12 overlay: ChaosGate.Dx12Loader.exe missing");
         var psi = new ProcessStartInfo(exe)
         {
             UseShellExecute = false,

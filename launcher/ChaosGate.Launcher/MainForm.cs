@@ -742,7 +742,7 @@ public sealed class MainForm : Form
         var root = InstallLocator.Normalize(dlg.SelectedPath);
         if (root == null)
         {
-            MessageBox.Show(this, "That folder has no Epitaph Launcher.exe and Data folder.",
+            MessageBox.Show(this, "That isn't the game folder. Pick the one with Epitaph Launcher.exe and the Data folder.",
                 "ChaosGate", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
@@ -753,7 +753,7 @@ public sealed class MainForm : Form
     {
         if (_busy)
             return;
-        SetBusy(true, "Checking the install...");
+        SetBusy(true, "Checking the game folder...");
         var install = await ReloadInstallAsync();
         var readOnly = LauncherSettings.ReadOnly && Settled && install.HasOfficialLauncher && !_readOnlySaid;
         _readOnlySaid |= readOnly;
@@ -1010,7 +1010,7 @@ public sealed class MainForm : Form
         else if (i.BackendSupportsOverlay)
             _rendererRow.Set(i.BackendName, Level.Good);
         else
-            _rendererRow.Set($"{i.BackendName}. The overlay needs Automatic, Vulkan or DirectX 12.", Level.Warn);
+            _rendererRow.Set($"{i.BackendName}. The overlay needs Automatic, Vulkan or DirectX 12.", Level.Warn, "Change the renderer in Game settings.");
 
         _rootBox.Text = i.Root;
         UpdateOverlayLine();
@@ -1084,7 +1084,7 @@ public sealed class MainForm : Form
         else if (!GameLauncher.OverlayFilesPresent)
             _overlayRow.Set("Overlay files missing in the ChaosGate folder", Level.Bad, MissingFilesTip);
         else if (!_install.BackendSupportsOverlay)
-            _overlayRow.Set("Won't load with this renderer", Level.Warn);
+            _overlayRow.Set("Won't load with this renderer", Level.Warn, "Change the renderer in Game settings.");
         else if (WineMode.OnMac && !_install.IsDx12)
             _overlayRow.Set("Needs DirectX 12 on Mac", Level.Warn, StartDiagnostics.MacText);
         else if (_install.IsDx12 && !Dx12Loader.Available)
@@ -1614,8 +1614,9 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             Program.Log("update: " + ex);
-            SetBusy(false, ex.Message);
-            UpdateUpdateRow((ex.Message.StartsWith("The update failed", StringComparison.Ordinal) ? "" : "Update failed: ") + ex.Message);
+            var failed = (ex.Message.StartsWith("The update failed", StringComparison.Ordinal) ? "" : "Update failed: ") + ex.Message;
+            SetBusy(false, failed);
+            UpdateUpdateRow(failed);
             return;
         }
         finally
@@ -1764,7 +1765,7 @@ public sealed class MainForm : Form
     private void SayNextStart(string what, bool on)
     {
         if (_running && !_settings.Unreadable)
-            SetStatus($"{what} turned {(on ? "on" : "off")}. It applies from the next game start.");
+            SetStatus($"{what} turned {(on ? "on" : "off")}. This applies from the next game start.");
     }
 
     private void SaveSettings()
@@ -1836,7 +1837,7 @@ public sealed class MainForm : Form
     {
         if (string.IsNullOrEmpty(path))
         {
-            SetStatus("Choose the install folder first.");
+            SetStatus("Choose your game folder first.");
             return;
         }
         if (create)

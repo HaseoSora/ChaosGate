@@ -74,7 +74,7 @@ public static class GameLauncher
         using (gate)
         {
             File.SetAttributes(lockPath, File.GetAttributes(lockPath) | FileAttributes.Hidden);
-            return Process.Start(psi) ?? throw new IOException("Client did not start.");
+            return Process.Start(psi) ?? throw new IOException("The game did not start.");
         }
     }
 

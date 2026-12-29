@@ -214,7 +214,7 @@ internal sealed class AppUpdater
     public string? LinkProblem(IEnumerable<string> newFiles)
     {
         if (!string.Equals(Path.GetPathRoot(AppDir), Path.GetPathRoot(HomeDir), StringComparison.OrdinalIgnoreCase))
-            return "data";
+            return "The data folder";
         var dirs = new List<string> { "data", "data/update", "plugins-available" };
         dirs.AddRange(OwnedDirs);
         foreach (var rel in newFiles)
@@ -227,7 +227,7 @@ internal sealed class AppUpdater
         {
             var full = Path.Combine(AppDir, rel.Replace('/', Path.DirectorySeparatorChar));
             if (Directory.Exists(full) && IsReparse(full))
-                return rel;
+                return $"The folder {rel}";
         }
         return IsReparse(AppDir) ? "The ChaosGate folder" : null;
     }
@@ -370,7 +370,7 @@ internal sealed class AppUpdater
     public CheckResult Evaluate(AppRelease r)
     {
         if (r.Format != AppReleases.Format)
-            return new CheckResult(CheckKind.Manual, "This version can't read the newest release. Look for a newer ChaosGate on the release page.");
+            return new CheckResult(CheckKind.Manual, "Download the newest ChaosGate by hand, this version can't read it: github.com/dotChaosGate/ChaosGate/releases");
         if (AppReleases.Check(r, Keys) is { } bad)
             return new CheckResult(CheckKind.Refused, bad);
         if (!PluginSignature.AppUrl(r.DownloadUrl) || !AppReleases.DownloadFitsChannel(r))
@@ -378,7 +378,7 @@ internal sealed class AppUpdater
         if (AppReleases.Compare(r.Version, CurrentVersion) <= 0)
             return new CheckResult(CheckKind.UpToDate, "Up to date.", r);
         if (r.MinVersion.Length > 0 && AppReleases.Compare(CurrentVersion, r.MinVersion) < 0)
-            return new CheckResult(CheckKind.Manual, $"ChaosGate {r.Version} is out. This version can't update to it; download it from the release page.", r);
+            return new CheckResult(CheckKind.Manual, $"Download ChaosGate {r.Version} by hand, this version can't update to it: github.com/dotChaosGate/ChaosGate/releases", r);
         return new CheckResult(CheckKind.Available, OfferText(r), r);
     }
 
@@ -507,7 +507,7 @@ internal sealed class AppUpdater
         }
         catch (OperationCanceledException) when (stall.IsCancellationRequested && !cancel.IsCancellationRequested)
         {
-            throw new IOException($"no data for {DownloadStall.TotalSeconds:0} s");
+            throw new IOException($"the download stopped, no data for {DownloadStall.TotalSeconds:0} s");
         }
         catch (OperationCanceledException) when (overall.IsCancellationRequested && !cancel.IsCancellationRequested)
         {
@@ -554,7 +554,7 @@ internal sealed class AppUpdater
         if (AppReleases.Check(r, Keys) is { } bad)
             throw new IOException(bad);
         if (LinkProblem(r.Files.Select(f => f.Path)) is { } link)
-            throw new IOException($"{link} is a link or on another drive. Update ChaosGate by hand.");
+            throw new IOException($"{link} is a link or on another drive. Update by hand.");
         if (PluginSignature.TreeHash(staging) != r.TreeSha256)
             throw new IOException("the unpacked files changed after the check");
 

@@ -243,7 +243,7 @@ public sealed class Worker : MarshalByRefObject
         var client = (string)Field(config, "public_client");
         if (!File.Exists(client))
         {
-            Out("ERROR Complete Public game package required.");
+            Out("ERROR The game files are incomplete.");
             return Program.Failed;
         }
         Action<int, string> progress = (pct, label) => Out("PROGRESS " + pct + " " + label);

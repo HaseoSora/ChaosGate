@@ -78,7 +78,7 @@ internal static class Program
     private static int Run(string data, List<string> names, int? pid, DateTime since, string launcher, string dll, string settings, bool auto)
     {
         if (!File.Exists(dll))
-            return Fail("Overlay file missing.", "overlay dll not found");
+            return Fail("The overlay file is missing. Unzip ChaosGate again over its folder.", "overlay dll not found");
         if (!Environment.Is64BitOperatingSystem || !Environment.Is64BitProcess)
             return Fail("The DX12 overlay needs 64-bit Windows.", "loader is not a 64-bit process");
 

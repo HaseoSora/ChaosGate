@@ -19,7 +19,7 @@ public static class StartDiagnostics
     public static readonly Version AddLayerPathLoader = new(1, 3, 207);
 
     public const string AdminText = "The overlay can't load because ChaosGate, the game or the official launcher is set to run as administrator. Turn off 'Run as administrator'.";
-    public const string ElevationText = "Windows did not start it because it is set to run as administrator. Turn off 'Run as administrator' for the game and the official launcher.";
+    public const string ElevationText = "Windows did not start the game because it or the official launcher is set to run as administrator. Turn off 'Run as administrator' for both.";
     public const string MacText = "On Mac the overlay needs DirectX 12. Set it in Game settings.";
     public const string NoVulkanText = "The overlay can't load because Vulkan isn't installed. Update your graphics driver.";
 
