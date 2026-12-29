@@ -18,6 +18,7 @@ ChaosGate and its plugins update from GitHub, and the updates are signed. You ke
 
 - **Area Map**: a minimap in the corner, or a see-through map over the screen.
 - **Background Controller**: your controller keeps working when the game is in the background.
+- **Chaos KBM**: keyboard and mouse controls with a hotbar. Early experimental version.
 - **CRT**: scanlines and CRT filters, including Mega Bezel and your own RetroArch presets.
 - **Custom HUD**: new party plates, target plate, menus and notifications.
 - **Fragment Ultrawide**: fits the game to ultrawide screens. By HaseoSora.
@@ -29,6 +30,8 @@ ChaosGate and its plugins update from GitHub, and the updates are signed. You ke
 - **No Camera Shake**: stops the camera from shaking. By edelarrow.
 - **Ping**: shows your ping to the server.
 - **Texture Packs**: loads HD texture packs.
+
+The [full list](https://github.com/dotChaosGate/plugins#readme) has more, made by other players.
 
 You can add other people's plugin lists under Settings, Plugins. Those aren't signed by ChaosGate.
 
