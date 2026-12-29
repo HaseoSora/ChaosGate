@@ -64,6 +64,7 @@ internal static partial class PluginManager
             }
             catch (Exception ex) { Host.Log($"{j.Name}: install finish failed: {ex}"); }
         }
+        TickProfiles();
         if (Preparing.Count > 0)
             FinishPrepared();
         if (_scan != null)

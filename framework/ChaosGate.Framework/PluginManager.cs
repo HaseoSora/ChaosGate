@@ -1071,6 +1071,7 @@ internal static partial class PluginManager
         catch (Exception ex) { Host.Log($"{r.Name}: texture release threw: {ex.Message}"); }
         r.Alc?.Unload();
         Host.Log($"unloaded {r.Name}");
+        ProfileSettings.Stopped(r.Name);
     }
 
     public static void Fault(PluginEntry e, Exception ex)
@@ -1185,27 +1186,6 @@ internal static partial class PluginManager
             SavedHolds[k] = v;
     }
 
-    // plugins.json and overlay.ini are written once for the whole profile.
-    public static void ApplyProfile(List<string> plugins)
-    {
-        var list = Entries.Values.Where(x => x.Installed != null)
-            .Select(e => (Entry: e, On: plugins.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase))).ToList();
-        foreach (var (e, on) in list)
-            MarkEnabled(e, on);
-        SaveState();
-        _syncDeferred++;
-        try
-        {
-            foreach (var (e, on) in list)
-                ApplyEnabled(e, on);
-        }
-        finally
-        {
-            _syncDeferred--;
-        }
-        SyncTextureSwapLater();
-    }
-
     private static void DiscardPrepared(PluginEntry e)
     {
         e.Prepared?.Discard();
@@ -1216,6 +1196,8 @@ internal static partial class PluginManager
 
     // Set when plugins.json could not be read and no copy of it could be kept; it is then never overwritten this session.
     private static bool _keepStateFile, _keepLogged;
+
+    internal static bool StateKept => _keepStateFile;
 
     private static void LoadState()
     {
@@ -1248,6 +1230,7 @@ internal static partial class PluginManager
                     keys[name] = clean;
             s.TextureKeys = keys;
             State = s;
+            ProfileSettings.Load(s.Profiles);
             return;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

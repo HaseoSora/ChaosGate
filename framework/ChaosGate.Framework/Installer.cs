@@ -48,7 +48,8 @@ internal static unsafe partial class Installer
     private static string _newProfile = "";
     private static string? _confirmUninstall;
     private static bool _deleteSettings;
-    private static string? _confirmSave, _confirmDelete, _renaming;
+    private static string? _confirmSave, _confirmDelete, _confirmApply, _confirmReplace, _renaming;
+    private static List<string> _unsaved = new();
     private static string _renameText = "";
     private static bool _updateAllClicked;
     private static int? _pendingScale;
@@ -947,7 +948,7 @@ internal static unsafe partial class Installer
             _confirmSave = null;
         Ui.SameLine();
         Ui.BeginDisabled(newName.Length == 0);
-        if (Ui.PrimaryButton(_confirmSave != null ? "Confirm overwrite##saveprofile" : "Save enabled plugins##saveprofile"))
+        if (Ui.PrimaryButton(_confirmSave != null ? "Confirm overwrite##saveprofile" : "Save profile##saveprofile"))
         {
             if (exists && _confirmSave == null)
             {
@@ -955,9 +956,7 @@ internal static unsafe partial class Installer
             }
             else
             {
-                profiles[newName] = PluginManager.State.Enabled.ToList();
-                PluginManager.SaveState();
-                Notifications.Add("Profile saved", newName, NotifyKind.Success);
+                SaveProfile(newName);
                 _newProfile = "";
                 _confirmSave = null;
             }
@@ -983,45 +982,68 @@ internal static unsafe partial class Installer
                 Heading(name);
             }
             Ui.TextDisabled(plugins.Count == 0 ? "No plugins" : string.Join(", ", plugins.Select(DisplayName)));
-            if (Ui.PrimaryButton("Apply"))
+            if (!ProfileSettings.Has(name))
+                Ui.TextDisabled("No settings saved.");
+            var applying = _confirmApply == name;
+            if (Ui.PrimaryButton(applying ? "Confirm apply" : "Apply"))
             {
-                var missing = plugins.Where(p => !PluginManager.Entries.TryGetValue(p, out var x) || x.Installed == null).ToList();
-                PluginManager.ApplyProfile(plugins);
-                if (missing.Count == 0)
-                    Notifications.Add("Profile applied", name, NotifyKind.Success);
+                ClearConfirms();
+                _unsaved = applying ? new List<string>() : PluginManager.UnsavedSettings(name);
+                if (_unsaved.Count > 0)
+                    _confirmApply = name;
                 else
-                    Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing.Select(DisplayName))}.", NotifyKind.Warning);
+                    ApplyProfile(name, plugins);
             }
             Ui.SameLine();
-            if (Ui.Button("Overwrite with enabled plugins##replace"))
+            var replacing = _confirmReplace == name;
+            if (Ui.Button(replacing ? "Confirm overwrite##replace" : "Overwrite##replace"))
             {
-                profiles[name] = PluginManager.State.Enabled.ToList();
-                PluginManager.SaveState();
+                ClearConfirms();
+                if (replacing)
+                    SaveProfile(name);
+                else
+                    _confirmReplace = name;
             }
             Ui.SameLine();
             if (Ui.Button("Rename"))
             {
+                ClearConfirms();
                 _renaming = name;
                 _renameText = name;
-                _confirmDelete = null;
             }
             Ui.SameLine();
             var deleting = _confirmDelete == name;
             if (Ui.Button(deleting ? "Confirm delete" : "Delete"))
             {
+                ClearConfirms();
                 if (deleting)
-                {
-                    profiles.Remove(name);
-                    PluginManager.SaveState();
-                    _confirmDelete = null;
-                }
+                    PluginManager.DeleteProfile(name);
                 else
-                {
                     _confirmDelete = name;
-                }
             }
+            if (_confirmApply == name)
+                Ui.TextColored(T.Warn, _unsaved.Count == 1 ? $"The current settings of {DisplayName(_unsaved[0])} will be lost."
+                    : $"The current settings of {_unsaved.Count} plugins will be lost.");
             Ui.PopId();
         }
+    }
+
+    private static void ClearConfirms() => _confirmSave = _confirmApply = _confirmReplace = _confirmDelete = _renaming = null;
+
+    private static void SaveProfile(string name)
+    {
+        var problem = PluginManager.SaveProfile(name);
+        Notifications.Add("Profile saved", problem == null ? name : $"{name}. {problem}", problem == null ? NotifyKind.Success : NotifyKind.Warning);
+    }
+
+    private static void ApplyProfile(string name, List<string> plugins)
+    {
+        var missing = plugins.Where(p => !PluginManager.Entries.TryGetValue(p, out var x) || x.Installed == null).ToList();
+        PluginManager.ApplyProfile(name);
+        if (missing.Count == 0)
+            Notifications.Add("Profile applied", name, NotifyKind.Success);
+        else
+            Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing.Select(DisplayName))}.", NotifyKind.Warning);
     }
 
     private static void RenameRow(Dictionary<string, List<string>> profiles, string name)
@@ -1037,10 +1059,7 @@ internal static unsafe partial class Installer
         {
             if (to != name)
             {
-                var list = profiles[name];
-                profiles.Remove(name);
-                profiles[to] = list;
-                PluginManager.SaveState();
+                PluginManager.RenameProfile(name, to);
             }
             _renaming = null;
         }
@@ -1252,7 +1271,7 @@ internal static unsafe partial class Installer
             {
                 _tab = tab;
                 CapturingKey = false;
-                _confirmSave = _confirmDelete = _renaming = null;
+                ClearConfirms();
             }
             Ui.PopStyleColor(2);
             Ui.PopFont();
@@ -1355,7 +1374,7 @@ internal static unsafe partial class Installer
         DrawRepos();
     }
 
-    private static string DisplayName(string plugin) => PluginManager.Entries.TryGetValue(plugin, out var e) ? e.Display.Name : plugin;
+    private static string DisplayName(string plugin) => PluginManager.ShownName(plugin);
 
     private static void DrawAbout()
     {
