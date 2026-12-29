@@ -7,10 +7,10 @@ Unofficial launcher and plugins for .hack//Epitaph (.hack//fragment). It doesn't
 ## Install
 
 1. Install the [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0).
-2. Unzip the [latest release](https://github.com/dotChaosGate/ChaosGate/releases/latest) anywhere.
+2. Unzip the [latest release](https://github.com/dotChaosGate/ChaosGate/releases/latest) into a new folder, not the game's folder.
 3. Start `ChaosGate Launcher.exe` and press Play.
 
-In game, press Insert to open the plugin manager. If nothing opens, close the game and set the renderer to Vulkan or DirectX 12 under Game settings. OpenGL doesn't work.
+In game, press Insert to open the plugin manager. If nothing opens, close the game and set the renderer to Automatic, Vulkan or DirectX 12 under Game settings. OpenGL doesn't work.
 
 ChaosGate and its plugins update from GitHub, and the updates are signed. You keep your settings and login. A saved login is encrypted for your Windows user.
 
@@ -33,7 +33,7 @@ ChaosGate and its plugins update from GitHub, and the updates are signed. You ke
 
 The [full list](https://github.com/dotChaosGate/plugins#readme) has more, made by other players.
 
-You can add other people's plugin lists under Settings, Plugins. Those aren't signed by ChaosGate.
+You can add other people's plugin lists under Settings, Plugins, Third-party repositories. Those aren't signed by ChaosGate.
 
 Want to make one? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
@@ -55,7 +55,7 @@ For Vulkan on Linux, ChaosGate adds the Khronos Vulkan loader to your Wine prefi
 
 The CRT plugin uses Mega Bezel by HyperspaceMadness (GPL 3, some shaders GPL 2 or later), crt-royale by TroggleMonkey (GPL 2 or later), other shaders from libretro/slang-shaders, librashader by chyyran (MPL 2.0) and Microsoft's DirectX Shader Compiler. We changed one geometry file in Mega Bezel and one in crt-royale. Both are marked in their headers.
 
-Everything else is listed with its licence in `THIRD-PARTY-NOTICES.txt` and `third_party/`.
+Everything else is listed with its license in `THIRD-PARTY-NOTICES.txt` and `third_party/`.
 
 ## License
 
