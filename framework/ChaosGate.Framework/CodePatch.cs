@@ -78,7 +78,7 @@ public sealed unsafe partial class GameMemory
     private readonly List<CodePatch> _patches = new();
 
     /// <summary>Replaces 1-8 bytes of client code, or 1-4 of its .rdata, in one aligned 8-byte block while they equal
-    /// <paramref name="original"/>; a code range holds no other instruction start. Null when refused; undone on Dispose and unload.</summary>
+    /// <paramref name="original"/> (API level 8); a code range holds no other instruction start. Null when refused; undone on Dispose and unload.</summary>
     public CodePatch? PatchCode(nint address, ReadOnlySpan<byte> original, ReadOnlySpan<byte> replacement)
     {
         if (!Available || address == 0)
@@ -118,7 +118,7 @@ public sealed unsafe partial class GameMemory
     private const int MaxCaveKey = 63;
 
     /// <summary>Executable memory within 2 GB of the client exe for a 5-byte jmp from <see cref="PatchCode"/> (API level 18); 0 when refused.
-    /// build gets the address, may run twice and returns 1 to capacity bytes. Never freed: the same name and bytes reuse the block after a reload.</summary>
+    /// build gets the address, may run 3 times and returns 1 to capacity bytes. Never freed: the same name and bytes reuse it after a reload.</summary>
     public nint WriteCodeCave(string name, int capacity, Func<nint, byte[]> build)
     {
         if (!Available || _released || string.IsNullOrEmpty(name) || capacity is < 1 or > MaxCodeCave)
