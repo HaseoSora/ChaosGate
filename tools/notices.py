@@ -90,6 +90,10 @@ def sections():
          read("vulkan-loader", "LICENSE.txt")),
         (readme("unicode-confusables") + "\nUnicode License V3.\nUsed in framework\\ChaosGate.Framework.dll.",
          read("unicode-confusables", "LICENSE.txt")),
+        ("Selawik 1.01 by Microsoft."
+         + "\nSource: https://github.com/microsoft/Selawik (SIL Open Font License 1.1)."
+         + "\nUsed in overlay\\chaosgate_overlay.dll when Segoe UI is not installed.",
+         read("selawik", "LICENSE.txt")),
     ]
 
 
