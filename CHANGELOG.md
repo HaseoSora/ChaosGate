@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.45.3
+
+- The start hint shows the right name of your menu key. Home was shown as Num 7.
+- Clearer messages in the launcher and the plugin manager.
+- Profiles show the plugin names you see in the list.
+
 ## 0.8.45.2
 
 - Inkwell: spell effects, status icons, rain and mist no longer cut gaps into the outlines.
