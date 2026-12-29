@@ -952,13 +952,14 @@ internal static unsafe partial class Installer
         {
             if (exists && _confirmSave == null)
             {
+                ClearConfirms();
                 _confirmSave = newName;
             }
             else
             {
                 SaveProfile(newName);
                 _newProfile = "";
-                _confirmSave = null;
+                ClearConfirms();
             }
         }
         Ui.EndDisabled();
