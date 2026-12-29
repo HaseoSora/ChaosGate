@@ -288,7 +288,7 @@ function New-AppRelease {
         $now = Get-JsonVersion (Get-Published $BetaReleaseUrl (Join-Path $outDir 'published-check.json'))
         Remove-Item (Join-Path $outDir 'published-check.json') -ErrorAction SilentlyContinue
         if ($now -ne $betaVersion) { throw "The published test version changed from '$betaVersion' to '$now' during this run; nothing to upload. Run again." }
-        'Upload (first time only: gh release create beta --repo ' + $Repo + ' --prerelease --title "ChaosGate test versions" --notes "Test versions of ChaosGate. Turn on ChaosGate test versions in the launcher settings to get them.")'
+        'Upload (first time only: gh release create beta --repo ' + $Repo + ' --prerelease --title "ChaosGate test versions" --notes "Test versions of ChaosGate. Turn on Offer testing versions under Updates in the launcher to get them.")'
         "gh release upload beta `"$zip`" --repo $Repo"
         "gh release upload beta `"$manifest`" --repo $Repo --clobber"
         return
