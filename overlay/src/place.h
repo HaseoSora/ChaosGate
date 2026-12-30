@@ -4,11 +4,11 @@
 // projection and the camera off it leaves the part's place.
 namespace cg::place {
 
-// The client built a camera. view is 16 floats, row vectors.
+// The camera the next picture is drawn with. view is 16 floats, row vectors.
 void Camera(const float* view);
 
 // A model's place, with the light block built for it, and later the matrix that drew the model with that block. Together
-// they show which of the last cameras is in use, and whether the sums are right at all.
+// they give a camera where the client hands over none, as when choosing a character.
 void Model(const void* block, const float* world);
 void Check(const void* block, const float* clip);
 
@@ -16,7 +16,7 @@ void Check(const void* block, const float* clip);
 struct Spot {
     float world[12], seen[12], camera[12];
 };
-// False while the camera is not proven.
+// False while the camera is not known.
 bool Find(const float* clip, Spot& spot);
 
 // The client's fixed projection at 0x143959300: 45 degrees, view depth in w. It is centred on 2048, and every draw then
@@ -34,7 +34,7 @@ void Unproject(const Float* screen, Float* seen)
 
 constexpr int kFromModels = 100;
 struct State {
-    int age;       // how many cameras back, kFromModels for one worked out from the models, -1 not proven
+    int age;       // 0 for the client's own camera, kFromModels for one worked out from the models, -1 not known
     float agreed;  // share of the models that agreed in the last window
     float off;     // how far the nearest built camera was from the models' own
 };
