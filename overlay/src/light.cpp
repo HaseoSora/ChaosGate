@@ -19,6 +19,7 @@
 #include "overlay.h"
 #include "place.h"
 #include "scenery.h"
+#include "ultrawide.h"
 
 namespace cg::light {
 namespace {
@@ -520,9 +521,14 @@ bool Fill(const Frame& f, const Style& style, const Eye& eye, Inputs& in)
     in.height = float(f.height);
     in.air = 60.0f * style.air;
     in.grain[0] = float(Grain(f));
-    in.lens[0] = place::kX * f.stretch * scale;
+    float squeeze = 1.0f;
+    double unused;
+    if (!ultrawide::HudGeometry(ultrawide::Vk, squeeze, unused))
+        squeeze = 1.0f;
+    squeeze *= f.stretch;
+    in.lens[0] = place::kX * squeeze * scale;
     in.lens[1] = place::kY * scale;
-    in.lens[2] = ((place::kMiddleX - half) * f.stretch + half) * scale;
+    in.lens[2] = ((place::kMiddleX - half) * squeeze + half) * scale;
     in.lens[3] = place::kMiddleY * scale;
     in.depth[0] = eye.scale;
     in.depth[1] = eye.offset;
