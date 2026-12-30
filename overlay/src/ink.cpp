@@ -54,8 +54,10 @@ return vec4<f32>(c.rgb, f32(u32(c.a * 255.0 + 0.5) & 3u));
 }
 fn mark(position: vec2<f32>) -> f32 {
 if (effects.crt.w < 4194304.0) { return 1.0; }
-let m = scene_at(vec2<i32>((display_uv(position) - crtc.offset.xy) * vec2<f32>(textureDimensions(src)))).a;
-return select(select(0.9961, 0.6667, m == 1.0), 0.0, m == 3.0);
+let at = display_uv(position) - crtc.offset.xy;
+let m = scene_at(vec2<i32>(at * vec2<f32>(textureDimensions(src)))).a;
+let sky = ink_z(vec2<i32>(floor(at * vec2<f32>(textureDimensions(scene_depth))))) < 0.0005;
+return select(select(0.9961, 0.6667, m == 1.0 || sky), 0.0, m == 3.0);
 }
 fn ink_z(p: vec2<i32>) -> f32 {
 let hi = vec2<i32>(textureDimensions(scene_depth)) - vec2<i32>(1);
