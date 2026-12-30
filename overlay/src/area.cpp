@@ -93,6 +93,9 @@ void Count(const Light& light, double now)
         v.count = 0;
 }
 
+// The client draws the flame of a symbol only within 7000 of a player, but its light burns at any distance.
+float Near(const float* at, const float* eye) { return std::clamp((7000.0f - std::hypot(at[0] - eye[0], at[1] - eye[1])) / 400.0f, 0.0f, 1.0f); }
+
 // Strengths follow the client's a little late, so a flame glows instead of blinking, and a light that ends fades out.
 void Move(double now)
 {
@@ -212,7 +215,7 @@ int Glows(double now, float strength, inklog::SceneLight* out, int most)
     return n;
 }
 
-Lamps Flames(double now)
+Lamps Flames(double now, const float* camera)
 {
     std::lock_guard<std::mutex> lk(g_lock);
     Move(now);
@@ -222,9 +225,12 @@ Lamps Flames(double now)
     };
     Burning all[std::size(g_flames) + std::size(g_glows)];
     int n = 0;
+    float eye[2];
+    for (int a = 0; a < 2; a++)
+        eye[a] = -(camera[9] * camera[a * 3] + camera[10] * camera[a * 3 + 1] + camera[11] * camera[a * 3 + 2]);
     for (const Flame& f : g_flames)
-        if (f.used && f.power > 0.01f)
-            all[n++] = {f.at, f.colour, f.power, f.nearest, f.range};
+        if (const float power = f.used ? f.power * Near(f.at, eye) : 0.0f; power > 0.01f)
+            all[n++] = {f.at, f.colour, power, f.nearest, f.range};
     if (now <= g_glowing.load(std::memory_order_relaxed))
         for (const Glow& g : g_glows)
             if (const float power = PowerOf(g, now); power > 0.01f)

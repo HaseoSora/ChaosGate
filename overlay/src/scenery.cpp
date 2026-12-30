@@ -536,7 +536,7 @@ struct Moment {
     area::Light main;
     area::Lamps flames;
 };
-const Moment& Now(const LARGE_INTEGER& now, bool flames)
+const Moment& Now(const LARGE_INTEGER& now, bool flames, const float* camera)
 {
     static const int64_t second = [] {
         LARGE_INTEGER hz;
@@ -548,7 +548,7 @@ const Moment& Now(const LARGE_INTEGER& now, bool flames)
         m.lit = area::Main(m.main);
         m.from = (int(std::lround(std::atan2(m.main.dir[1], m.main.dir[0]) * 57.29578f)) + 360) % 360;
         m.burns = flames;
-        m.flames = flames ? area::Flames(double(now.QuadPart) / double(second)) : area::Lamps{};
+        m.flames = flames ? area::Flames(double(now.QuadPart) / double(second), camera) : area::Lamps{};
         m.read = now.QuadPart;
     }
     return m;
@@ -683,9 +683,9 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     r.indoors = painted == kNoSun;
     r.field = painted == kField;
     place::Spot spot;
-    const Moment& area = Now(start, t.flames > 0.0f);
-    const float* sun = area.main.dir;
     const bool placed = place::Find(clip, spot);
+    const Moment& area = Now(start, placed && t.flames > 0.0f, spot.camera);
+    const float* sun = area.main.dir;
     int from = -1;
     if (placed && area.lit) {
         // The light on the characters, turned into the part's space.
@@ -782,8 +782,9 @@ bool Stale(const float* clip)
     thread_local area::Lamps lamps{};
     thread_local double read = -10.0;
     const double now = Seconds();
-    if (now - read > 0.002) {
-        lamps = area::Flames(now);
+    place::Spot spot;
+    if (now - read > 0.002 && place::Find(clip, spot)) {
+        lamps = area::Flames(now, spot.camera);
         read = now;
         if (lamps.count)
             g_burned.store(now, std::memory_order_relaxed);

@@ -24,8 +24,8 @@ struct Lamps {
     int count;
     Lamp lamp[8];
 };
-// Flames and spells. The lamps of a map are painted into its colours already and are left out.
-Lamps Flames(double seconds);
+// Flames and spells. The lamps of a map are painted into its colours already and are left out. camera: 12 floats.
+Lamps Flames(double seconds, const float* camera);
 
 // A light that comes and goes by itself: from start on it rises, holds and fades, in seconds.
 enum class Burn : uint8_t { kEven, kFlame, kFlash, kRipple };
