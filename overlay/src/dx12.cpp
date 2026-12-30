@@ -1,4 +1,5 @@
 #include "dx12.h"
+#include "codewrite.h"
 #include "shaderpatch.h"
 #include "hudlayout.h"
 #include "ink.h"
@@ -251,6 +252,105 @@ void Unpatch(VSlot& s)
     if (InterlockedCompareExchangePointer(s.slot, s.orig, s.hook) == s.hook)
         s.active = false;
     VirtualProtect(s.slot, sizeof(void*), old, &tmp);
+}
+
+// The jump that leads from a function into Steam's overlay: a distance when Steam is near, an address when it is far.
+struct SteamJump {
+    void* to = nullptr;
+    LONG* distance = nullptr;
+    void** address = nullptr;
+    // The function jumps to code of no module that is not one of the two.
+    bool unknown = false;
+};
+
+SteamJump FindSteam(void* code)
+{
+    SteamJump j;
+    const HMODULE steam = GetModuleHandleW(L"GameOverlayRenderer64.dll");
+    uint8_t* at = (uint8_t*)code;
+    for (int i = 0; steam && i < 4; i++) {
+        uint8_t b[14] = {};
+        SIZE_T got = 0;
+        const bool read = ReadProcessMemory(GetCurrentProcess(), at, b, sizeof(b), &got) && got == sizeof(b);
+        const uint8_t next[6] = {0xFF, 0x25};
+        if (read && b[0] == 0xE9) {
+            LONG away = 0;
+            memcpy(&away, b + 1, sizeof(away));
+            j.distance = (LONG*)(at + 1);
+            j.address = nullptr;
+            at += 5 + away;
+        } else if (read && !memcmp(b, next, sizeof(next))) {
+            j.distance = nullptr;
+            j.address = (void**)(at + sizeof(next));
+            memcpy(&at, b + sizeof(next), sizeof(at));
+        } else {
+            j.unknown = i > 0;
+            return j;
+        }
+        HMODULE owner = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)at, &owner);
+        if (owner == steam)
+            j.to = at;
+        if (owner)
+            return j;
+    }
+    return j;
+}
+
+// Code near the jump that goes on to the hook.
+uint8_t* StepTo(void* hook, uint64_t from)
+{
+    constexpr uint32_t kPage = 0x1000;
+    uint8_t* p = codewrite::AllocNearImage(from & ~uint64_t(kPage - 1), 2 * kPage, kPage);
+    if (!p)
+        return nullptr;
+    const uint8_t next[6] = {0xFF, 0x25};
+    memcpy(p, next, sizeof(next));
+    memcpy(p + sizeof(next), &hook, sizeof(hook));
+    DWORD old = 0;
+    if (!VirtualProtect(p, kPage, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(p, 0, MEM_RELEASE);
+        return nullptr;
+    }
+    FlushInstructionCache(GetCurrentProcess(), p, kPage);
+    return p;
+}
+
+bool JoinSteam(VSlot& s, const SteamJump& j, void* hook)
+{
+    void* at = j.distance ? (void*)j.distance : (void*)j.address;
+    const SIZE_T size = j.distance ? sizeof(LONG) : sizeof(void*);
+    uint8_t* step = j.distance ? StepTo(hook, (uint64_t)at) : nullptr;
+    DWORD old = 0, tmp = 0;
+    if ((j.distance && !step) || !VirtualProtect(at, size, PAGE_EXECUTE_READWRITE, &old))
+        return false;
+    s.orig = j.to;
+    bool done;
+    if (j.distance) {
+        const uint8_t* end = (const uint8_t*)(j.distance + 1);
+        const LONG was = LONG((const uint8_t*)j.to - end);
+        done = InterlockedCompareExchange(j.distance, LONG(step - end), was) == was;
+    } else {
+        done = InterlockedCompareExchangePointer(j.address, hook, j.to) == j.to;
+    }
+    VirtualProtect(at, size, old, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), at, size);
+    return done;
+}
+
+// Steam hooks what it finds in a vtable. With our hook there as well as the function behind it, each calls the other without end.
+// So where Steam was first, the hook goes between Steam's jump and Steam's function, and the vtable stays as it is.
+bool Hook(VSlot& s, const char* name, void** slot, void* hook)
+{
+    const SteamJump j = FindSteam(*slot);
+    if (!j.to && !j.unknown)
+        return Patch(s, name, slot, hook);
+    s.name = name;
+    s.slot = slot;
+    s.hook = hook;
+    const bool ok = j.to && JoinSteam(s, j, hook);
+    Log("dx12: hook %s %s", name, ok ? "goes ahead of Steam's overlay" : "skipped: Steam's overlay holds the function");
+    return ok;
 }
 
 const char* DetourHint(const void* fn)
@@ -1760,7 +1860,7 @@ bool InstallHooks()
     Log("dx12: Present code in %s%s", ModuleOf(scVt[kVtPresent], m1, sizeof(m1)), DetourHint(scVt[kVtPresent]));
     Log("dx12: ExecuteCommandLists code in %s%s", ModuleOf(qVt[kVtExecute], m1, sizeof(m1)), DetourHint(qVt[kVtExecute]));
 
-    bool e = Patch(g_execute, "ExecuteCommandLists", &qVt[kVtExecute], (void*)&HkExecute);
+    bool e = Hook(g_execute, "ExecuteCommandLists", &qVt[kVtExecute], (void*)&HkExecute);
     if (!e && g_execute.protectFailed) {
         g_execute.orig = qVt[kVtExecute];
         AddQueueVt(qVt);
@@ -1779,10 +1879,10 @@ bool InstallHooks()
     // After ExecuteCommandLists: the first write of a copy goes out ahead of the game's next submit.
     texswap::d3d::Install(dev);
     SafeRelease(dev);
-    const bool r = Patch(g_resize, "ResizeBuffers", &scVt[kVtResizeBuffers], (void*)&HkResizeBuffers);
-    const bool r1 = sc3Vt && Patch(g_resize1, "ResizeBuffers1", &scVt[kVtResizeBuffers1], (void*)&HkResizeBuffers1);
-    const bool p1 = Patch(g_present1, "Present1", &scVt[kVtPresent1], (void*)&HkPresent1);
-    const bool p = Patch(g_present, "Present", &scVt[kVtPresent], (void*)&HkPresent);
+    const bool r = Hook(g_resize, "ResizeBuffers", &scVt[kVtResizeBuffers], (void*)&HkResizeBuffers);
+    const bool r1 = sc3Vt && Hook(g_resize1, "ResizeBuffers1", &scVt[kVtResizeBuffers1], (void*)&HkResizeBuffers1);
+    const bool p1 = Hook(g_present1, "Present1", &scVt[kVtPresent1], (void*)&HkPresent1);
+    const bool p = Hook(g_present, "Present", &scVt[kVtPresent], (void*)&HkPresent);
     Log("dx12: hooks: ExecuteCommandLists %s, ResizeBuffers %s, ResizeBuffers1 %s, Present1 %s, Present %s", e ? "ok" : "FAILED",
         r ? "ok" : "FAILED", r1 ? "ok" : "FAILED", p1 ? "ok" : "FAILED", p ? "ok" : "FAILED");
     return e && (p || p1);
