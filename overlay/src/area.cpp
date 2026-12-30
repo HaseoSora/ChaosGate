@@ -32,6 +32,7 @@ double g_moved = 0.0;
 uint32_t g_set = 0;
 
 Glow g_glows[16];
+std::atomic<float> g_player[2] = {1e9f, 1e9f};
 std::atomic<double> g_glowing{0.0};  // when the last one is out
 
 // Waves that never line up, so it does not look like a loop. Lightning strikes at most three times a second.
@@ -94,7 +95,7 @@ void Count(const Light& light, double now)
 }
 
 // The client draws the flame of a symbol only within 7000 of a player, but its light burns at any distance.
-float Near(const float* at, const float* eye) { return std::clamp((7000.0f - std::hypot(at[0] - eye[0], at[1] - eye[1])) / 400.0f, 0.0f, 1.0f); }
+float Near(const float* at, const float* player) { return std::clamp((7000.0f - std::hypot(at[0] - player[0], at[1] - player[1])) / 400.0f, 0.0f, 1.0f); }
 
 // Strengths follow the client's a little late, so a flame glows instead of blinking, and a light that ends fades out.
 void Move(double now)
@@ -215,7 +216,13 @@ int Glows(double now, float strength, inklog::SceneLight* out, int most)
     return n;
 }
 
-Lamps Flames(double now, const float* camera)
+void Player(const float* at)
+{
+    for (int a = 0; a < 2; a++)
+        g_player[a].store(at[a], std::memory_order_relaxed);
+}
+
+Lamps Flames(double now)
 {
     std::lock_guard<std::mutex> lk(g_lock);
     Move(now);
@@ -225,11 +232,9 @@ Lamps Flames(double now, const float* camera)
     };
     Burning all[std::size(g_flames) + std::size(g_glows)];
     int n = 0;
-    float eye[2];
-    for (int a = 0; a < 2; a++)
-        eye[a] = -(camera[9] * camera[a * 3] + camera[10] * camera[a * 3 + 1] + camera[11] * camera[a * 3 + 2]);
+    const float player[2] = {g_player[0].load(std::memory_order_relaxed), g_player[1].load(std::memory_order_relaxed)};
     for (const Flame& f : g_flames)
-        if (const float power = f.used ? f.power * Near(f.at, eye) : 0.0f; power > 0.01f)
+        if (const float power = f.used ? f.power * Near(f.at, player) : 0.0f; power > 0.01f)
             all[n++] = {f.at, f.colour, power, f.nearest, f.range};
     if (now <= g_glowing.load(std::memory_order_relaxed))
         for (const Glow& g : g_glows)

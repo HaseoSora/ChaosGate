@@ -588,7 +588,7 @@ struct LightSet {
 };
 static_assert(offsetof(LightSet, ambient) == 0x30);
 void* (*g_build)(Lights*, const LightSet*, const float*, uint64_t);
-void* (*g_step)(void*, void*, void*, const float*, void*, uint64_t, void*);
+void* (*g_step)(void*, void*, void*, const float*, const float*, uint64_t, void*);
 void* (*g_blend)(float*, const void*, float);
 
 bool (*g_same)(const uint8_t*, const uint8_t*);
@@ -603,10 +603,12 @@ bool Same(const uint8_t* record, const uint8_t* before)
 }
 
 // The client moves about 30 times a second and hands over the camera of each step here.
-void* Step(void* history, void* tick, void* controller, const float* view, void* focus, uint64_t blends, void* state)
+void* Step(void* history, void* tick, void* controller, const float* view, const float* focus, uint64_t blends, void* state)
 {
-    if (scenery::On())
+    if (scenery::On()) {
         place::Camera(view);
+        area::Player(focus);
+    }
     return g_step(history, tick, controller, view, focus, blends, state);
 }
 

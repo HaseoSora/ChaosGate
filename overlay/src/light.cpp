@@ -522,7 +522,7 @@ double Seconds()
 // False when no light reaches the picture.
 bool Fill(const Frame& f, const Style& style, const Eye& eye, Inputs& in)
 {
-    const area::Lamps lamps = area::Flames(Seconds(), eye.camera);
+    const area::Lamps lamps = area::Flames(Seconds());
     if (!lamps.count)
         return false;
     const float scale = float(std::max(f.scale, 1u)), strength = scenery::Flames(), half = 0.5f * float(f.width) / scale;
