@@ -24,6 +24,7 @@
 #include "shaderpatch.h"
 #include "hudlayout.h"
 #include "ink.h"
+#include "light.h"
 #include "toon.h"
 #include "ultrawide.h"
 
@@ -236,10 +237,13 @@ VKAPI_ATTR VkResult VKAPI_CALL CG_CreateWin32SurfaceKHR(VkInstance instance, con
 VKAPI_ATTR void VKAPI_CALL CG_DestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* alloc)
 {
     InstanceData* d = FindInstance(Key(instance));
+    bool last;
     {
         std::lock_guard<std::mutex> lk(g_mapLock);
-        g_surfaces.erase(surface);
+        last = g_surfaces.erase(surface) && g_surfaces.empty();
     }
+    if (last)
+        cg::light::End();
     if (d && d->DestroySurfaceKHR)
         d->DestroySurfaceKHR(instance, surface, alloc);
 }

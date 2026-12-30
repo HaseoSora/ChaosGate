@@ -207,7 +207,8 @@ struct BufferInfo {
 };
 struct Buffer {
     void* object;
-    uint64_t rest[3];
+    void* mapping;
+    uint64_t rest[2];
 };
 struct Entry {
     uint64_t kind;
@@ -238,6 +239,10 @@ struct Client {
     void (*dropGroup)(void**);
     void (*dropTexture)(void**);
     void (*dropView)(void**);
+    void (*dropPipeline)(void**);
+    void (*dropLayout)(void**);
+    void (*dropBuffer)(void**);
+    void (*dropMapping)(void**);
 };
 struct Place {
     const char *name, *sig;
@@ -257,6 +262,10 @@ constexpr Place kPlaces[] = {
     {"dropGroup", "75 0D 48 8D 8D E0 00 00 00 E8 ?? ?? ?? ?? 90 48 8B 85 B0 00 00 00", 0xB2AD80, 9},
     {"dropTexture", "89 FE 4C 89 DF E8 ?? ?? ?? ?? 49 89 FB 89 F7 4C 89 F6", 0xB2A580, 5},
     {"dropView", "48 8D 88 A8 00 00 00 E8 ?? ?? ?? ?? 90 48 8B 4D F0 48 8B 81 B0 00 00 00", 0x337CB6, 7},
+    {"dropPipeline", "48 8D 4D D0 E8 ?? ?? ?? ?? 48 8D 4D 48", 0xB29DE8, 4},
+    {"dropLayout", "48 8D 4D 48 E8 ?? ?? ?? ?? C6 45 75 01", 0xB29D44, 4},
+    {"dropBuffer", "4C 89 65 F8 49 8B 04 24 F0 48 FF 08 75 0A 48 8B 4D F8 E8 ?? ?? ?? ?? 90", 0xB297BB, 18},
+    {"dropMapping", "48 8D 48 08 E8 ?? ?? ?? ?? 90 0F 10 45 B8 0F 10 4D C8", 0xB297E5, 4},
 };
 static_assert(sizeof(Client) == std::size(kPlaces) * sizeof(void*));
 
@@ -725,6 +734,19 @@ void Draw(const Frame& f)
         Log("light: %d lights, %d bodies, first at %.0f %.0f %.0f, range %.0f, picture %ux%u, scale %u, stretch %.3f, depth %g %g", int(in.lamps),
             int(in.depth[2]), l.at[0], l.at[1], l.at[2], l.range, f.width, f.height, f.scale, f.stretch, in.depth[0], in.depth[1]);
     }
+}
+
+void End()
+{
+    if (!std::exchange(g_made, false))
+        return;
+    Drop();
+    for (int i = 0; i < kSteps; i++) {
+        Release(g_tools.pipeline[i], g_client.dropPipeline);
+        Release(g_tools.layout[i], g_client.dropLayout);
+    }
+    Release(g_tools.inputs.object, g_client.dropBuffer);
+    Release(g_tools.inputs.mapping, g_client.dropMapping);
 }
 
 void Install(uint64_t)

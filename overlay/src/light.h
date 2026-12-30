@@ -36,5 +36,7 @@ struct Frame {
     float stretch;
 };
 void Draw(const Frame& frame);
+// Lets go of the client's objects, or its device outlives the window. Render thread.
+void End();
 
 } // namespace cg::light
