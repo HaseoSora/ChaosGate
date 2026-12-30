@@ -49,7 +49,7 @@ fn hidden(depth: f32) -> f32 {
     let start = end * f32(fog >> 4u) / 16.;
     // Many areas never get fully foggy.
     let most = 1. - array<f32, 4>(0., 0.12, 0.27, 0.7)[(u32(inputs.weights.z) >> 22u) & 3u];
-    return clamp((0.5 / (depth + 4.766e-7) - start) / (end - start), 0., most);
+    return clamp((8.00006 / (depth + 7.626e-6) - start) / (end - start), 0., most);
 }
 @fragment fn count(face: Face) -> @location(0) f32 {
     let uv = face.screen.xy / inputs.dimensions.xy;
