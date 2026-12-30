@@ -15,6 +15,7 @@
 #include "area.h"
 #include "four.h"
 #include "inklog.h"
+#include "light.h"
 #include "log.h"
 #include "place.h"
 
@@ -709,7 +710,9 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
     }
     Shade(t, r, normals, colour, count);
     int burning = 0, reached = 0;
-    if (placed && screen && t.flames > 0.0f) {
+    if (placed)
+        light::Camera(spot.camera, clip);
+    if (placed && screen && t.flames > 0.0f && !light::Drawing()) {
         burning = area.flames.count;
         if (burning && count) {
             float ball[4];
@@ -774,7 +777,7 @@ bool Stale(const float* clip)
         return false;
     if (Changed(tick))
         return true;
-    if (!(Flames() > 0.0f) || place::Now().age < 0)
+    if (!(Flames() > 0.0f) || place::Now().age < 0 || light::Drawing())
         return false;
     thread_local area::Lamps lamps{};
     thread_local double read = -10.0;

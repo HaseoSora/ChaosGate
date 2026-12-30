@@ -17,6 +17,7 @@
 #include "codewrite.h"
 #include "ink.h"
 #include "inklog.h"
+#include "light.h"
 #include "log.h"
 #include "memory.h"
 #endif
@@ -325,7 +326,7 @@ void Report(const Shadows& s)
 }
 
 // g and h are the size of the picture, i the render scale.
-void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i, uint64_t j,
+void* Shadow(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i, uint64_t j,
            Shadows* s)
 {
     constexpr uint64_t kMost = 32;
@@ -380,6 +381,17 @@ void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t 
         s->groups[n].opacity = opacity[n];
         s->groups[n].count = polygons[n];
     }
+    return r;
+}
+
+void* Draw(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h, uint64_t i, uint64_t j,
+           Shadows* s)
+{
+    void* r = Shadow(a, b, c, d, e, f, g, h, i, j, s);
+    float stretch;
+    std::memcpy(&stretch, &j, sizeof stretch);
+    light::Draw({reinterpret_cast<void* const*>(b), reinterpret_cast<void* const*>(c), reinterpret_cast<void*>(d), reinterpret_cast<void* const*>(e),
+                 reinterpret_cast<void* const*>(f), uint32_t(g), uint32_t(h), uint32_t(i), stretch});
     return r;
 }
 
@@ -486,6 +498,8 @@ void Install(uint64_t image)
     for (size_t n = 0; !done && n < written; n++)
         write(text[n], before[n]);
     g_ready = done;
+    if (done)
+        light::Install(image);
     Log(done ? "shadow: drawn shadows ready" : "shadow: off, the shadow code could not be written");
 }
 

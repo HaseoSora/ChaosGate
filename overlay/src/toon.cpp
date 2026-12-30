@@ -20,6 +20,7 @@
 #include "area.h"
 #include "codewrite.h"
 #include "earlyz.h"
+#include "light.h"
 #include "log.h"
 #include "memory.h"
 #include "place.h"
@@ -583,7 +584,11 @@ bool (*g_same)(const uint8_t*, const uint8_t*);
 
 bool Same(const uint8_t* record, const uint8_t* before)
 {
-    return g_same(record, before) && !scenery::Stale(reinterpret_cast<const float*>(record + 0x168 - 0xA0));
+    const auto* clip = reinterpret_cast<const float*>(record + 0x168 - 0xA0);
+    if (!g_same(record, before) || scenery::Stale(clip))
+        return false;
+    light::Still(clip);
+    return true;
 }
 
 void* LookAt(float* view, const float* eye, const float* target)
@@ -691,10 +696,20 @@ void Scenery(const Context& c, float* colour, size_t count)
         shadow::Fog(reinterpret_cast<const float*>(slot[6]));
 }
 
+void Body(const Context& c, size_t count)
+{
+    const auto* slot = reinterpret_cast<const uint64_t*>(c.lights);
+    const auto* screen = reinterpret_cast<const Vec*>(reinterpret_cast<const uint8_t*>(c.lights) - 0x2C0);
+    if (!c.begin && count == c.normals->size && screen->size == count && screen->data && slot[-3])
+        light::Body(c.mesh, reinterpret_cast<const float*>(slot[-3]), reinterpret_cast<const float*>(screen->data), count);
+}
+
 void Lit(const Context& c, float* colour, size_t count)
 {
-    if (*c.lights)
+    if (*c.lights) {
         Shade(c, colour, count);
+        Body(c, count);
+    }
     else if (c.begin + count <= c.normals->size)
         Scenery(c, colour, count);
 }

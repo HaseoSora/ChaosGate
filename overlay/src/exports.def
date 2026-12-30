@@ -6,4 +6,5 @@ EXPORTS
     CgToonState
     CgToonShadow
     CgToonScenery
+    CgToonLight
     CgInkLog
