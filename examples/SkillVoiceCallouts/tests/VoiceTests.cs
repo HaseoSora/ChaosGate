@@ -155,7 +155,7 @@ class Tests
         Require(!detector.Observe(123,a with {Generation=11,SkillId=181,Act=18,Flags=2,State=1}),"Duplicate spell phase");
         Require(!detector.Observe(123,a with {Generation=12,SkillId=181,Act=4,Flags=1,State=0}),"Unconfirmed cast fired");
         Require(!detector.Observe(123,a with {Generation=13,SkillId=0,Flags=0}),"Cancelled cast fired");
-        // Reported live v1.0.1 log: the real cast (act=17) is followed
+        // Castor's live v1.0.1 log: the real cast (act=17) is followed
         // by a different generation (act=0) still carrying execution flags.
         // Merrows Pha is intentionally cast twice with separate requests.
         detector.Reset();
@@ -203,6 +203,12 @@ class Tests
         var pulse=new ScenePulse();
         Require(SceneStamp.IsPlayable(SceneStamp.Town,0)&&SceneStamp.IsPlayable(SceneStamp.Field,1),"Playable scene tags");
         Require(!SceneStamp.IsPlayable(SceneStamp.Town,2)&&!SceneStamp.IsPlayable(0,0),"Absent scene or character selection");
+        var current=ClientLayout.ForHash(ClientLayout.Update)!;
+        var original=ClientLayout.ForHash(ClientLayout.Original)!;
+        Require(ClientLayout.ForHash("unknown")==null,"Unknown client must stay disabled");
+        Require(original.TickRva==0x4B14C0 && original.Scene(12)==0xEBF0 && original.Counter(11)==0x7020,"Original client");
+        Require(current.TickRva==0x4BA5C0 && current.Scene(11)==0x6F50 && current.Counter(11)==0x70A8 && current.ModeOffset==0x210F0,"Updated town");
+        Require(current.Scene(12)+SceneStamp.FieldHudOffset==0xED00 && current.Counter(12)==0xB550 && current.Scene(12)+SceneStamp.ActionOffset==0x1A4B8,"Updated field");
         Require(new SceneStamp(SceneStamp.Town,51).HudOffset==0x6F50,"Town HUD offset");
         Require(new SceneStamp(SceneStamp.Field,51).HudOffset==0xEC70,"Field HUD offset");
         Require(pulse.Observe(new SceneStamp(SceneStamp.Town,100),1000)==PulseState.Waiting&&pulse.SceneChanged,"Capture must baseline");
@@ -283,6 +289,33 @@ class Tests
         }
         Require(heard.Count==3&&heard.All(c=>c.SkillId==230),"Three Wavemaster spells, no duplicates");
         Console.WriteLine("PASS: confirmed remote tag and actor field, class and model routing, baseline, four consecutive Saber Dance casts, no duplicate or ordinary attacks.");
+        int index=0;
+        foreach(var portraitCode in "TBHALW")Require(PartyPortrait.Decode($"xf{portraitCode}1a_bl.ccs")==index++,"Portrait class");
+        Require(PartyPortrait.Decode("XFBAI_YL")==1 && PartyPortrait.Decode("XFA6A_BL")==-1 && PartyPortrait.Decode("XFZ1A_BL")==-1 && PartyPortrait.Decode("")==-1,"Portrait bounds");
+        var mate=new PartyMember("member1",Guid.NewGuid(),"Member",1,0);
+        var twin=mate with { Key="member2",Id=Guid.NewGuid() };
+        var prefs=new VoiceConfig();
+        int[] pool={1,2,3,6};
+        int picked=mate.Assign(prefs,pool,out bool fresh);
+        Require(fresh&&Array.IndexOf(pool,picked)>=0,"Class voice");
+        prefs=System.Text.Json.JsonSerializer.Deserialize<VoiceConfig>(System.Text.Json.JsonSerializer.Serialize(prefs))!;
+        Require(mate.Assign(prefs,pool,out fresh)==picked&&!fresh,"Persistent voice");
+        prefs.PartyVoices[mate.ProfileKey(1)]=1;
+        Require(mate.Assign(prefs,pool,out fresh)==1&&!fresh,"Manual override");
+        prefs.PartyVoices[mate.ProfileKey(1)]=-1;
+        Require(mate.Assign(prefs,pool,out fresh)==-1&&!fresh,"Muted");
+        Require(twin.Assign(prefs,pool,out fresh)>=0&&fresh,"Independent teammate");
+        prefs.Language=0;
+        Require(mate.Assign(prefs,pool,out fresh)>=0&&fresh,"Independent language");
+        var blank=new byte[128];
+        Require(PartyMember.Match(new[]{mate,twin},blank,1,0,true)==null,"Ambiguous");
+        Require(PartyMember.Match(new[]{mate},blank,1,0,true)==mate,"Unique appearance");
+        Require(PartyMember.Match(new[]{mate},blank,1,0,false)==null,"Unverified");
+        twin.Id.ToByteArray().CopyTo(blank,32);
+        Require(PartyMember.Match(new[]{mate,twin},blank,1,0,false)==twin,"Exact identity");
+        Require(PartyMember.Match(new[]{mate,twin},blank,0,0,true)==null,"Class mismatch");
+        Console.WriteLine("PASS party assignments, saved overrides, mute, language and actor matching");
+
         if(args.Length==1&&args[0]=="--layout-only")return;
         if(args.Length!=2||args[0]!="--pack-only")throw new ArgumentException("Use --pack-only path");
         using(var supplied=File.OpenRead(args[1]))Require(supplied.Length==VoicePackDownload.Size&&Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(supplied))==VoicePackDownload.Sha256,"Release pack pinned size and SHA-256");
@@ -334,4 +367,3 @@ class Tests
         Console.WriteLine($"PASS: {read:N0} clips / {bytesRead:N0} PCM bytes, all six classes both languages, both genders, no ISO.");
     }
 }
-

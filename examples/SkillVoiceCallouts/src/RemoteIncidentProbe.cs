@@ -145,7 +145,7 @@ internal sealed class RemoteIncidentProbe
     long nextPoll,nextReport,logWindow;
     int motionLogs,eventLogs,totalEvents,matchedEvents;
     int nodeBudget;
-    public string Status{get;private set;}="Off - no remote playback";
+    public string Status{get;private set;}="Off — no remote playback";
     public RemoteIncidentProbe(PluginContext ctx)=>context=ctx;
     public void Reset()
     {
@@ -153,7 +153,7 @@ internal sealed class RemoteIncidentProbe
         playback.Reset();playedEvents=0;
         nextPoll=0;nextReport=0;logWindow=0;motionLogs=eventLogs=totalEvents=matchedEvents=0;Status="Waiting for a field snapshot";
     }
-    public void Off(){if(Status!="Off - no remote playback"){Reset();Status="Off - no remote playback";}}
+    public void Off(){if(Status!="Off — no remote playback"){Reset();Status="Off — no remote playback";}}
     public void ResetPlayback()=>playback.Reset();
     byte[]? Read(ulong address,int n)
     {
@@ -162,6 +162,17 @@ internal sealed class RemoteIncidentProbe
         return context.Memory.ReadBytes(new IntPtr((long)address),data)==n?data:null;
     }
     // Read each sampled structure twice to reject a change during copying.
+    readonly Dictionary<uint,(ulong Address,uint Appearance)> locations=new();
+    public PartyMember? Resolve(RemoteSkill cast,PartyMember[] members){
+        if(!locations.TryGetValue(cast.Actor,out var entry))return null;
+        var bytes=Stable(entry.Address,RemoteProbeLayout.AvatarStride);
+        if(bytes==null||RemoteProbeLayout.U32(bytes,0)!=cast.Actor||
+            RemoteProbeLayout.U32(bytes,RemoteProbeLayout.AppearanceOffset)!=entry.Appearance)return null;
+        int similar=0;
+        foreach(var item in locations.Values)
+            if((item.Appearance&0xff0000ffu)==(entry.Appearance&0xff0000ffu))similar++;
+        return PartyMember.Match(members,bytes,cast.ClassId,cast.Model,similar==1&&locations.Count==members.Length);
+    }
     byte[]? Stable(ulong address,int n)
     {
         var a=Read(address,n);if(a==null)return null;
@@ -177,6 +188,7 @@ internal sealed class RemoteIncidentProbe
     bool ReadAvatars(ulong field,out Dictionary<uint,uint> avatars,out Dictionary<uint,RemoteProbeLayout.Motion> motion)
     {
         avatars=new();motion=new();
+        locations.Clear();
         ulong addr=field+RemoteProbeLayout.AvatarTable;
         var h=Stable(addr,32);
         if(h==null||!RemoteProbeLayout.AvatarHeader(h,out ulong ctrl,out int buckets,out int count))return false;
@@ -191,6 +203,7 @@ internal sealed class RemoteIncidentProbe
             var app=Stable(bucket+RemoteProbeLayout.AppearanceOffset,4);
             if(id==null||app==null)return false;
             uint actor=RemoteProbeLayout.U32(id,0);
+            locations[actor]=(bucket,RemoteProbeLayout.U32(app,0));
             if(actor==0||!avatars.TryAdd(actor,RemoteProbeLayout.U32(app,0)))return false;
             var pair=Stable(bucket+0x2E4,4);
             var tail=Stable(bucket+0x344,4);

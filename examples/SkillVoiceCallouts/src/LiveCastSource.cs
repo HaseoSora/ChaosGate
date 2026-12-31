@@ -87,7 +87,7 @@ public readonly record struct LocalCharacterIdentity(int ClassId,Guid Id)
     }
 }
 // Single root source. The verified session dispatcher branches on
-// session+0x21060: 11 => town (session+0x6F50), 12 => field
+// Original client session+0x21060: 11 => town (session+0x6F50), 12 => field
 // (session+0xEBF0). Each embedded scene's first dword is an Option tag
 // (2 = absent). The native wrappers increment their own tick counters,
 // independently of our plugin. Keep one root armed until a playable session is captured; release during play.
@@ -117,17 +117,30 @@ public sealed class ScenePulse
     }
 }
 
+public sealed record ClientLayout(int TickRva,int ModeOffset,int FieldOffset,int TownCounter,string Signature)
+{
+    public const string Original="E70766ED4BB0A969A14AC7FF4F3508C6E336C91A54A72740D977DA1E65D63655";
+    public const string Update="32BFBABE4E84B421B1BF53BC26479060AE5724C32219B293B8EE512C398702FD";
+    public static ClientLayout? ForHash(string hash)=>hash switch {
+        Original=>new(0x4B14C0,SceneStamp.ModeOffset,SceneStamp.FieldOffset,SceneStamp.TownCounter,
+            "554157415641554154565753B8C82B0000E8CA3EFF004829C4488DAC2480000000"),
+        Update=>new(0x4BA5C0,0x210F0,0xEC80,0x70A8,
+            "554157415641554154565753B8C82B0000E80ADA00014829C4488DAC2480000000"),
+        _=>null
+    };
+    public int Scene(byte mode)=>mode==SceneStamp.Town?SceneStamp.TownOffset:FieldOffset;
+    public int Counter(byte mode)=>mode==SceneStamp.Town?TownCounter:SceneStamp.FieldCounter;
+}
+
 internal sealed class LiveCastSource : IDisposable
 {
-    public const string VerifiedHash="E70766ED4BB0A969A14AC7FF4F3508C6E336C91A54A72740D977DA1E65D63655";
-    const int SessionTickRva=0x4B14C0;
     const long RetryMs=1500, CapturePollMs=50;
-    static readonly byte[] Prologue=Convert.FromHexString("554157415641554154565753B8C82B0000E8CA3EFF004829C4488DAC2480000000");
+    ClientLayout layout=null!;
     readonly PluginContext context;
     readonly LocalCastDetector detector=new();
     readonly ScenePulse pulse=new();
     readonly RemoteIncidentProbe remote;
-    readonly Task<bool> compatible;
+    readonly Task<ClientLayout?> compatible;
     // Hold one RootWatch while waiting for a playable session. During normal play, zero.
     RootWatch? capture;
     ulong session;
@@ -144,16 +157,21 @@ internal sealed class LiveCastSource : IDisposable
     public string Status{get;private set;}="Checking installed client...";
     public string LastAction{get;private set;}="No field action read yet.";
     public int CastCount{get;private set;}
+    readonly PartyProbe party;
+    public PartyMember[] Members=>party.Members;
+    public PartyMember? Resolve(RemoteSkill cast)=>remote.Resolve(cast,party.Members);
+    public bool PartyDiagnostics {get;set;}=true;
+    public string PartyStatus=>party.Status;
     public LiveCastSource(PluginContext ctx)
     {
-        context=ctx;remote=new RemoteIncidentProbe(ctx);
+        party=new PartyProbe(ctx);context=ctx;remote=new RemoteIncidentProbe(ctx);
         // Give the normal HUD/map plugins priority during initialization.
         nextAttempt=Environment.TickCount64+2000;
-        compatible=Task.Run(()=>{
+        compatible=Task.Run<ClientLayout?>(()=>{
             string? path=Process.GetCurrentProcess().MainModule?.FileName;
-            if(string.IsNullOrEmpty(path)||!Path.GetFileName(path).Equals("Epitaph.exe",StringComparison.OrdinalIgnoreCase))return false;
+            if(string.IsNullOrEmpty(path)||!Path.GetFileName(path).Equals("Epitaph.exe",StringComparison.OrdinalIgnoreCase))return null;
             using var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
-            return Convert.ToHexString(SHA256.HashData(file))==VerifiedHash;
+            return ClientLayout.ForHash(Convert.ToHexString(SHA256.HashData(file)));
         });
     }
     public void Poll(bool enabled,Action<int,int> cast,bool diagnoseRemote=false,Action<RemoteSkill>? remoteCast=null)
@@ -163,9 +181,10 @@ internal sealed class LiveCastSource : IDisposable
         if(remoteCast==null)remote.ResetPlayback();
         try{
             if(!compatible.IsCompleted){Status="Checking installed client...";return;}
-            if(!compatible.GetAwaiter().GetResult()){
+            if(compatible.GetAwaiter().GetResult() is not ClientLayout selected){
                 Block("Unsupported Epitaph executable; automatic class detection disabled.");return;
             }
+            layout=selected;
             long now=Environment.TickCount64;
             if(session==0){
                 CaptureSession(now);
@@ -175,13 +194,13 @@ internal sealed class LiveCastSource : IDisposable
                 ForgetSession(now,"Waiting for an active town or field");return;
             }
             PulseState state=pulse.Observe(stamp,now);
-            if(pulse.SceneChanged){SceneGeneration++;detector.Reset();lastObserved=null;SetCharacter(null);remote.Reset();}
+            if(pulse.SceneChanged){SceneGeneration++;detector.Reset();lastObserved=null;SetCharacter(null);remote.Reset();party.Clear();}
             if(state==PulseState.Expired){
                 ForgetSession(now,"Session stopped updating; waiting for a new character");return;
             }
             if(state!=PulseState.Fresh)return;
-            ulong scene=session+(ulong)stamp.SceneOffset;
-            var character=ReadCharacter(session+(ulong)stamp.HudOffset);
+            ulong scene=session+(ulong)layout.Scene(stamp.Mode);
+            var character=ReadCharacter(scene+(stamp.Mode==SceneStamp.Field?(ulong)SceneStamp.FieldHudOffset:0UL));
             int cls=character?.ClassId??-1;
             LocalAction? sampled=null;
             if(stamp.Mode==SceneStamp.Field&&cls>=0){
@@ -195,8 +214,12 @@ internal sealed class LiveCastSource : IDisposable
             // Verify the selected scene didn't switch while data was read.
             // The tick counter also establishes liveness before any playback.
             if(!TryReadScene(session,out var after)||after!=stamp)return;
-            if(CurrentCharacter!=character){detector.Reset();lastObserved=null;remote.Reset();}
+            if(CurrentCharacter!=character){detector.Reset();lastObserved=null;remote.Reset();party.Clear();}
             SetCharacter(character);
+            if(!PartyDiagnostics)party.Clear();
+            if(PartyDiagnostics && character is LocalCharacterIdentity owner)
+                party.Poll(scene+(stamp.Mode==SceneStamp.Field?(ulong)SceneStamp.FieldHudOffset:0UL),
+                    owner.Id,now,()=>TryReadScene(session,out var check)&&check==stamp);
             Status=cls<0?"Waiting for a valid local character":
                 (stamp.Mode==SceneStamp.Town?"Town":"Field")+": class detected; root watch released (0 active watches)";
             if(stamp.Mode!=SceneStamp.Field||cls<0){detector.Reset();return;}
@@ -240,7 +263,8 @@ internal sealed class LiveCastSource : IDisposable
         var mode=context.Memory.RootCapture;
         if(mode==RootCaptureMode.Pending){Status="Waiting for native root capture";return;}
         if(mode==RootCaptureMode.Unavailable){Block("Native root capture unavailable; automatic callouts disabled.");return;}
-        IntPtr address=context.Memory.ImageBase+SessionTickRva;
+        IntPtr address=context.Memory.ImageBase+layout.TickRva;
+        byte[] Prologue=Convert.FromHexString(layout.Signature);
         Span<byte> signature=stackalloc byte[Prologue.Length];
         if(context.Memory.ReadBytes(address,signature)!=signature.Length||!signature.SequenceEqual(Prologue)){
             Block("Session tick signature differs; automatic class detection disabled.");return;
@@ -257,18 +281,18 @@ internal sealed class LiveCastSource : IDisposable
         }
         nextCapturePoll=now;
         Status="Waiting for session (1 session watch armed)";
-        context.Log.Info("Skill voice session root armed at RVA 0x4B14C0; slot="+capture.Slot);
+        context.Log.Info($"Skill voice session root armed at RVA 0x{layout.TickRva:X}; slot="+capture.Slot);
     }
     bool TryReadScene(ulong root,out SceneStamp stamp)
     {
         stamp=default;
-        if(root<0x10000||root>0x00007FFFFFFFFFFFUL-SceneStamp.ModeOffset-8)return false;
-        if(!context.Memory.Read<byte>(new IntPtr((long)root+SceneStamp.ModeOffset),out byte mode)||mode is not (SceneStamp.Town or SceneStamp.Field))return false;
-        long scene=(long)root+(mode==SceneStamp.Town?SceneStamp.TownOffset:SceneStamp.FieldOffset);
+        if(root<0x10000||root>0x00007FFFFFFFFFFFUL-(ulong)layout.ModeOffset-8)return false;
+        if(!context.Memory.Read<byte>(new IntPtr((long)root+layout.ModeOffset),out byte mode)||mode is not (SceneStamp.Town or SceneStamp.Field))return false;
+        long scene=(long)root+layout.Scene(mode);
         if(!context.Memory.Read<uint>(new IntPtr(scene),out uint tag)||!SceneStamp.IsPlayable(mode,tag))return false;
-        int counterOffset=mode==SceneStamp.Town?SceneStamp.TownCounter:SceneStamp.FieldCounter;
+        int counterOffset=layout.Counter(mode);
         if(!context.Memory.Read<ulong>(new IntPtr(scene+counterOffset),out ulong counter))return false;
-        if(!context.Memory.Read<byte>(new IntPtr((long)root+SceneStamp.ModeOffset),out byte check)||check!=mode||
+        if(!context.Memory.Read<byte>(new IntPtr((long)root+layout.ModeOffset),out byte check)||check!=mode||
             !context.Memory.Read<uint>(new IntPtr(scene),out uint tagCheck)||tagCheck!=tag)return false;
         stamp=new(mode,counter);return true;
     }
@@ -292,7 +316,7 @@ internal sealed class LiveCastSource : IDisposable
         context.Log.Info("Skill voice session root released; slot="+slot+"; "+reason+"; 0 active watches");
     }
     void ForgetSession(long now,string reason){
-        SceneGeneration++;ReleaseCapture(reason);session=0;pulse.Reset();detector.Reset();remote.Reset();lastObserved=null;SetCharacter(null);
+        SceneGeneration++;ReleaseCapture(reason);session=0;pulse.Reset();detector.Reset();remote.Reset();party.Clear();lastObserved=null;SetCharacter(null);
         nextAttempt=now+RetryMs;Status=reason;
     }
     void SetCharacter(LocalCharacterIdentity? value)

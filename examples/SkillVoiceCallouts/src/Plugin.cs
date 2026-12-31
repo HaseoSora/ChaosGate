@@ -25,6 +25,8 @@ public sealed class VoiceConfig
 {
     public const int NoVoiceChoice=-1;
     public bool Enabled {get;set;}=true;
+    public Dictionary<string,int> PartyVoices {get;set;}=new();
+    public bool PartyDiagnostics {get;set;}=true;
     public bool RemoteDiagnostics {get;set;}=false;
     public bool RemoteVoices {get;set;}=false;
     public bool RemoteClassFallback {get;set;}=false;
@@ -43,7 +45,7 @@ public sealed class VoiceConfig
         Language=Math.Clamp(Language,0,1);Volume=Math.Clamp(Volume,0,100);RemoteVolume=Math.Clamp(RemoteVolume,0,100);
         if(EnglishVoices==null||EnglishVoices.Length!=6)EnglishVoices=new[]{0,2,4,8,5,9};
         if(JapaneseVoices==null||JapaneseVoices.Length!=6)JapaneseVoices=new[]{0,2,4,8,5,9};
-        CharacterVoices??=new();
+        CharacterVoices??=new();PartyVoices??=new();
         PackPath??="";
     }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -108,7 +110,7 @@ public sealed class Plugin : IChaosPlugin
         live=new LiveCastSource(ctx);
         ctx.Update+=Update;
         LoadPack();
-        ctx.Log.Info("Skill Voice Callouts 1.0.3 loaded; persistent personal voice profiles and No Voice choice, no root watch during normal play.");
+        ctx.Log.Info("Skill Voice Callouts 1.0.10 loaded; persistent personal voice profiles and No Voice choice, no root watch during normal play.");
     }
     void Save(){try{context?.SaveConfig(config);}catch(Exception e){context?.Log.Error(e,"Could not save voice settings");}}
     void LoadPack()
@@ -133,6 +135,23 @@ public sealed class Plugin : IChaosPlugin
         var token=downloadCancellation.Token;
         Volatile.Write(ref downloadStatus,"Preparing voice pack download...");
         downloading=Task.Run(()=>VoicePackDownload.DownloadAsync(directory,message=>Volatile.Write(ref downloadStatus,message),token));
+    }
+    PartyMember[]? assigned;
+    int assignedLanguage=-1;
+    VoiceCatalog? assignedCatalog;
+    void AssignParty(){
+        if(live==null||catalog==null||!config.PartyDiagnostics||!config.RemoteVoices||!config.Enabled)return;
+        var roster=live.Members;
+        if(assigned!=null&&assigned.SequenceEqual(roster)&&assignedLanguage==config.Language&&assignedCatalog==catalog)return;
+        assigned=roster;assignedLanguage=config.Language;assignedCatalog=catalog;
+        bool dirty=false;
+        foreach(var m in roster){
+            if(m.ClassId<0)continue;
+            var v=m.Assign(config,catalog.Voices(config.Language,m.ClassId),out bool added);
+            dirty|=added;
+            if(added)context?.Log.Info($"Party voice assigned {VoiceCatalog.Classes[m.ClassId]} / {VoiceCatalog.Names[v]}");
+        }
+        if(dirty)Save();
     }
     void Update()
     {
@@ -164,9 +183,11 @@ public sealed class Plugin : IChaosPlugin
             }catch(Exception e){catalog=null;sourceStatus="Voice pack error: "+e.Message;context?.Log.Error(e,"Failed to load voice pack");}
             loading=null;
         }
+        if(live!=null)live.PartyDiagnostics=config.PartyDiagnostics && config.RemoteVoices && config.Enabled;
         live?.Poll(config.Enabled,(skill,cls)=>{ApplyCharacter(live?.CurrentCharacter);PlayCast(skill,cls);},config.RemoteDiagnostics,
             config.Enabled&&config.RemoteVoices&&config.RemoteVolume>0&&catalog!=null?PlayRemote:null);
         ApplyCharacter(live?.CurrentCharacter);
+        AssignParty();
         SyncRemoteScene();
     }
     void ApplyCharacter(LocalCharacterIdentity? detected)
@@ -189,7 +210,15 @@ public sealed class Plugin : IChaosPlugin
     {
         if(catalog==null||!config.Enabled||!config.RemoteVoices||config.RemoteVolume<=0)return;
         ApplyCharacter(live?.CurrentCharacter);SyncRemoteScene();
-        int voice=RemoteVoiceSelection.VoiceFor(catalog,config.Language,cast.ClassId,cast.Model,cast.SkillId,config.RemoteClassFallback);
+        int voice;
+        if(config.PartyDiagnostics){
+            AssignParty();
+            var member=live?.Resolve(cast);
+            if(member==null){remoteLast="Skipped cast with no unique party match.";if(config.RemoteDiagnostics)context?.Log.Info(remoteLast);return;}
+            if(!config.PartyVoices.TryGetValue(member.ProfileKey(config.Language),out voice)||voice<0||
+                voice>=VoiceCatalog.Names.Length||VoiceCatalog.VoiceClass(voice)!=cast.ClassId||
+                !catalog.HasClip(config.Language,voice,cast.SkillId)){remoteLast="Party voice muted or clip unavailable.";return;}
+        }else voice=RemoteVoiceSelection.VoiceFor(catalog,config.Language,cast.ClassId,cast.Model,cast.SkillId,config.RemoteClassFallback);
         string model=$"{VoiceCatalog.Classes[cast.ClassId]} type {(char)('A'+cast.Model)}";
         if(voice<0){remoteLast=$"Skipped {model}: no verified gender / matching voice.";if(config.RemoteDiagnostics)context?.Log.Info("Remote voice: "+remoteLast);return;}
         if(!remotePlayers.TryGetValue(cast.Actor,out var channel)){
@@ -200,7 +229,7 @@ public sealed class Plugin : IChaosPlugin
         }
         remotePlayers[cast.Actor]=(channel.Player,Environment.TickCount64);
         channel.Player.Play(catalog,config.Language,voice,cast.SkillId,config.RemoteVolume);
-        remoteLast=$"{model} / {catalog.SkillName(cast.SkillId)} / {VoiceCatalog.VoiceLabel(voice)}"+(RemoteVoiceSelection.Gender(cast.ClassId,cast.Model)<0?" (class-only fallback)":"");
+        remoteLast=$"{model} / {catalog.SkillName(cast.SkillId)} / {VoiceCatalog.VoiceLabel(voice)}"+(config.PartyDiagnostics?" (party)":"");
         context?.Log.Info("Remote voice cast: "+remoteLast);
     }
     void PlayCast(int skill,int cls)
@@ -284,15 +313,37 @@ public sealed class Plugin : IChaosPlugin
         }else Ui.TextWrapped("Enter the game with a character to choose and save a voice for that character.");
         Ui.TextWrapped(live?.Status??"Waiting for game client");
         Ui.TextWrapped(player.Status);
+        Ui.SeparatorText("Experimental party voices");
+        bool tracking=config.PartyDiagnostics;
+        if(Ui.Checkbox("Use saved class voices for party members only",ref tracking)){config.PartyDiagnostics=tracking;ResetRemote();changed=true;}
+        if(tracking && config.RemoteVoices){
+            Ui.TextWrapped("Random per character and language. Choose any voice in the class. Unmatched casts are skipped.");
+            Ui.TextWrapped(live?.PartyStatus??"Waiting for game");
+        }
         Ui.SeparatorText("Experimental other-player voices");
         bool remote=config.RemoteVoices;
         if(Ui.Checkbox("Enable other-player skill callouts",ref remote)){config.RemoteVoices=remote;ResetRemote();changed=true;}
         if(config.RemoteVoices){
             int remoteVolume=config.RemoteVolume;
             if(Ui.SliderInt("Other-player voice volume",ref remoteVolume,0,100,"%d%%")){config.RemoteVolume=remoteVolume;changed=true;if(remoteVolume==0)ResetRemote();}
+            if(config.PartyDiagnostics && catalog!=null && live!=null){
+                foreach(var m in live.Members){
+                    if(m.ClassId<0)continue;
+                    var key=m.ProfileKey(config.Language);
+                    var options=catalog.Voices(config.Language,m.ClassId).Prepend(-1).ToArray();
+                    if(!config.PartyVoices.TryGetValue(key,out int selected))continue;
+                    int choice=Math.Max(0,Array.IndexOf(options,selected));
+                    Ui.TextWrapped(m.Name+" / "+VoiceCatalog.Classes[m.ClassId]);
+                    if(Ui.Combo("Voice##party"+key,ref choice,options.Select(v=>v<0?"No Voice":VoiceCatalog.Names[v]).ToArray())){
+                        config.PartyVoices[key]=options[choice];changed=true;ResetRemote();
+                    }
+                }
+            }
+            if(!config.PartyDiagnostics){
             bool fallback=config.RemoteClassFallback;
             if(Ui.Checkbox("Use class-only voice for unverified models",ref fallback)){config.RemoteClassFallback=fallback;changed=true;}
             Ui.TextWrapped("Standard character types use matching class and gender. Special or unknown models are skipped unless class-only fallback is enabled. Voices are local estimates, not synchronized player preferences.");
+            }
             Ui.TextWrapped(remoteLast);
         }
         bool diagnose=config.RemoteDiagnostics;
@@ -318,5 +369,4 @@ public sealed class Plugin : IChaosPlugin
         context=null;
     }
 }
-
 

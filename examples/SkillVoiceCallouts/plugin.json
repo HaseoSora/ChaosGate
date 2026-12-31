@@ -5,14 +5,15 @@
     "voice",
     "qol"
   ],
-  "Changelog": "1.0.3: add No Voice to all six class voice selectors; save character-specific English/Japanese choices and character-wide silence across restarts and character switches. Existing class selections remain defaults for new profiles. Remote and global settings are unchanged. 1.0.2: prevent repeated local Pha and summon callouts during act=0 animation cleanup. 1.0.1: keep the session capture watch armed until a playable session is captured and release during gameplay. Optional verified lossless voice pack download.",
+  "Changelog": "1.0.10 adds Epitaph 0.1.825a_1 support and experimental class-based party callouts. Save a random voice per teammate and language, override it or select No Voice. The existing voice pack still works.",
   "Author": "Haseo Sora",
   "Assembly": "SkillVoiceCallouts.dll",
-  "Description": "Bilingual skill and spell voice callouts, automatic class and character detection, saved personal voices or No Voice per character, independent volume, and optional class/gender-based other-player voices.",
-  "Version": "1.0.3",
+  "Description": "English and Japanese skill and spell callouts with personal voice preferences and optional class-based party voices.",
+  "Version": "1.0.10",
   "ApiLevel": 18,
   "Name": "Skill Voice Callouts",
   "Clients": [
-    "E70766ED4BB0A969A14AC7FF4F3508C6E336C91A54A72740D977DA1E65D63655"
+    "E70766ED4BB0A969A14AC7FF4F3508C6E336C91A54A72740D977DA1E65D63655",
+    "32BFBABE4E84B421B1BF53BC26479060AE5724C32219B293B8EE512C398702FD"
   ]
 }

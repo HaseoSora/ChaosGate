@@ -1,4 +1,4 @@
-# Skill Voice Callouts 1.0.3
+# Skill Voice Callouts 1.0.10
 
 Optional English and Japanese voice callouts when a player's named weapon
 skill or spell executes. The local character's class determines which voices
@@ -22,10 +22,21 @@ from the verified HUD character identity and class; raw IDs are not logged
 or saved. Character preferences are device-local and are not shared with
 other players.
 
-Other-player voices are opt-in, with their own volume. Standard character
-model types map to class/gender defaults. This is an entirely local audio
-effect, not voice preference synchronization, and the remote behavior is
-experimental.
+## Experimental party voices
+
+Enable other-player skill callouts and select **Use saved class voices for party members only**.
+Join a party and wait a few seconds. Each recognized teammate gets a random
+voice from their class, regardless of gender. Choose another voice or No Voice
+beside their name. Party choices are saved per character, class and language.
+The other-player volume is independent of your own. Disable party mode to
+return to the older model-based selection.
+
+Field casts use a matching character ID when available. Otherwise the plugin
+tries a unique class and model match when roster and avatar counts agree.
+This fallback can misidentify a caster. Ambiguous casts may be silent.
+Class detection and identity persistence were observed in game. Party playback
+still needs wider testing. Report the game version, class, skill and what
+you heard. Keep your local configuration and fingerprint key private.
 
 ## Installation
 
@@ -46,7 +57,7 @@ https://github.com/HaseoSora/Skill-Voice-Callouts/releases/download/voice-pack-v
 The audio is hosted separately from the plugin source and catalog. No ISO
 loader is included.
 
-The current compatible client executable has SHA-256
+Also supports Epitaph 0.1.825a_1 (32BFBABE4E84B421B1BF53BC26479060AE5724C32219B293B8EE512C398702FD). The earlier compatible client has SHA-256
 `E70766ED4BB0A969A14AC7FF4F3508C6E336C91A54A72740D977DA1E65D63655`.
 Other clients are rejected before reading game memory.
 
