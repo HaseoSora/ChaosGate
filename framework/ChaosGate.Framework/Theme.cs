@@ -187,6 +187,37 @@ internal sealed class FrameworkSettings
         return s;
     }
 
+    private sealed record ThemeChoice(string? Theme, float[]? Bg, float[]? Accent);
+
+    private static bool IsCustom(string? theme) => Presets.CustomName.Equals(theme, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The theme for a profile. A preset is only its name, so the custom colours stay when it is applied.</summary>
+    internal string ThemeText() => IsCustom(Theme) && CustomText() is { } text ? text : JsonSerializer.Serialize(new ThemeChoice(Theme, null, null));
+
+    /// <summary>The custom colours in the same form, also while a preset is in use; null when none were picked.</summary>
+    internal string? CustomText() => Colour(CustomBg) == null || Colour(CustomAccent) == null ? null
+        : JsonSerializer.Serialize(new ThemeChoice(Presets.CustomName, CustomBg, CustomAccent));
+
+    internal static bool IsCustomText(string text) => ReadTheme(text) is { } t && IsCustom(t.Theme);
+
+    internal void UseTheme(string text)
+    {
+        if (text == ThemeText() || ReadTheme(text) is not { Theme: { } theme } choice)
+            return;
+        Theme = theme;
+        if (IsCustom(theme) && Colour(choice.Bg) != null && Colour(choice.Accent) != null)
+            (CustomBg, CustomAccent) = (choice.Bg, choice.Accent);
+        Style.Invalidate();
+        Save();
+        Host.Log("theme taken from the profile: " + theme);
+    }
+
+    private static ThemeChoice? ReadTheme(string text)
+    {
+        try { return JsonSerializer.Deserialize<ThemeChoice>(text); }
+        catch (JsonException) { return null; }
+    }
+
     public void Save()
     {
         try

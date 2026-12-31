@@ -1,6 +1,6 @@
 namespace ChaosGate;
 
-// Profiles: the enabled plugins and their settings under a name. Render thread.
+// Profiles: the enabled plugins, their settings and the theme under a name. Render thread.
 internal static partial class PluginManager
 {
     // Plugins save a changed setting up to a second later, so a saved profile looks at the files once more.
@@ -64,6 +64,7 @@ internal static partial class PluginManager
         foreach (var (e, on) in list)
             MarkEnabled(e, on);
         SaveState();
+        ProfileSettings.RestoreTheme(name);
         _syncDeferred++;
         try
         {

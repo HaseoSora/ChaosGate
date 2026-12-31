@@ -3,10 +3,12 @@ using System.Text.Json;
 
 namespace ChaosGate;
 
-/// <summary>Each profile's copy of its plugins' config.json, in data\profile-settings.json. Render thread, except Load.</summary>
+/// <summary>Each profile's theme and copy of its plugins' config.json, in data\profile-settings.json. Render thread, except Load.</summary>
 internal static class ProfileSettings
 {
     private const long MaxBytes = 4 << 20;
+    // Stands among the plugin names. Not a valid one, so no plugin can have it.
+    private const string ThemeKey = "ChaosGate theme";
     private static readonly JsonSerializerOptions Options = new(Json.Options) { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     // Profile, plugin, text of config.json. The text is null when the plugin had no such file and ran on its defaults.
@@ -45,7 +47,7 @@ internal static class ProfileSettings
                 {
                     var clean = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
                     foreach (var (plugin, text) in plugins)
-                        if (PluginSignature.ValidName(plugin))
+                        if (PluginSignature.ValidName(plugin) || plugin == ThemeKey)
                             clean[plugin] = text;
                     _saved[profile] = clean;
                 }
@@ -60,14 +62,18 @@ internal static class ProfileSettings
         }
     }
 
-    // A profile saved before profiles kept settings gets the ones the plugins have at this start.
+    // A profile saved before profiles kept settings or the theme gets the ones in use at this start.
     private static void AddMissing(IReadOnlyDictionary<string, List<string>> profiles)
     {
         var old = profiles.Where(p => !Has(p.Key)).ToList();
         foreach (var (profile, plugins) in old)
             Capture(profile, plugins);
-        if (old.Count > 0 && Save())
-            Host.Log($"current settings added to profiles without any: {string.Join(", ", old.Select(p => p.Key))}");
+        var themes = 0;
+        foreach (var saved in _saved.Values)
+            if (saved.TryAdd(ThemeKey, Style.Settings.ThemeText()))
+                themes++;
+        if (old.Count + themes > 0 && Save())
+            Host.Log($"profiles that got the current settings: {old.Count}, only the current theme: {themes}");
     }
 
     public static bool Save()
@@ -99,6 +105,7 @@ internal static class ProfileSettings
             else
                 unread.Add(p);
         }
+        now[ThemeKey] = Style.Settings.ThemeText();
         _saved[profile] = now;
         return unread;
     }
@@ -110,7 +117,7 @@ internal static class ProfileSettings
             return false;
         var changed = false;
         foreach (var (p, before) in saved.ToArray())
-            if (TryRead(p, out var text) && text != before)
+            if (p != ThemeKey && TryRead(p, out var text) && text != before)
             {
                 saved[p] = text;
                 changed = true;
@@ -131,6 +138,18 @@ internal static class ProfileSettings
         !_saved.TryGetValue(profile, out var saved) ? new List<string>()
             : plugins.Where(p => saved.TryGetValue(p, out var text) && TryRead(p, out var now) && now != null && now != text
                                  && !_saved.Values.Any(s => s.TryGetValue(p, out var other) && other == now)).ToList();
+
+    /// <summary>True when the profile replaces custom theme colours that no profile holds.</summary>
+    public static bool LosesColours(string profile) =>
+        Style.Settings.CustomText() is { } colours && _saved.TryGetValue(profile, out var saved)
+        && saved.GetValueOrDefault(ThemeKey) is { } text && FrameworkSettings.IsCustomText(text)
+        && !_saved.Values.Any(s => s.GetValueOrDefault(ThemeKey) == colours);
+
+    public static void RestoreTheme(string profile)
+    {
+        if (_saved.TryGetValue(profile, out var saved) && saved.GetValueOrDefault(ThemeKey) is { } text)
+            Style.Settings.UseTheme(text);
+    }
 
     /// <summary>Writes the plugin's settings from the profile, at once or, while its old copy runs, when that copy has stopped.</summary>
     public static void Restore(string profile, string plugin, bool running)

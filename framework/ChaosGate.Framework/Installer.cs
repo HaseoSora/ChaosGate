@@ -50,6 +50,7 @@ internal static unsafe partial class Installer
     private static bool _deleteSettings;
     private static string? _confirmSave, _confirmDelete, _confirmApply, _confirmReplace, _renaming;
     private static List<string> _unsaved = new();
+    private static bool _losesColours;
     private static string _renameText = "";
     private static bool _updateAllClicked;
     private static int? _pendingScale;
@@ -993,7 +994,8 @@ internal static unsafe partial class Installer
             {
                 ClearConfirms();
                 _unsaved = applying ? new List<string>() : PluginManager.UnsavedSettings(name);
-                if (_unsaved.Count > 0)
+                _losesColours = !applying && ProfileSettings.LosesColours(name);
+                if (_unsaved.Count > 0 || _losesColours)
                     _confirmApply = name;
                 else
                     ApplyProfile(name, plugins);
@@ -1025,7 +1027,9 @@ internal static unsafe partial class Installer
                 else
                     _confirmDelete = name;
             }
-            if (_confirmApply == name)
+            if (_confirmApply == name && _losesColours)
+                Ui.TextColored(T.Warn, "Your custom theme colours will be lost.");
+            if (_confirmApply == name && _unsaved.Count > 0)
                 Ui.TextColored(T.Warn, _unsaved.Count == 1 ? $"The current settings of {DisplayName(_unsaved[0])} will be lost."
                     : $"The current settings of {_unsaved.Count} plugins will be lost.");
             Ui.PopId();
