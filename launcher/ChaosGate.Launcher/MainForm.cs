@@ -1274,7 +1274,7 @@ public sealed class MainForm : Form
                 SetStatus(status + " The next start can leave the plugins out.");
         }
         else if (_withoutPlugins)
-            SetStatus("The game crashed without plugins too, so they are not the cause.");
+            SetStatus("The game also crashed without plugins.");
         _withOverlay = _withoutPlugins = false;
     }
 
@@ -1302,13 +1302,13 @@ public sealed class MainForm : Form
     }
 
     // Once per crash. Without the overlay no plugin and nothing else of ChaosGate runs in the game.
-    private bool LeavePluginsOut()
+    private bool LeavePluginsOut(bool ask)
     {
         if (!_settings.AskAfterCrash)
             return false;
         _settings.AskAfterCrash = false;
         SaveSettings();
-        return MessageBox.Show(this, "The game crashed last time. Start it without the overlay and plugins this time?\n\n"
+        return ask && MessageBox.Show(this, "The game crashed last time. Start it without the overlay and plugins this time?\n\n"
                                      + "If it runs fine without them, one of the plugins may be the cause.",
             "ChaosGate", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
     }
@@ -1376,7 +1376,7 @@ public sealed class MainForm : Form
                      && (!install.IsDx12 || Dx12Loader.Available);
         var missing = _overlayCheck.Checked && install.BackendSupportsOverlay && !wanted;
         var block = wanted ? OverlayBlock() : null;
-        _withoutPlugins = wanted && block == null && !keepOpen && LeavePluginsOut();
+        _withoutPlugins = !keepOpen && LeavePluginsOut(ask: wanted && block == null);
         var overlay = wanted && block == null && !_withoutPlugins;
         (_withOverlay, _startedUtc) = (overlay, DateTime.UtcNow);
         if (_settings.UnwatchedSince != null)
@@ -1468,6 +1468,7 @@ public sealed class MainForm : Form
                 if (!result.Ok)
                 {
                     UpdateGameLine();
+                    _withOverlay = false;
                     return;
                 }
             }
