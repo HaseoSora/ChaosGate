@@ -542,8 +542,9 @@ constexpr uint8_t kBakeCode[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
 constexpr size_t kBakeMoved = 5;
 constexpr uint8_t kStepCode[] = {0x55, 0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC};
 constexpr size_t kStepMoved = 8;
-constexpr uint8_t kBlendCode[] = {0x56, 0x48, 0x81, 0xEC};
-constexpr size_t kBlendMoved = 8;
+// add rsp,170h; pop rsi; ret. The only way out of blend. Its start stays untouched, as plugins compare it with the client's own code.
+constexpr uint8_t kBlendLast[] = {0x48, 0x81, 0xC4, 0x70, 0x01, 0x00, 0x00, 0x5E, 0xC3};
+constexpr uint32_t kBlendEnd = 0x289;
 // cmp rdi,-3; mov rbx,[rbp+0F0h]
 constexpr uint8_t kConvertedCode[] = {0x48, 0x83, 0xFF, 0xFD, 0x48, 0x8B, 0x9D, 0xF0, 0x00, 0x00, 0x00};
 // The region repeat, frame copy and water draws read region or the vertex uv themselves.
@@ -589,7 +590,6 @@ struct LightSet {
 static_assert(offsetof(LightSet, ambient) == 0x30);
 void* (*g_build)(Lights*, const LightSet*, const float*, uint64_t);
 void* (*g_step)(void*, void*, void*, const float*, const float*, uint64_t, void*);
-void* (*g_blend)(float*, const void*, float);
 
 bool (*g_same)(const uint8_t*, const uint8_t*);
 
@@ -613,12 +613,11 @@ void* Step(void* history, void* tick, void* controller, const float* view, const
 }
 
 // Each picture is drawn with a camera between the last two steps, unless the camera has just jumped.
-void* Blend(float* view, const void* steps, float at)
+const float* Blended(const float* view)
 {
-    void* r = g_blend(view, steps, at);
     if (scenery::On())
         place::Camera(view);
-    return r;
+    return view;
 }
 
 void* Build(Lights* out, const LightSet* set, const float* matrix, uint64_t flag)
@@ -978,14 +977,14 @@ bool Hook(uint64_t image, std::string& why)
         return at != 0;
     });
     if (!found || !calls(p.lightCall, p.light) || !calls(p.lightManyCall, p.lightMany) || !calls(p.sameCall, p.same) ||
-        !starts(p.build, kBuildCode) || !starts(p.step, kStepCode) || !starts(p.blend, kBlendCode) ||
+        !starts(p.build, kBuildCode) || !starts(p.step, kStepCode) || !starts(p.blend + kBlendEnd, kBlendLast) ||
         !starts(p.bake, kBakeCode) || !starts(p.converted, kConvertedCode)) {
         why = "the model code is not one it knows";
         return false;
     }
-    uint64_t one = 0, many = 0, build = 0, step = 0, blend = 0, same = 0, bake = 0;
+    uint64_t one = 0, many = 0, build = 0, step = 0, same = 0, bake = 0;
     if (!Jump("toon.light", uint64_t(&Light), one) || !Jump("toon.lightmany", uint64_t(&LightMany), many) ||
-        !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.step", uint64_t(&Step), step) || !Jump("toon.blend", uint64_t(&Blend), blend) ||
+        !Jump("toon.build", uint64_t(&Build), build) || !Jump("toon.step", uint64_t(&Step), step) ||
         !Jump("toon.same", uint64_t(&Same), same) || !Jump("toon.bake", uint64_t(&Baked), bake)) {
         why = "no code cave";
         return false;
@@ -1020,7 +1019,7 @@ bool Hook(uint64_t image, std::string& why)
         if (!moved)
             return 0;
         uint8_t code[kStepMoved + 5];
-        static_assert(kBakeMoved <= kStepMoved && kBuildMoved <= kStepMoved && kBlendMoved <= kStepMoved && sizeof code <= 16);
+        static_assert(kBakeMoved <= kStepMoved && kBuildMoved <= kStepMoved && sizeof code <= 16);
         std::memcpy(code, reinterpret_cast<const void*>(image + function), size);
         code[size] = 0xE9;
         const int32_t rest = Rel(image + function + size, moved + size + 5);
@@ -1028,14 +1027,19 @@ bool Hook(uint64_t image, std::string& why)
         return codewrite::CaveWrite(key, moved, 16, code, uint32_t(size + 5)) == codewrite::kDone ? moved : 0;
     };
     const uint64_t building = start("toon.build.start", p.build, kBuildMoved), stepping = start("toon.step.start", p.step, kStepMoved),
-                   blending = start("toon.blend.start", p.blend, kBlendMoved), baking = start("toon.bake.start", p.bake, kBakeMoved);
-    if (!building || !stepping || !blending || !baking) {
+                   baking = start("toon.bake.start", p.bake, kBakeMoved);
+    // mov rcx,rax; the end of blend without its ret; mov rax,Blended; jmp rax
+    uint8_t last[23] = {0x48, 0x89, 0xC1, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+    std::memcpy(last + 3, kBlendLast, sizeof kBlendLast - 1);
+    const uint64_t blended = uint64_t(&Blended), end = codewrite::CaveAt("toon.blend.end", 32, 0);
+    std::memcpy(last + 13, &blended, 8);
+    const bool ending = end && codewrite::CaveWrite("toon.blend.end", end, 32, last, sizeof last) == codewrite::kDone;
+    if (!building || !stepping || !ending || !baking) {
         why = "the code cave could not be written";
         return false;
     }
     g_build = reinterpret_cast<decltype(g_build)>(building);
     g_step = reinterpret_cast<decltype(g_step)>(stepping);
-    g_blend = reinterpret_cast<decltype(g_blend)>(blending);
     g_same = reinterpret_cast<decltype(g_same)>(image + p.same);
     g_bake = reinterpret_cast<Bake>(baking);
     g_light = reinterpret_cast<decltype(g_light)>(image + p.light);
@@ -1045,10 +1049,10 @@ bool Hook(uint64_t image, std::string& why)
         uint32_t size;
         uint8_t from[8], to[8];
     } edits[8] = {{image + p.lightCall + 1, 4}, {image + p.lightManyCall + 1, 4}, {image + p.converted, 5}, {image + p.build, 5},
-                 {image + p.step, 5}, {image + p.sameCall + 1, 4}, {image + p.bake, 5}, {image + p.blend, 5}};
+                 {image + p.step, 5}, {image + p.sameCall + 1, 4}, {image + p.bake, 5}, {image + p.blend + kBlendEnd, 7}};
     const int32_t rel[2] = {Rel(one, image + p.lightCall + 5), Rel(many, image + p.lightManyCall + 5)};
     const int32_t jump = Rel(at, image + p.converted + 5), pick = Rel(build, image + p.build + 5),
-                  camera = Rel(step, image + p.step + 5), between = Rel(blend, image + p.blend + 5),
+                  camera = Rel(step, image + p.step + 5), between = Rel(end, image + p.blend + kBlendEnd + 5),
                   keep = Rel(same, image + p.sameCall + 5), field = Rel(bake, image + p.bake + 5);
     for (Edit& e : edits)
         std::memcpy(e.from, reinterpret_cast<const void*>(e.at), e.size);
@@ -1065,6 +1069,7 @@ bool Hook(uint64_t image, std::string& why)
     std::memcpy(edits[6].to + 1, &field, 4);
     edits[7].to[0] = 0xE9;
     std::memcpy(edits[7].to + 1, &between, 4);
+    edits[7].to[5] = edits[7].to[6] = 0x90;
     for (int i = 0; i < 8; i++) {
         if (codewrite::Swap(edits[i].at, edits[i].size, edits[i].from, edits[i].to, 0) == codewrite::kDone)
             continue;

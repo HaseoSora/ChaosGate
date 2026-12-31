@@ -4,6 +4,7 @@
 
 - Old profiles get your current plugin settings the next time the game starts.
 - Profiles also keep the ChaosGate theme and your custom colours.
+- Root Town - Weather and Time works again while Inkwell is on.
 
 ## 0.8.46
 
