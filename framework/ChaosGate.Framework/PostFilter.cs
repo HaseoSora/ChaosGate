@@ -70,7 +70,7 @@ public struct PostFilterSettings
     public bool FilterPluginWindows { get; set; }
 }
 
-/// <summary>A filter over the game's frame, under the plugin windows unless <see cref="PostFilterSettings.FilterPluginWindows"/> (API level 17; presets and window order 19).
+/// <summary>A filter over the game's frame, under the plugin windows unless <see cref="PostFilterSettings.FilterPluginWindows"/> (API level 17, presets 19).
 /// The first plugin to set it owns it until <see cref="PostFilterKind.Off"/>, <see cref="Clear"/> or unload. Off while the game's CRT filter is on.</summary>
 public static unsafe class PostFilter
 {

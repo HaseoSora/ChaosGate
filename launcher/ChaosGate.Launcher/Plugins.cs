@@ -59,7 +59,7 @@ public static class Plugins
         return new List<string>();
     }
 
-    /// <summary>Hold is set when the framework did not load the plugin on purpose (revoked, paused, waiting for a game version).</summary>
+    /// <summary>Hold is set when the framework keeps the plugin from loading (revoked, paused, waiting for a game version).</summary>
     public sealed record Status(string Name, string? Error, Hold? Hold = null);
 
     public sealed record Hold(string Badge, string Text);

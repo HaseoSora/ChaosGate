@@ -1263,7 +1263,7 @@ public sealed class MainForm : Form
         _withOverlay = _withoutPlugins = false;
     }
 
-    // Only the first call for a session does anything.
+    // Counts once per session.
     private void NoteCrash(string? status)
     {
         if (_withOverlay)
@@ -1278,7 +1278,7 @@ public sealed class MainForm : Form
         _withOverlay = _withoutPlugins = false;
     }
 
-    // For a game that ran on after ChaosGate was closed.
+    // The game kept running after ChaosGate closed.
     private async Task CatchUpAsync()
     {
         if (_settings.UnwatchedSince is not { } since)
@@ -1301,7 +1301,7 @@ public sealed class MainForm : Form
             SetStatus("The game crashed. The next start can leave the plugins out.");
     }
 
-    // Once per crash. Without the overlay no plugin and nothing else of ChaosGate runs in the game.
+    // Asked once per crash.
     private bool LeavePluginsOut(bool ask)
     {
         if (!_settings.AskAfterCrash)
@@ -1460,7 +1460,7 @@ public sealed class MainForm : Form
                 if (_inject == waiting)
                     _inject = null;
                 Program.Log(result.Log);
-                // The loader only sees that the game is gone; the exit code says more.
+                // The exit code tells how the game ended.
                 var early = !result.Ok && ended != null && await Task.WhenAny(ended, Task.Delay(500)) == ended ? await ended : null;
                 if (IsDisposed || waiting!.IsCancellationRequested)
                     return;

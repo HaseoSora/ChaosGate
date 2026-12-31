@@ -156,7 +156,7 @@ function Get-SignTool {
     return Join-Path $signDir 'chaosgate-sign.exe'
 }
 
-# The update addresses name the repository owner on purpose; only that address part is skipped by the scan.
+# The update addresses contain the repository owner. The scan skips only that part.
 $AllowedText = "github.com/$(($Repo -split '/')[0])/"
 
 function Remove-Allowed([string]$text) {

@@ -2712,7 +2712,7 @@ void Stash(Dev* d, std::shared_ptr<Promo>& p)
     try {
         d->stuck.push_back(p);
     } catch (...) {
-        // Leaked on purpose: freeing it could pull memory from under the GPU.
+        // Never freed, the GPU may still read it.
         new (std::nothrow) std::shared_ptr<Promo>(p);
     }
     p.reset();

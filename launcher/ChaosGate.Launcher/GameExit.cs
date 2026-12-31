@@ -7,7 +7,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace ChaosGate.Launcher;
 
-/// <summary>Keeps a handle on a running game, so its exit code can be read however it was started.</summary>
+/// <summary>Holds a running game to read its exit code.</summary>
 public sealed class GameExit : IDisposable
 {
     private const uint Synchronize = 0x100000, QueryLimited = 0x1000;
@@ -19,7 +19,7 @@ public sealed class GameExit : IDisposable
 
     private GameExit(int pid, SafeProcessHandle handle) => (Pid, _handle) = (pid, handle);
 
-    /// <summary>Null when Windows does not allow it, for example for a game that runs as administrator.</summary>
+    /// <summary>Null when Windows refuses, as for a game run as administrator.</summary>
     public static GameExit? Open(int pid)
     {
         var handle = OpenProcess(Synchronize | QueryLimited, false, pid);
@@ -33,12 +33,12 @@ public sealed class GameExit : IDisposable
     /// <summary>Null while the game runs.</summary>
     public int? Code() => WaitForSingleObject(_handle, 0) == 0 && GetExitCodeProcess(_handle, out var code) ? code : null;
 
-    /// <summary>Error codes of Windows and a panic of the client. Closing it gives 0, ending it by force 1 or -1.</summary>
+    /// <summary>A Windows error code or a panic of the client. A normal close gives 0, ending it by force 1 or -1.</summary>
     public static bool IsCrash(int code) => code == 101 || (code < -1 && code != ControlC);
 
     private const int ControlC = unchecked((int)0xC000013A);
 
-    /// <summary>For a game nobody watched: a crash record of Windows, or a panic report of the client, since then.</summary>
+    /// <summary>A Windows crash record or a panic report of the client since that time.</summary>
     public static bool CrashedSince(DateTime utc, string clientExe, string logsDir)
     {
         try

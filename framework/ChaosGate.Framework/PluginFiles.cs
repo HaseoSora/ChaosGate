@@ -54,7 +54,7 @@ internal static class PluginFiles
     /// <summary>True when a refused rename may work a little later: Windows refuses it while anything inside the folder is open.</summary>
     public static bool MayBeHeld(Exception ex) => ex is UnauthorizedAccessException or IOException and not DirectoryNotFoundException;
 
-    /// <summary>Renames a folder, tried again until the window ends: a virus scanner holding a file inside blocks the rename. Null when done, else why not.</summary>
+    /// <summary>Renames a folder, with retries while a virus scanner holds a file in it. Null when done, else why not.</summary>
     public static async Task<string?> MoveWhenFree(string from, string to, TimeSpan window, Func<bool> cancelled, Action<string> waiting)
     {
         var until = Environment.TickCount64 + (long)window.TotalMilliseconds;
@@ -78,7 +78,7 @@ internal static class PluginFiles
         }
     }
 
-    /// <summary>True for install staging names: "Name.tag.new" or "Name.tag.old" with an 8-digit hex tag, or the untagged legacy "Name.new" or "Name.old".</summary>
+    /// <summary>True for "Name.tag.new" and "Name.tag.old" with an 8-digit hex tag, and for the older "Name.new" and "Name.old".</summary>
     public static bool ParseStaging(string folder, out string name, out bool isNew, out bool tagged)
     {
         name = "";

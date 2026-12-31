@@ -56,7 +56,7 @@ fn seen(p: vec2<f32>, w: f32) -> vec3<f32> { return vec3<f32>((p + 0.5 - u.lens.
 fn hidden(start: vec3<f32>, lamp: vec3<f32>, dither: f32) -> f32 {
     let way = lamp - start;
     let steps = i32(u.depth.w);
-    // What stands around the light itself, like the bowl of a torch, throws no shadow.
+    // The bowl of a torch throws no shadow.
     let most = 1. - min(90. / max(length(way), 1.), 1.);
     for (var i = 0; i < steps; i++) {
         let at = start + way * most * (f32(i) + dither) / f32(steps);
@@ -66,7 +66,7 @@ fn hidden(start: vec3<f32>, lamp: vec3<f32>, dither: f32) -> f32 {
     }
     return 0.;
 }
-// How much of a lamp the bodies leave free, each a capsule.
+// Share of the lamp not covered by bodies. Each body is a capsule.
 fn open(here: vec3<f32>, way: vec3<f32>, lamp: u32) -> f32 {
     var free = 1.;
     let aa = dot(way, way);
@@ -110,7 +110,7 @@ fn open(here: vec3<f32>, way: vec3<f32>, lamp: u32) -> f32 {
         let lamp = u.lamps[i];
         let way = lamp.at.xyz - here;
         let length_ = length(way);
-        // The light in the air up to the first surface.
+        // Light in the air up to the first surface.
         let along = dot(ray, lamp.at.xyz);
         let near = sqrt(max(dot(lamp.at.xyz, lamp.at.xyz) - along * along, 0.) + 3600.);
         let thin = max(1. - near / lamp.at.w, 0.);
@@ -127,7 +127,7 @@ fn open(here: vec3<f32>, way: vec3<f32>, lamp: u32) -> f32 {
 }
 )";
 
-// Takes the grain of the steps out of the light. Its alpha is the distance, so nothing runs over an edge.
+// Smooths the grain of the steps. Alpha is the distance, which keeps edges sharp.
 constexpr std::string_view kSmooth = R"(
 @fragment fn soften(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<i32>(at.xy);
@@ -163,14 +163,14 @@ constexpr std::string_view kJoin = R"(
     let lit = sum.rgb / sum.w;
     let c = textureLoad(scene, p, 0).rgb;
     let top = max(c.r, max(c.g, c.b));
-    // The void around rooms is painted black and stays so.
+    // The void around rooms stays black.
     let more = c + (c * 2. + 0.05 * min(top * 16., 1.)) * lit;
-    // Dimmed as a whole, or a flame turns yellow where it is brightest.
+    // Scales all three channels alike, else the brightest part of a flame turns yellow.
     return vec4<f32>(more / max(max(more.r, max(more.g, more.b)), 1.), 1.);
 }
 )";
 
-// The client's own helpers around its shadow pass; objects are counted and the count is their first word.
+// The client's helpers around its shadow pass. An object's first word is its reference count.
 struct Text {
     const char* data;
     uint64_t size;
@@ -411,7 +411,7 @@ void* Group(void* device, Step step, const void* const* views, uint64_t count)
     return g_client.group(Inner(device), &info);
 }
 
-// The light is as fine as the game was made for, at any resolution.
+// Pixels per texel of the light, which keeps the game's base resolution.
 uint32_t Grain(const Frame& f) { return std::max(f.scale, 1u); }
 
 void Drop()
@@ -438,7 +438,7 @@ void Fit(const Frame& f)
     p.copy = Picture(*f.device, f.width, f.height, kRgba8);
     for (View* v : {&p.light, &p.smooth})
         *v = Picture(*f.device, (f.width + grain - 1) / grain, (f.height + grain - 1) / grain, kRgba16Float);
-    // Held, or a new view could come at the address of an old one unnoticed.
+    // The references keep a new view from getting the address of an old one.
     Hold(*f.colour);
     Hold(*f.depth);
     p.colour = *f.colour;
@@ -470,7 +470,7 @@ float Gap(const float* p, const Capsule& c)
     return std::sqrt(gap) - c.radius;
 }
 
-// The nearest bodies in reach of the lamps. One around a lamp shades nothing, or a spell on a character would be dark.
+// The nearest bodies in reach of the lamps. A body around a lamp is left out, else a spell on a character is dark.
 void Bodies(Inputs& in)
 {
     struct Reached {
@@ -707,7 +707,7 @@ void Draw(const Frame& f)
     g_event.store(now, std::memory_order_relaxed);
     if (g_drawing.exchange(can, std::memory_order_relaxed) != can)
         scenery::Redo();
-    // At the first picture of the session, or the first flame would stop the game for a moment.
+    // Built at the first picture, else the first flame causes a stall.
     if (!g_made && style.on)
         Make(f.device);
     Inputs in{};
