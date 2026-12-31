@@ -4,7 +4,7 @@
 
 - Works with the Epitaph update v0.1.825a_1 and official launcher 0.1.23.
 - The game opens on the screen you pick in Game settings.
-- After a game update, a notice names the plugins that are off until they get an update.
+- After a game update, a notice names the plugins that need an update.
 - After a crash, the launcher offers to start the game once without the overlay and plugins.
 - Profiles also keep your plugin settings. Overwrite an old profile once to add them.
 - The game no longer crashes at the start on DX12 while Steam's overlay is on.

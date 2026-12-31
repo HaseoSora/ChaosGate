@@ -1,6 +1,6 @@
 namespace ChaosGate;
 
-// One notice for all plugins that are off because they do not fit this game version.
+// One notice for all plugins that do not fit this game version.
 internal static unsafe partial class PluginManager
 {
     // Plugins find out one after the other in the first seconds.
@@ -47,8 +47,8 @@ internal static unsafe partial class PluginManager
     {
         const int most = 8;
         if (names.Count == 1)
-            return $"{names[0]} is off until it gets an update.";
+            return $"{names[0]} needs an update for this game version.";
         var last = names.Count > most ? $"{names.Count - most + 1} more" : names[^1];
-        return $"{string.Join(", ", names.Take(Math.Min(names.Count, most) - 1))} and {last} are off until they get an update.";
+        return $"{string.Join(", ", names.Take(Math.Min(names.Count, most) - 1))} and {last} need an update for this game version.";
     }
 }
