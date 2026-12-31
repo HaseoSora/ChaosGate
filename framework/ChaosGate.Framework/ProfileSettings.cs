@@ -139,7 +139,8 @@ internal static class ProfileSettings
 
     private static bool TryRead(string plugin, out string? text)
     {
-        text = null;
+        if (Waiting.TryGetValue(plugin, out text))
+            return true;
         try
         {
             var file = new FileInfo(ConfigPath(plugin));
