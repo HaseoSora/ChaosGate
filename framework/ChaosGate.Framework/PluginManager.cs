@@ -269,6 +269,9 @@ internal sealed class PluginEntry
     public bool SettingsOpen;
     public float SettingsWidth;
     public bool RestartToasted;
+    public bool OffTold;
+    /// <summary>Why the running plugin does not fit this game version, in its own words.</summary>
+    public string? UpdateText => Loaded ? PluginContext?.UpdateReason : null;
     public ContentUpdate? Content => Loaded ? PluginContext?.ContentUpdate : null;
     public string? RestartText => !Loaded ? PluginManager.UltrawideRestart(this) ?? PluginManager.SmoothFieldsRestart(this) ?? PluginManager.HudLayoutRestart(this) ?? PluginManager.CelShadingRestart(this) : PluginContext?.RestartReason ?? (PluginManager.SwapNeedsRestart(this) ? PluginManager.SwapRestartText : null) ?? PluginManager.UltrawideRestart(this) ?? PluginManager.SmoothFieldsRestart(this) ?? PluginManager.HudLayoutRestart(this) ?? PluginManager.CelShadingRestart(this);
     public double DrawMs;
@@ -393,13 +396,13 @@ internal static partial class PluginManager
 
 // Never reuse a level number: an older ChaosGate that accepted it would load a plugin it cannot run.
 #if CHAOSGATE_EXT
-    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 #else
-    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 };
+    private static readonly int[] ApiLevels = { 1, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
 #endif
 
     // First ChaosGate version that accepted each level. 2 and 4 are retired.
-    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5", [11] = "0.8.6", [12] = "0.8.7", [13] = "0.8.18", [14] = "0.8.25", [15] = "0.8.31", [16] = "0.8.32", [17] = "0.8.33", [18] = "0.8.33", [19] = "0.8.33", [20] = "0.8.33", [21] = "0.8.34", [22] = "0.8.36", [23] = "0.8.37", [24] = "0.8.37", [25] = "0.8.39", [26] = "0.8.43", [27] = "0.8.43" };
+    private static readonly Dictionary<int, string> LevelSince = new() { [1] = "0.4.0", [3] = "0.6.0", [5] = "0.8.0", [6] = "0.8.0", [7] = "0.8.0", [8] = "0.8.2", [9] = "0.8.4", [10] = "0.8.5", [11] = "0.8.6", [12] = "0.8.7", [13] = "0.8.18", [14] = "0.8.25", [15] = "0.8.31", [16] = "0.8.32", [17] = "0.8.33", [18] = "0.8.33", [19] = "0.8.33", [20] = "0.8.33", [21] = "0.8.34", [22] = "0.8.36", [23] = "0.8.37", [24] = "0.8.37", [25] = "0.8.39", [26] = "0.8.43", [27] = "0.8.43", [28] = "0.8.45.4" };
 
     public static bool Accepts(int level) => ApiLevels.Contains(level);
 

@@ -154,6 +154,15 @@ public sealed partial class PluginContext
 
     internal string? RestartReason => Volatile.Read(ref _restartReason);
 
+    private string? _updateReason;
+
+    /// <summary>Tells the player that the plugin, or a part of it, is off because it does not fit this version of the game
+    /// (API level 28, any thread); null clears it. ChaosGate marks the plugin's card and names the plugin in one notice at game start.</summary>
+    public void NeedsUpdate(string? reason) =>
+        Volatile.Write(ref _updateReason, string.IsNullOrWhiteSpace(reason) ? null : reason.Trim());
+
+    internal string? UpdateReason => Volatile.Read(ref _updateReason);
+
     private ContentUpdate? _contentUpdate;
 
     /// <summary>Lists an update of something the plugin installs itself, such as a texture pack, on its card and on the Updates page

@@ -88,6 +88,7 @@ A level covers everything below it. A ChaosGate that does not offer the level ke
 | `25` | 0.8.39 | `RequestCelShading` |
 | `26` | 0.8.43 | `CelShadingRequest`, several keys in one `RequestTextureSwap` |
 | `27` | 0.8.43 | `OfferUpdate` |
+| `28` | 0.8.45.4 | `NeedsUpdate` |
 
 ## Lifecycle and threads
 
@@ -126,6 +127,7 @@ The plugin class is public, has a constructor without parameters and implements 
 - `Notify(title, text, kind)`: a corner notification. `kind` is `NotifyKind.Info`, `Success`, `Warning` or `Error`. Safe from any thread.
 - `RestartNeeded(reason)`: tells the player a change shows only after restarting the game (API level 21). The plugin's card shows RESTART with the reason, its settings window shows the reason at the top, and a toast appears once per session. Pass null to clear it. Safe from any thread. A plugin that asked for texture swaps while they were off this session gets the same alert without calling it.
 - `OfferUpdate(text, start)`: lists an update of something the plugin installs itself, such as a texture pack (API level 27). The plugin's card shows UPDATE with the text and an Update button, and the plugin is counted on the Updates page; Update all starts it too. `start` runs on the render thread. Call it again without `start` while the update runs, which greys the button out, and with null when it is done. Safe from any thread.
+- `NeedsUpdate(reason)`: tells the player the plugin, or a part of it, is off because it does not fit this version of the game (API level 28). Call it when a signature or a layout check fails. The plugin's card shows WAITING with the reason, and one notice at game start names all such plugins. Pass null to clear it. Safe from any thread.
 - `Game.WindowHandle`, `Game.IsFocused`, `Game.Time` (seconds), `Game.ClientVersion`.
 - `Game.TextInputOpen`: a text field of the game has the keyboard, such as chat, the login or a form. Ignore hotkeys while it is true.
 - `Game.OverlayMenuOpen`: the plugin manager is open.

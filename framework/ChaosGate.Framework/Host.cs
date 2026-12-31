@@ -132,6 +132,7 @@ internal static unsafe class Host
             catch (Exception ex) { Log("plugin manager start failed: " + ex); }
         }
         Perf.LogFirstDraws();
+        PluginManager.TellOff();
         foreach (var e in PluginManager.Active)
         {
             if (hidden || !e.SettingsOpen || !PluginManager.HasSettings(e))

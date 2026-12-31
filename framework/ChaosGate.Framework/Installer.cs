@@ -590,7 +590,7 @@ internal static unsafe partial class Installer
         {
             var state = (e.Installed != null ? 1 : 0) | (e.Error != null ? 2 : 0) | (PluginManager.HoldOf(e) != null ? 4 : 0)
                         | (e.UpdateAvailable ? 8 : 0) | (e.Loaded ? 16 : 0) | (PluginManager.LoadPending(e) ? 32 : 0)
-                        | (e.RestartText != null ? 64 : 0) | (e.Content != null ? 128 : 0);
+                        | (e.RestartText != null ? 64 : 0) | (e.Content != null ? 128 : 0) | (e.UpdateText != null ? 256 : 0);
             var display = e.Display;
             if (n == _cardsState.Length)
                 Array.Resize(ref _cardsState, Math.Max(16, n * 2));
@@ -648,7 +648,7 @@ internal static unsafe partial class Installer
     }
 
     private static int StatusRank(PluginEntry e) =>
-        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable || e.RestartText != null || e.Content != null ? 1 : e.Loaded || PluginManager.LoadPending(e) ? 2 : e.Installed != null ? 3 : 4;
+        e.Error != null || PluginManager.HoldOf(e) != null ? 0 : e.UpdateAvailable || e.RestartText != null || e.Content != null || e.UpdateText != null ? 1 : e.Loaded || PluginManager.LoadPending(e) ? 2 : e.Installed != null ? 3 : 4;
 
     private static (string Text, Vector4 Color) Status(PluginEntry e) =>
         e.Error != null ? ("ERROR", T.Bad)
@@ -658,6 +658,7 @@ internal static unsafe partial class Installer
         : e.Installed == null && e.Offer == null && e.Newest is { } n && PluginManager.RevokedBy(n) != null ? ("REVOKED", T.Bad)
         : e.RestartText != null ? ("RESTART", T.Warn)
         : e.UpdateAvailable || e.Content != null ? ("UPDATE", T.Warn)
+        : e.UpdateText != null ? ("WAITING", T.Warn)
         : e.Loaded ? ("ACTIVE", T.Good)
         : PluginManager.LoadPending(e) ? ("LOADING", T.Accent2)
         : e.Installed != null ? ("OFF", T.TextDim)
@@ -755,6 +756,8 @@ internal static unsafe partial class Installer
             Ui.TextColored(held.Bad ? T.Bad : T.Warn, held.Text);
         else if (e.Installed != null && !e.InstalledOfficial && !PluginManager.ForThisGame(e.Installed))
             Ui.TextColored(T.Warn, "Made for another game version, so it may not work.");
+        if (e.UpdateText is { } unfit)
+            Ui.TextColored(T.Warn, unfit);
         if (e.RestartText is { } restart)
             Ui.TextColored(T.Warn, restart);
         if (e.ReloadPaused)

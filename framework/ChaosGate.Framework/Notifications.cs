@@ -16,6 +16,7 @@ internal static class Notifications
         public readonly List<(string Key, string Text)> Names = new();
         public string Tail = "";
         public double Start = -1;
+        public double Life = Notifications.Life;
         public float Height = 64f;
     }
 
@@ -25,11 +26,11 @@ internal static class Notifications
     private static readonly List<Toast> Items = new();
     private static long _next;
 
-    public static void Add(string title, string text, NotifyKind kind = NotifyKind.Info)
+    public static void Add(string title, string text, NotifyKind kind = NotifyKind.Info, double life = Life)
     {
         lock (Items)
         {
-            Items.Add(new Toast(title, text, kind, Interlocked.Increment(ref _next)));
+            Items.Add(new Toast(title, text, kind, Interlocked.Increment(ref _next)) { Life = life });
             if (Items.Count > 6)
                 Items.RemoveAt(0);
         }
@@ -83,13 +84,13 @@ internal static class Notifications
             if (toast.Start < 0)
                 toast.Start = now;
             var age = now - toast.Start;
-            if (age > Life)
+            if (age > toast.Life)
             {
                 lock (Items)
                     Items.Remove(toast);
                 continue;
             }
-            var alpha = (float)Math.Clamp(Math.Min(age / 0.25, (Life - age) / Fade), 0, 1);
+            var alpha = (float)Math.Clamp(Math.Min(age / 0.25, (toast.Life - age) / Fade), 0, 1);
             var accent = toast.Kind switch
             {
                 NotifyKind.Success => t.Good,
