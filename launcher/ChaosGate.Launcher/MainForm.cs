@@ -1286,7 +1286,8 @@ public sealed class MainForm : Form
         UpdateGameLine();
         if (_running)
         {
-            (_withOverlay, _startedUtc) = (true, since);
+            (_withOverlay, _startedUtc, _settings.UnwatchedSince) = (true, since, null);
+            SaveSettings();
             return;
         }
         var install = _install;
@@ -1378,7 +1379,11 @@ public sealed class MainForm : Form
         _withoutPlugins = wanted && block == null && !keepOpen && LeavePluginsOut();
         var overlay = wanted && block == null && !_withoutPlugins;
         (_withOverlay, _startedUtc) = (overlay, DateTime.UtcNow);
-        _settings.UnwatchedSince = null;
+        if (_settings.UnwatchedSince != null)
+        {
+            _settings.UnwatchedSince = null;
+            SaveSettings();
+        }
         var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists && !LoginStore.IsCreateName(LoginStore.LoadUsername());
         var dx12 = overlay && install.IsDx12;
         // Before the facts, so they show the prefix as the game will see it.
