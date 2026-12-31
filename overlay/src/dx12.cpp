@@ -294,6 +294,7 @@ SteamJump FindSteam(void* code)
         if (owner)
             return j;
     }
+    j.unknown = steam != nullptr;
     return j;
 }
 
