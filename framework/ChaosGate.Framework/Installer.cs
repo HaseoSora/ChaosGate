@@ -1044,10 +1044,10 @@ internal static unsafe partial class Installer
     {
         var missing = plugins.Where(p => !PluginManager.Entries.TryGetValue(p, out var x) || x.Installed == null).ToList();
         PluginManager.ApplyProfile(name);
-        if (missing.Count == 0)
-            Notifications.Add("Profile applied", name, NotifyKind.Success);
-        else
-            Notifications.Add("Profile applied", $"{name}. Not installed: {string.Join(", ", missing.Select(DisplayName))}.", NotifyKind.Warning);
+        var problem = missing.Count == 0 ? "" : $" Not installed: {string.Join(", ", missing.Select(DisplayName))}.";
+        if (!ProfileSettings.Has(name))
+            problem += " No settings saved.";
+        Notifications.Add("Profile applied", problem == "" ? name : $"{name}.{problem}", problem == "" ? NotifyKind.Success : NotifyKind.Warning);
     }
 
     private static void RenameRow(Dictionary<string, List<string>> profiles, string name)

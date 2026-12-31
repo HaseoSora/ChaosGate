@@ -22,16 +22,22 @@ internal static class ProfileSettings
     public static bool AnyWaiting => Waiting.Count > 0;
     public static string[] WaitingPlugins => Waiting.Keys.ToArray();
 
-    /// <summary>False for a profile saved before profiles kept settings.</summary>
+    /// <summary>False only while profile-settings.json cannot be opened.</summary>
     public static bool Has(string profile) => _saved.ContainsKey(profile);
 
-    /// <summary>Start worker. Settings of profiles that no longer exist are dropped.</summary>
+    /// <summary>Start worker, before any plugin runs. Settings of profiles that no longer exist are dropped.</summary>
     public static void Load(IReadOnlyDictionary<string, List<string>> profiles)
     {
         _saved = new(StringComparer.OrdinalIgnoreCase);
         _keepFile = false;
-        if (!File.Exists(FilePath))
-            return;
+        if (File.Exists(FilePath))
+            ReadFile(profiles);
+        if (!_keepFile)
+            AddMissing(profiles);
+    }
+
+    private static void ReadFile(IReadOnlyDictionary<string, List<string>> profiles)
+    {
         try
         {
             foreach (var (profile, plugins) in SafeFile.Read<Dictionary<string, Dictionary<string, string?>?>>(FilePath))
@@ -52,6 +58,16 @@ internal static class ProfileSettings
             Notifications.Add("Profile settings not loaded", bad == null ? "The file could not be read. Changes are not saved this session."
                 : $"The file could not be read. It is kept as {Path.GetFileName(bad)}.", NotifyKind.Warning);
         }
+    }
+
+    // A profile saved before profiles kept settings gets the ones the plugins have at this start.
+    private static void AddMissing(IReadOnlyDictionary<string, List<string>> profiles)
+    {
+        var old = profiles.Where(p => !Has(p.Key)).ToList();
+        foreach (var (profile, plugins) in old)
+            Capture(profile, plugins);
+        if (old.Count > 0 && Save())
+            Host.Log($"current settings added to profiles without any: {string.Join(", ", old.Select(p => p.Key))}");
     }
 
     public static bool Save()
