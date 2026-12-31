@@ -169,6 +169,7 @@ public sealed class Worker : MarshalByRefObject
         "3360cb7b38971e826cefbab870b2893920058060bf345df728830e55c5196d44", // 0.1.20.0
         "b3e8b94a6f5bbb07add36f5f3fffe097edb2a335497d726a8b82191c95d73b8c", // 0.1.21.0
         "3409afde31a41950dde863a703679cf725f5c041b6b1c4000b3ce502345562c0", // 0.1.22.0
+        "b0c81a191ca935c0997cf6d0cc987d5a8a2b0ca7f4652600b4f8aca40828bb6c", // 0.1.23.0
     };
 
     // Same rule as the launcher's InstallLocator; the hash allowlist still decides support.
