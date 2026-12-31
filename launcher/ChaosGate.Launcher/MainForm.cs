@@ -84,6 +84,10 @@ public sealed class MainForm : Form
     private bool _busy;
     private bool _running;
     private Process[] _watched = Array.Empty<Process>();
+    private GameExit? _exit;
+    private int _exitPid;
+    private DateTime _startedUtc;
+    private bool _withOverlay, _withoutPlugins;
     private CancellationTokenSource? _cancel;
     private Process? _startingVia;
     private DateTime _startingUntil;
@@ -186,6 +190,7 @@ public sealed class MainForm : Form
                 SaveSettings();
             }
             UpdateUpdateRow(updateNote);
+            await CatchUpAsync();
 #if CHAOSGATE_TEST
             if (Environment.GetEnvironmentVariable("CHAOSGATE_TEST_GOBACK") == "1" && _updater.HasPrevious)
             {
@@ -228,7 +233,14 @@ public sealed class MainForm : Form
         FormClosed += (_, _) =>
         {
             if (!_restarting)
+            {
+                if (_withOverlay)
+                {
+                    _settings.UnwatchedSince = _startedUtc;
+                    SaveSettings();
+                }
                 SaveWindowPosition();
+            }
             EndStarting();
         };
     }
@@ -1205,6 +1217,13 @@ public sealed class MainForm : Form
         var running = _watched.Length > 0;
         var exited = _running && !running;
         _running = running;
+        if (running && _watched.All(p => p.Id != _exitPid))
+        {
+            if (_exit != null)
+                NoteExit();
+            _exitPid = _watched[0].Id;
+            _exit = GameExit.Open(_exitPid);
+        }
         if (_starting && (_running || DateTime.UtcNow >= _startingUntil || StartingLauncherExited()))
             EndStarting();
         if (exited)
@@ -1216,6 +1235,7 @@ public sealed class MainForm : Form
     // The session's plugin errors and holds are on disk now, and the official launcher may have changed the renderer or the client.
     private async void OnGameExited()
     {
+        NoteExit();
         UpdateOverlayLine();
         UpdateLoginLine();
         UpdatePluginsLine();
@@ -1227,6 +1247,69 @@ public sealed class MainForm : Form
             UpdateAll();
         }
         await RefreshSafetyAsync();
+    }
+
+    private void NoteExit()
+    {
+        if (_exit?.Code() is { } code)
+        {
+            Program.Log($"game ended after {_exit.Ran.TotalMinutes:0} min: exit code {GameExit.Text(code)}");
+            if (GameExit.IsCrash(code))
+                NoteCrash("The game crashed.");
+        }
+        _exit?.Dispose();
+        _exit = null;
+        _exitPid = 0;
+        _withOverlay = _withoutPlugins = false;
+    }
+
+    // Only the first call for a session does anything.
+    private void NoteCrash(string? status)
+    {
+        if (_withOverlay)
+        {
+            _settings.AskAfterCrash = true;
+            SaveSettings();
+            if (status != null)
+                SetStatus(status + " The next start can leave the plugins out.");
+        }
+        else if (_withoutPlugins)
+            SetStatus("The game crashed without plugins too, so they are not the cause.");
+        _withOverlay = _withoutPlugins = false;
+    }
+
+    // For a game that ran on after ChaosGate was closed.
+    private async Task CatchUpAsync()
+    {
+        if (_settings.UnwatchedSince is not { } since)
+            return;
+        UpdateGameLine();
+        if (_running)
+        {
+            (_withOverlay, _startedUtc) = (true, since);
+            return;
+        }
+        var install = _install;
+        var crashed = await Task.Run(() => GameExit.CrashedSince(since, Path.GetFileName(install.Client), install.LogsDir));
+        if (IsDisposed || _settings.UnwatchedSince != since)
+            return;
+        _settings.UnwatchedSince = null;
+        _settings.AskAfterCrash |= crashed;
+        SaveSettings();
+        if (crashed && !_busy)
+            SetStatus("The game crashed. The next start can leave the plugins out.");
+    }
+
+    // Once per crash. Without the overlay no plugin and nothing else of ChaosGate runs in the game.
+    private bool LeavePluginsOut()
+    {
+        if (!_settings.AskAfterCrash)
+            return false;
+        _settings.AskAfterCrash = false;
+        SaveSettings();
+        return MessageBox.Show(this, "The game crashed last time. Start it without the overlay and plugins this time?\n\n"
+                                     + "If it runs fine without them, one of the plugins may be the cause.",
+            "ChaosGate", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
     }
 
     // An unconfirmed or half-restored update may still move files: no game starts until it is settled.
@@ -1292,7 +1375,10 @@ public sealed class MainForm : Form
                      && (!install.IsDx12 || Dx12Loader.Available);
         var missing = _overlayCheck.Checked && install.BackendSupportsOverlay && !wanted;
         var block = wanted ? OverlayBlock() : null;
-        var overlay = wanted && block == null;
+        _withoutPlugins = wanted && block == null && !keepOpen && LeavePluginsOut();
+        var overlay = wanted && block == null && !_withoutPlugins;
+        (_withOverlay, _startedUtc) = (overlay, DateTime.UtcNow);
+        _settings.UnwatchedSince = null;
         var autoLogin = overlay && _autoLoginCheck.Checked && LoginStore.Exists && !LoginStore.IsCreateName(LoginStore.LoadUsername());
         var dx12 = overlay && install.IsDx12;
         // Before the facts, so they show the prefix as the game will see it.
@@ -1324,6 +1410,7 @@ public sealed class MainForm : Form
                            : !GameLauncher.OverlayFilesPresent ? "off (files missing)"
                            : !install.BackendSupportsOverlay ? "off (renderer)"
                            : install.IsDx12 && !Dx12Loader.Available ? "off (dx12 loader missing)"
+                           : _withoutPlugins ? "off (after a crash)"
                            : "off (client blocked)";
         CancellationTokenSource? waiting = null;
         try
@@ -1388,6 +1475,7 @@ public sealed class MainForm : Form
         catch (Exception ex)
         {
             Program.Log("launch: " + ex.Message);
+            _withOverlay = _withoutPlugins = false;
             // ERROR_ELEVATION_REQUIRED: the client or the official launcher is marked to run as administrator.
             var text = ex is System.ComponentModel.Win32Exception { NativeErrorCode: 740 } ? StartDiagnostics.ElevationText : ex.Message;
             SetStatus(text);
@@ -1417,6 +1505,8 @@ public sealed class MainForm : Form
             if (IsDisposed || r.Status.Length == 0)
                 return null;
             SetStatus(r.Status);
+            if (r.Crashed)
+                NoteCrash(null);
             UpdateGameLine();
             return r;
         }

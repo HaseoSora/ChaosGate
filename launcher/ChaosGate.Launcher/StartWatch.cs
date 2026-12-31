@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 namespace ChaosGate.Launcher;
 
 /// <summary>Status is empty when the player closed the game; Log holds no path and no text from the game.</summary>
-public sealed record EarlyExit(string Status, string Log);
+public sealed record EarlyExit(string Status, string Log, bool Crashed = false);
 
 public static class StartWatch
 {
@@ -33,7 +33,7 @@ public static class StartWatch
     // The game exits with 1 after its own message box and a report, with 2 on an unknown or bad option and without a word, with 101 on a panic.
     public static EarlyExit Describe(int code, TimeSpan ran, (string File, string Trigger)? incident, bool overlay, string pluginOptions)
     {
-        var log = $"game closed after {ran.TotalSeconds:0} s: exit code {(code is >= 0 and < 0x10000 ? code.ToString() : $"0x{code:X8}")}, trigger {incident?.Trigger ?? "none"}"
+        var log = $"game closed after {ran.TotalSeconds:0} s: exit code {GameExit.Text(code)}, trigger {incident?.Trigger ?? "none"}"
                   + (code == 2 ? ", plugin options " + (pluginOptions.Length == 0 ? "none" : pluginOptions) : "");
         if (code == 0)
             return new("", log);
@@ -43,9 +43,9 @@ public static class StartWatch
             1 when incident == null => "The game closed right after it started.",
             1 => "The game could not start. The message it showed says why.",
             2 => "The game closed because it did not accept a start option. Start it from the official launcher.",
-            _ => "The game crashed while starting." + (overlay ? " Try again with the overlay off." : ""),
+            _ => "The game crashed while starting." + (overlay && GameExit.IsCrash(code) ? " The next start can leave the plugins out." : ""),
         };
-        return new(status + (incident is { } i ? $" Its report is {i.File}, in the Incidents folder under Game logs." : ""), log);
+        return new(status + (incident is { } i ? $" Its report is {i.File}, in the Incidents folder under Game logs." : ""), log, GameExit.IsCrash(code));
     }
 
     /// <summary>The newest incident file the game wrote for this process: incident-(time)-(pid)-(n).log.</summary>
@@ -61,14 +61,19 @@ public static class StartWatch
                 .OrderByDescending(f => f.LastWriteTimeUtc).ThenByDescending(f => f.Name, StringComparer.Ordinal).FirstOrDefault();
             if (file == null)
                 return null;
-            using var s = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var head = new byte[2048];
-            var text = System.Text.Encoding.UTF8.GetString(head, 0, s.ReadAtLeast(head, head.Length, throwOnEndOfStream: false));
-            return (file.Name, Regex.Match(text, @"\btrigger=([A-Z_]{1,32})\b") is { Success: true } m ? m.Groups[1].Value : "unknown");
+            return (file.Name, Trigger(file));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return null;
         }
+    }
+
+    public static string Trigger(FileInfo incident)
+    {
+        using var s = new FileStream(incident.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var head = new byte[2048];
+        var text = System.Text.Encoding.UTF8.GetString(head, 0, s.ReadAtLeast(head, head.Length, throwOnEndOfStream: false));
+        return Regex.Match(text, @"\btrigger=([A-Z_]{1,32})\b") is { Success: true } m ? m.Groups[1].Value : "unknown";
     }
 }

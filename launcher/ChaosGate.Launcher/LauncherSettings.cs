@@ -16,6 +16,10 @@ public sealed class LauncherSettings
     public bool CloseAfterLaunch { get; set; }
     public bool AutoLogin { get; set; } = true;
     public bool NoticeSeen { get; set; }
+    /// <summary>The game crashed with the overlay on; the next start asks once about the plugins.</summary>
+    public bool AskAfterCrash { get; set; }
+    /// <summary>Start of a game with the overlay that still ran when ChaosGate closed.</summary>
+    public DateTime? UnwatchedSince { get; set; }
     public bool UpdateCheck { get; set; } = true;
     public bool UpdateBeta { get; set; }
     public int? WindowX { get; set; }
