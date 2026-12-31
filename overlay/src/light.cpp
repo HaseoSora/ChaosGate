@@ -250,22 +250,22 @@ struct Place {
 };
 // One call of each helper, in the order of Client. The call's target is the helper.
 constexpr Place kPlaces[] = {
-    {"join", "41 B9 01 00 00 00 4C 89 F1 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ??", 0xB29994, 9},
-    {"pipeline", "48 89 D9 4C 89 F2 E8 ?? ?? ?? ?? 48 89 C7 48 89 45 E8", 0xB299F9, 6},
-    {"layout", "48 89 45 B8 31 D2 E8 ?? ?? ?? ?? 90 48 89 45 68", 0xB29B70, 6},
-    {"texture", "48 8D 55 50 48 89 F1 E8 ?? ?? ?? ?? 48 89 C7 48 8B 45 60", 0xB2A252, 7},
-    {"view", "48 8D 4F 10 48 8D 95 F0 00 00 00 E8 ?? ?? ?? ?? 90 F0 48 FF 07", 0xB2A304, 11},
-    {"record", "48 8B 4D 30 4C 89 EA E8 ?? ?? ?? ?? 90 48 8B 85 E0 00 00 00", 0xB2AD68, 7},
-    {"buffer", "4C 8D 45 D8 4C 89 F2 E8 ?? ?? ?? ?? 4C 3B 3F 75 09 48 89 F9", 0xB29717, 7},
-    {"write", "48 89 D3 45 31 C0 E8 ?? ?? ?? ?? 48 FF 47 18 48 8B 03", 0xB29815, 6},
-    {"group", "48 8D 55 A8 48 89 F9 E8 ?? ?? ?? ?? 90 48 89 75 30", 0xB2C0DC, 7},
-    {"dropGroup", "75 0D 48 8D 8D E0 00 00 00 E8 ?? ?? ?? ?? 90 48 8B 85 B0 00 00 00", 0xB2AD80, 9},
-    {"dropTexture", "89 FE 4C 89 DF E8 ?? ?? ?? ?? 49 89 FB 89 F7 4C 89 F6", 0xB2A580, 5},
-    {"dropView", "48 8D 88 A8 00 00 00 E8 ?? ?? ?? ?? 90 48 8B 4D F0 48 8B 81 B0 00 00 00", 0x337CB6, 7},
-    {"dropPipeline", "48 8D 4D D0 E8 ?? ?? ?? ?? 48 8D 4D 48", 0xB29DE8, 4},
-    {"dropLayout", "48 8D 4D 48 E8 ?? ?? ?? ?? C6 45 75 01", 0xB29D44, 4},
-    {"dropBuffer", "4C 89 65 F8 49 8B 04 24 F0 48 FF 08 75 0A 48 8B 4D F8 E8 ?? ?? ?? ?? 90", 0xB297BB, 18},
-    {"dropMapping", "48 8D 48 08 E8 ?? ?? ?? ?? 90 0F 10 45 B8 0F 10 4D C8", 0xB297E5, 4},
+    {"join", "41 B9 01 00 00 00 4C 89 F1 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ??", 0xB3E6E4, 9},
+    {"pipeline", "48 89 D9 4C 89 F2 E8 ?? ?? ?? ?? 48 89 C7 48 89 45 E8", 0xB3E749, 6},
+    {"layout", "48 89 45 B8 31 D2 E8 ?? ?? ?? ?? 90 48 89 45 68", 0xB3E8C0, 6},
+    {"texture", "48 8D 55 50 48 89 F1 E8 ?? ?? ?? ?? 48 89 C7 48 8B 45 60", 0xB3EFA2, 7},
+    {"view", "48 8D 4F 10 48 8D 95 F0 00 00 00 E8 ?? ?? ?? ?? 90 F0 48 FF 07", 0xB3F054, 11},
+    {"record", "48 8B 4D 30 4C 89 EA E8 ?? ?? ?? ?? 90 48 8B 85 E0 00 00 00", 0xB3FAB8, 7},
+    {"buffer", "4C 8D 45 D8 4C 89 F2 E8 ?? ?? ?? ?? 4C 3B 3F 75 09 48 89 F9", 0xB3E467, 7},
+    {"write", "48 89 D3 45 31 C0 E8 ?? ?? ?? ?? 48 FF 47 18 48 8B 03", 0xB3E565, 6},
+    {"group", "48 8D 55 A8 48 89 F9 E8 ?? ?? ?? ?? 90 48 89 75 30", 0xB40E2C, 7},
+    {"dropGroup", "75 0D 48 8D 8D E0 00 00 00 E8 ?? ?? ?? ?? 90 48 8B 85 B0 00 00 00", 0xB3FAD0, 9},
+    {"dropTexture", "89 FE 4C 89 DF E8 ?? ?? ?? ?? 49 89 FB 89 F7 4C 89 F6", 0xB3F2D0, 5},
+    {"dropView", "48 8D 88 A8 00 00 00 E8 ?? ?? ?? ?? 90 48 8B 4D F0 48 8B 81 B0 00 00 00", 0x35EEA6, 7},
+    {"dropPipeline", "48 8D 4D D0 E8 ?? ?? ?? ?? 48 8D 4D 48", 0xB3EB38, 4},
+    {"dropLayout", "48 8D 4D 48 E8 ?? ?? ?? ?? C6 45 75 01", 0xB3EA94, 4},
+    {"dropBuffer", "4C 89 65 F8 49 8B 04 24 F0 48 FF 08 75 0A 48 8B 4D F8 E8 ?? ?? ?? ?? 90", 0xB3E50B, 18},
+    {"dropMapping", "48 8D 48 08 E8 ?? ?? ?? ?? 90 0F 10 45 B8 0F 10 4D C8", 0xB3E535, 4},
 };
 static_assert(sizeof(Client) == std::size(kPlaces) * sizeof(void*));
 

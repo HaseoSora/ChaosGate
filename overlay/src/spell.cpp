@@ -16,7 +16,7 @@
 namespace cg::spell {
 namespace {
 
-constexpr uint32_t kEventsRva = 0x22B150;
+constexpr uint32_t kEventsRva = 0x261F90;
 constexpr const char* kEventsSig = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 98 05 00 00 48 8D AC 24 80 00 00 00 66 0F 7F BD 00 05 00 00";
 constexpr size_t kMoved = 5, kEvent = 0x110;
 

@@ -230,7 +230,7 @@ bool Rewrite(std::string& preset, std::string& why)
 namespace {
 
 // Reads a preset's size and its offset from the table of offsets, where the client picks one.
-constexpr uint32_t kPresetsRva = 0xB48C9E;
+constexpr uint32_t kPresetsRva = 0xB5E01E;
 constexpr const char* kPresets = "41 8D 45 FF 48 8D 0D ?? ?? ?? ?? 0F B6 D8 4C 8B 04 D9 48 8D 05 ?? ?? ?? ?? 48 63 14 98";
 constexpr int kFxaa = 2;
 constexpr size_t kMost = 0x10000;

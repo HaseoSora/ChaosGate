@@ -102,7 +102,7 @@ return vec4f(c.rgb * 128.0 * much, i.colour.a);
 }
 )";
 
-// The client's text from kAfterTexture to the end of its alpha test in 0.1.825a. kDrop repeats that test.
+// The client's text from kAfterTexture to the end of its alpha test. kDrop repeats that test.
 constexpr std::string_view kResult = "var o: FOut;";
 constexpr uint64_t kKnownTest = 0x6AB491463A8ACFEC;
 
@@ -497,13 +497,13 @@ void Shell(const Draw& d, const Style& style, const uint8_t* vertex, size_t coun
 
 namespace {
 
-// Where client 0.1.825a keeps the text; anywhere else costs a scan of the read-only data.
-constexpr uint32_t kTextRva = 0x376A00B;
+// Where client 0.1.825a_1 keeps the text; anywhere else costs a scan of the read-only data.
+constexpr uint32_t kTextRva = 0x3B4C4CB;
 // sameCall compares two draw records + 0xA0; their matrices are at + 0x168.
 struct Places {
     uint32_t light, lightCall, lightMany, lightManyCall, converted, build, same, sameCall, bake, step, blend;
 };
-// at: where 0.1.825a has it, looked at first. Elsewhere the pattern must match once, and the calls between the places are checked.
+// at: where 0.1.825a_1 has it, looked at first. Elsewhere the pattern must match once, and the calls between the places are checked.
 // No id: nothing but the pattern tells the place, so it is not searched for. skip: from the pattern's start to the place.
 struct Site {
     uint32_t Places::*place;
@@ -512,27 +512,27 @@ struct Site {
     const char* pattern;
 };
 constexpr Site kSites[] = {
-    {&Places::converted, nullptr, 0xB577E8, 0, "48 83 FF FD 48 8B 9D F0 00 00 00"},
-    {&Places::build, nullptr, 0xFD4A20, 0,
+    {&Places::converted, nullptr, 0xB6CB68, 0, "48 83 FF FD 48 8B 9D F0 00 00 00"},
+    {&Places::build, nullptr, 0xFF75E0, 0,
      "41 57 41 56 41 55 41 54 56 57 55 53 48 81 EC 28 01 00 00 44 0F 29 BC 24 10 01 00 00 44 0F 29 B4 24 00 01 00 00 "
      "44 0F 29 AC 24 F0 00 00 00 44 0F 29 A4 24 E0 00 00 00 66 44 0F 7F 9C 24 D0 00 00 00"},
     {&Places::bake, nullptr, 0xB1410, 0,
      "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC C8 00 00 00 48 8D AC 24 80 00 00 00 48 C7 45 40 FE FF FF FF 4C 89 CF 48 89 CE"},
-    {&Places::step, nullptr, 0x538F30, 0,
+    {&Places::step, nullptr, 0x45DC70, 0,
      "55 41 57 41 56 56 57 53 48 81 EC ?? ?? 00 00 48 8D AC 24 80 00 00 00 44 0F 29 ?? ?? ?? 00 00 44 0F 29 ?? ?? ?? 00 00 "
      "44 0F 29 ?? ?? ?? 00 00 44 0F 29 ?? ?? ?? 00 00 44 0F 29 ?? ?? ?? 00 00 44 0F 29 ?? ?? ?? 00 00 44 0F 29 ?? ?? ?? 00 00 "
      "44 0F 29 ?? ?? ?? 00 00 0F 29 BD ?? ?? 00 00 0F 29 B5 ?? ?? 00 00 48 C7 85 ?? ?? 00 00 FE FF FF FF 4C 89 CF"},
-    {&Places::blend, nullptr, 0x613CF0, 0,
+    {&Places::blend, nullptr, 0x62D850, 0,
      "56 48 81 EC ?? ?? 00 00 44 0F 29 BC 24 ?? ?? 00 00 44 0F 29 B4 24 ?? ?? 00 00 44 0F 29 AC 24 ?? ?? 00 00 44 0F 29 A4 24 ?? ?? 00 00 "
      "44 0F 29 9C 24 ?? ?? 00 00 44 0F 29 94 24 ?? ?? 00 00 44 0F 29 8C 24 ?? ?? 00 00 44 0F 29 84 24 ?? ?? 00 00 "
      "0F 29 BC 24 ?? ?? 00 00 0F 29 B4 24 ?? ?? 00 00 0F 57 C0 0F 2E C2 0F 83"},
-    {&Places::light, "cg.toon.light", 0xB57BD0, 0,
+    {&Places::light, "cg.toon.light", 0xB6CF50, 0,
      "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC E8 00 00 00 48 8D AC 24 80 00 00 00 44 0F 29 6D 50"},
-    {&Places::lightCall, "cg.toon.light.call", 0xB2FB48, 0, "E8 ?? ?? ?? ?? 90 0F 10 85 60 03 00 00 0F 29 85 80 02 00 00"},
-    {&Places::lightMany, "cg.toon.lightmany", 0xB1B480, 0, "49 89 D0 48 8B 42 30 31 D2"},
-    {&Places::lightManyCall, "cg.toon.lightmany.call", 0xB2FA61, 0, "E8 ?? ?? ?? ?? 90 0F 10 85 50 01 00 00 0F 29 85 80 02 00 00"},
-    {&Places::same, "cg.toon.same", 0xB0BC60, 0, "56 57 48 83 EC 28 0F B6 41 54"},
-    {&Places::sameCall, "cg.toon.same.call", 0xAFDEC9, 14,
+    {&Places::lightCall, "cg.toon.light.call", 0xB44898, 0, "E8 ?? ?? ?? ?? 90 0F 10 85 60 03 00 00 0F 29 85 80 02 00 00"},
+    {&Places::lightMany, "cg.toon.lightmany", 0xB2FFC0, 0, "49 89 D0 48 8B 42 30 31 D2"},
+    {&Places::lightManyCall, "cg.toon.lightmany.call", 0xB447B1, 0, "E8 ?? ?? ?? ?? 90 0F 10 85 50 01 00 00 0F 29 85 80 02 00 00"},
+    {&Places::same, "cg.toon.same", 0xB20D20, 0, "56 57 48 83 EC 28 0F B6 41 54"},
+    {&Places::sameCall, "cg.toon.same.call", 0xB12F89, 14,
      "48 8D ?? A0 00 00 00 48 8D ?? A0 00 00 00 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 0F B6"},
 };
 // The start of the function that picks a model's lights.
@@ -931,7 +931,7 @@ uint32_t Flat(uint8_t* draw, uint32_t params)
 void HookFlat(uint64_t image)
 {
     // lea r8,[rbp+4F0h]; lea r9,[rbp+0CB0h]; call the writer. rdx holds the piece, [rsp+20h] the params.
-    constexpr uint32_t kSite = 0xAFEE68;
+    constexpr uint32_t kSite = 0xB13F28;
     constexpr uint8_t kStock[7] = {0x4C, 0x8D, 0x85, 0xF0, 0x04, 0, 0};
     const uint64_t site = memory::ResolveNear("cg.toon.flat", "4C 8D 85 F0 04 00 00 4C 8D 8D B0 0C 00 00 E8 ?? ?? ?? ?? 90", kSite);
     if (!site || std::memcmp(reinterpret_cast<const void*>(site - 7), "\x48\x8D\x8D\xE0\x0A\0\0", 7) != 0) {

@@ -231,8 +231,8 @@ char* Find(char* data, size_t size, size_t& length)
 
 namespace {
 
-// Where client 0.1.825a keeps the text; anywhere else costs a scan of the read-only data.
-constexpr uint32_t kHintRva = 0x376C020;
+// Where client 0.1.825a_1 keeps the text; anywhere else costs a scan of the read-only data.
+constexpr uint32_t kHintRva = 0x3B4E4E0;
 // The HUD's shader is within this many bytes of the present shader.
 constexpr size_t kHudNear = 0x10000;
 std::atomic<bool> g_marks{false};

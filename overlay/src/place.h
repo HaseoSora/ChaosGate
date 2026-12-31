@@ -19,7 +19,7 @@ struct Spot {
 // False while the camera is not known.
 bool Find(const float* clip, Spot& spot);
 
-// The client's fixed projection at 0x143959300: 45 degrees, view depth in w. It is centred on 2048, and every draw then
+// The client's fixed projection at 0x143D3DC18: 45 degrees, view depth in w. It is centred on 2048, and every draw then
 // takes 1792 and 1824 off, so the middle of the 512x448 picture is at 256 and 224.
 constexpr float kX = 618.0386719f, kY = 721.0451050f, kMiddleX = 2048.0f - 1792.0f, kMiddleY = 2048.0f - 1824.0f;
 

@@ -255,8 +255,8 @@ const Part kParts[] = {
 struct Places {
     uint32_t text[std::size(kParts)], call, pass, weights;
 };
-// Where client 0.1.825a has them; anywhere else is searched for and must match once.
-constexpr Places kKnown = {{0x3770F70, 0x37713D0, 0x3771538, 0x37713C0, 0x3771528}, 0xB01E40, 0xB29FA0, 0xB2A7DA};
+// Where client 0.1.825a_1 has them; anywhere else is searched for and must match once.
+constexpr Places kKnown = {{0x3B53430, 0x3B53890, 0x3B539F8, 0x3B53880, 0x3B539E8}, 0xB16F00, 0xB3ECF0, 0xB3F52A};
 constexpr char kPassSig[] = "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 08 03 00 00 48 8D AC 24 80 00 00 00 44 0F 29 BD 70 02 00 00";
 constexpr char kCallSig[] = "E8 ?? ?? ?? ?? 90 48 89 FA 45 31 E4";
 constexpr char kWeightsSig[] = "C7 85 10 01 00 00 00 00 00 00 F3 0F 11 95 14 01 00 00";
