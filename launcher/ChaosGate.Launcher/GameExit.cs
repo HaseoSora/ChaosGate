@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.Eventing.Reader;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -46,8 +47,9 @@ public sealed class GameExit : IDisposable
             if (logsDir.Length > 0 && incidents.Exists && incidents.GetFiles("incident-*.log")
                     .Any(f => f.LastWriteTimeUtc >= utc && StartWatch.Trigger(f) == "PANIC"))
                 return true;
+            var since = utc.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
             var query = new EventLogQuery("Application", PathType.LogName,
-                $"*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[@SystemTime>='{utc:yyyy-MM-ddTHH:mm:ss.fffZ}']]]");
+                $"*[System[Provider[@Name='Application Error'] and EventID=1000 and TimeCreated[@SystemTime>='{since}']]]");
             using var records = new EventLogReader(query);
             while (records.ReadEvent() is { } record)
                 using (record)
