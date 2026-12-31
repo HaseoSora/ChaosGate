@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.46
+
+- Works with the Epitaph update v0.1.825a_1 and official launcher 0.1.23.
+- The game opens on the screen you pick in Game settings.
+- After a game update, a notice names the plugins that are off until they get an update.
+- After a crash, the launcher offers to start the game once without the overlay and plugins.
+- Profiles also keep your plugin settings. Overwrite an old profile once to add them.
+- The game no longer crashes at the start on DX12 while Steam's overlay is on.
+- Inkwell: flames and spells can throw shadows. Off by default. Needs Inkwell 0.9.5.
+- Inkwell: shadows fade in fog, and the sky no longer glows over things in front of it.
+- For plugin makers: `NeedsUpdate` (API level 28).
+
 ## 0.8.45.3
 
 - The start hint shows the right name of your menu key. Home was shown as Num 7.
