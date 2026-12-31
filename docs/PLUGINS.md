@@ -88,7 +88,7 @@ A level covers everything below it. A ChaosGate that does not offer the level ke
 | `25` | 0.8.39 | `RequestCelShading` |
 | `26` | 0.8.43 | `CelShadingRequest`, several keys in one `RequestTextureSwap` |
 | `27` | 0.8.43 | `OfferUpdate` |
-| `28` | 0.8.45.4 | `NeedsUpdate` |
+| `28` | 0.8.46 | `NeedsUpdate` |
 
 ## Lifecycle and threads
 
