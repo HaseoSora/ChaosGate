@@ -59,6 +59,7 @@ public static class GameLauncher
             if (extra.Length > 0)
                 psi.Arguments += " " + extra;
         }
+        ApplyDisplay(psi, install.Display);
         ApplyEnvironment(psi, install, overlay, autoLogin, layerPath, envSet, autoDx12);
 
         var lockPath = Path.Combine(clientDir, ".grunty");
@@ -125,6 +126,15 @@ public static class GameLauncher
                 p.Dispose();
         }
         return alive.Count == watched.Length ? watched : alive.ToArray();
+    }
+
+    // The screen chosen in Game settings; the official launcher passes it the same way.
+    public static void ApplyDisplay(ProcessStartInfo psi, string display)
+    {
+        if (display.Length > 0)
+            psi.Environment["REFRAGMENTED_DISPLAY"] = display;
+        else
+            psi.Environment.Remove("REFRAGMENTED_DISPLAY");
     }
 
     private static void ApplyEnvironment(ProcessStartInfo psi, GameInstall install, bool overlay, bool autoLogin, bool layerPath = false,

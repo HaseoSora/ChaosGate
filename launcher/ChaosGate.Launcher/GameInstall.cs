@@ -42,6 +42,7 @@ public sealed class GameInstall
     public string ClientVersion { get; private set; } = "";
     public string ClientSha256 { get; private set; } = "";
     public string ConnectionEndpoint { get; private set; } = "";
+    public string Display { get; private set; } = "";
     public string Backend { get; private set; } = "";
     public ClientState State { get; private set; } = ClientState.Unknown;
     public string? Problem { get; private set; }
@@ -111,6 +112,7 @@ public sealed class GameInstall
                 var iso = Str(r, "iso_directory");
                 IsoDirectory = Resolve(iso.Length == 0 ? "Iso" : iso);
                 Endpoint = Str(r, "public_endpoint");
+                Display = Str(r, "display");
                 RecordedVersion = Str(r, "public_version");
                 RecordedSha256 = Str(r, "public_sha256");
             }
