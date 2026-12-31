@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.46.1
+
+- Old profiles get your current plugin settings the next time the game starts.
+- Profiles also keep the ChaosGate theme and your custom colours.
+
 ## 0.8.46
 
 - Works with the Epitaph update v0.1.825a_1 and official launcher 0.1.23.
