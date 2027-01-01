@@ -1920,12 +1920,25 @@ public sealed class MainForm : Form
         }
         try
         {
-            Process.Start(new ProcessStartInfo(latest.FullName) { UseShellExecute = true })?.Dispose();
+            OpenText(latest.FullName);
         }
         catch (Exception ex)
         {
             Program.Log("open log: " + ex.Message);
             OpenFolder(LauncherSettings.LogDir, create: true);
+        }
+    }
+
+    // Wine has no program set for .log files.
+    public static void OpenText(string file)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(file) { UseShellExecute = true })?.Dispose();
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            Process.Start(new ProcessStartInfo("notepad.exe", "\"" + file + "\"") { UseShellExecute = false })?.Dispose();
         }
     }
 
