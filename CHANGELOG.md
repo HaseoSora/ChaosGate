@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.46.1
+## 0.8.47
 
 - Old profiles get your current plugin settings the next time the game starts.
 - Profiles also keep the ChaosGate theme and your custom colours.
@@ -8,6 +8,7 @@
 - If a missing or damaged DLL keeps the game from starting, the launcher names it.
 - The launcher log shows your Windows, Wine or Proton version.
 - View log works on Wine and Proton.
+- On a Wine version that is too old for the game, the launcher says so before it starts.
 
 ## 0.8.46
 
