@@ -41,8 +41,15 @@ Want to make one? See [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ChaosGate is made for Windows. Players use it on Linux and Mac too, but we don't test it there.
 
-- **Linux (Wine or Proton)**: Vulkan and DX12 both work. If HD Text flickers in chat on Vulkan, use DX12 or set the chat font to Type 2 or 3 in the F1 menu.
+- **Linux**: needs Proton 9 or Wine 9, or newer. Vulkan and DX12 both work. If HD Text flickers in chat on Vulkan, use DX12 or set the chat font to Type 2 or 3 in the F1 menu.
 - **Mac (CrossOver)**: use DX12. HD Text and texture packs don't work there yet.
+
+On a Steam Deck or with Steam on Linux:
+
+1. In Steam, choose Add a Non-Steam Game and pick `ChaosGate Launcher.exe`.
+2. Under Properties, Compatibility, pick Proton Experimental.
+3. Start it once. If it asks for .NET, close it, open Protontricks, pick ChaosGate and install `dotnetdesktop8`.
+4. Always start ChaosGate from Steam.
 
 For Vulkan on Linux, ChaosGate adds the Khronos Vulkan loader to your Wine prefix. It stays there, and the game uses it without ChaosGate too. To remove it, run `"ChaosGate Launcher.exe" --wine-undo` in the same prefix.
 
