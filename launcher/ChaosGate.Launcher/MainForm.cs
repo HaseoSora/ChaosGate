@@ -1370,6 +1370,8 @@ public sealed class MainForm : Form
             UpdateGameLine();
             return;
         }
+        if (ClientDlls.TooOld(WineMode.Version) && !await OldWineAsync(install.Client))
+            return;
         // An older start may still wait for its client; it must not load the overlay into this one.
         _inject?.Cancel();
         var wanted = _overlayCheck.Checked && GameLauncher.OverlayFilesPresent && install.BackendSupportsOverlay
@@ -1497,6 +1499,22 @@ public sealed class MainForm : Form
             }
         }
         UpdateGameLine();
+    }
+
+    private async Task<bool> OldWineAsync(string client)
+    {
+        SetBusy(true, _status);
+        var bad = new List<DllProblem>();
+        try { bad = await Task.Run(() => ClientDlls.Check(client)); }
+        catch (Exception ex) { Program.Log("game DLLs: " + ex.Message); }
+        finally { SetBusy(false, _status); }
+        if (bad.Count == 0)
+            return true;
+        Program.Log("game DLLs: " + string.Join("; ", bad));
+        var text = ClientDlls.Status(ClientDlls.DllNotFound, bad, WineMode.HostSystem, WineMode.Version);
+        SetStatus(text);
+        return MessageBox.Show(this, text + "\n\nStart it anyway?", "ChaosGate", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+            MessageBoxDefaultButton.Button2) == DialogResult.Yes;
     }
 
     // Null when the game still runs or the player closed it. A game started by the official launcher can't be watched.

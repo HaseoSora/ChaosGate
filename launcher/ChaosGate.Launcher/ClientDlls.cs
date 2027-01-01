@@ -19,7 +19,8 @@ public sealed record DllProblem(string Name, DllFault Fault, int Error)
 /// <summary>Names the DLL that kept the game from starting.</summary>
 public static class ClientDlls
 {
-    private const int DllNotFound = unchecked((int)0xC0000135), BadImage = unchecked((int)0xC000007B),
+    public const int DllNotFound = unchecked((int)0xC0000135);
+    private const int BadImage = unchecked((int)0xC000007B),
                       EntryNotFound = unchecked((int)0xC0000139), InitFailed = unchecked((int)0xC0000142);
 
     /// <summary>The game ended before its own code and any plugin ran.</summary>
@@ -78,7 +79,7 @@ public static class ClientDlls
     }
 
     /// <summary>What the player reads: the DLL and what helps on this system.</summary>
-    public static string Status(int code, IReadOnlyList<DllProblem> bad, string system)
+    public static string Status(int code, IReadOnlyList<DllProblem> bad, string system, string wine = "")
     {
         var what = bad.Count switch
         {
@@ -97,12 +98,15 @@ public static class ClientDlls
                                                     || b.Name.StartsWith("msvcp", StringComparison.OrdinalIgnoreCase));
         return $"The game can't start: {what}. " + system switch
         {
-            "Darwin" => "Use a newer CrossOver or Wine version.",
+            "Darwin" => TooOld(wine) ? $"Wine {wine} is too old. Use a newer CrossOver, or Wine 9 or newer." : "Use a newer CrossOver or Wine version.",
             "" when runtime => "Install the Microsoft Visual C++ runtime (x64).",
             "" => "Check for Windows updates.",
-            _ => "Use a newer Proton or Wine version.",
+            _ => TooOld(wine) ? $"Wine {wine} is too old. Use Proton 9 or Wine 9, or newer." : "Use a newer Proton or Wine version.",
         };
     }
+
+    /// <summary>Wine before 9 lacks bcryptprimitives.dll, which the game needs.</summary>
+    public static bool TooOld(string wine) => int.TryParse(wine.Split('.', '-')[0], out var major) && major < 9;
 
     // The game also looks there, ChaosGate's own folder and working folder do not count.
     private static bool OnPath(string name) =>

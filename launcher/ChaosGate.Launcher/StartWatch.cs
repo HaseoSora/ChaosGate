@@ -47,7 +47,7 @@ public static class StartWatch
         {
             found = "the game's DLLs could not be checked: " + ex.Message;
         }
-        return new(ClientDlls.Status(code, bad, WineMode.HostSystem), $"game closed after {ran.TotalSeconds:0} s: exit code {GameExit.Text(code)}, {found}");
+        return new(ClientDlls.Status(code, bad, WineMode.HostSystem, WineMode.Version), $"game closed after {ran.TotalSeconds:0} s: exit code {GameExit.Text(code)}, {found}");
     }
 
     // The game exits with 1 after its own message box and a report, with 2 on an unknown or bad option and without a word, with 101 on a panic.
