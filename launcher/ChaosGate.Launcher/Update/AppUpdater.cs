@@ -589,6 +589,7 @@ internal sealed class AppUpdater
         SaveState(state);
 
         var count = 0;
+        _log($"update {state.From} -> {state.To}: {moves.Count} files out, {r.Files.Count} in");
         try
         {
             foreach (var rel in moves.Where(m => StartRank(m) < 0))
@@ -609,6 +610,7 @@ internal sealed class AppUpdater
                 throw new IOException("installed files do not match the release");
             state.Phase = Trial;
             SaveState(state);
+            _log($"update: all files in place after {(DateTime.UtcNow - state.Started).TotalSeconds:0} s");
         }
         catch (Exception ex)
         {
@@ -702,6 +704,8 @@ internal sealed class AppUpdater
         if (FailAfterMoves >= 0 && count >= FailAfterMoves)
             throw new IOException("test failure after " + count + " moves");
 #endif
+        // Logged first: a stop in the middle shows the file it stopped at.
+        _log("update: " + Path.GetRelativePath(AppDir, to).Replace('\\', '/'));
         if (keep != null)
             SwapRetry(from, to, keep);
         else
@@ -1046,7 +1050,7 @@ internal sealed class AppUpdater
             return false;
         // The rollback copy always holds state.Previous, the version every restore goes back to.
         var target = state.Previous.Length > 0 ? state.Previous : state.From;
-        _log($"update {state.From} -> {state.To} was not finished; restoring {target}");
+        _log($"update {state.From} -> {state.To} was not finished ({state.Phase}, started {state.Started.ToLocalTime():HH:mm:ss}); restoring {target}");
         var message = state.Phase == Applying
             ? $"The update to ChaosGate {state.To} was interrupted, so ChaosGate went back to {target}."
             : $"Went back to ChaosGate {target}.";
@@ -1058,6 +1062,7 @@ internal sealed class AppUpdater
                 state.NewFiles = RecordPaths(PendingPath);
         }
         FinishRestore(state, message);
+        _log($"update: {target} is back");
         return AppReleases.Compare(CurrentVersion, target) != 0;
     }
 
