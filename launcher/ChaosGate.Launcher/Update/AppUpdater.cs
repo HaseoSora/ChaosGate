@@ -92,8 +92,8 @@ internal sealed class AppUpdater
 
     public AppUpdater(string appDir, string homeDir, string currentVersion, IReadOnlyList<string> keys, bool officialBuild, Action<string>? log = null)
     {
-        AppDir = Path.GetFullPath(appDir).TrimEnd('\\', '/');
-        HomeDir = Path.GetFullPath(homeDir).TrimEnd('\\', '/');
+        AppDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appDir));
+        HomeDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(homeDir));
         CurrentVersion = currentVersion;
         Keys = keys;
         _log = log ?? (_ => { });
