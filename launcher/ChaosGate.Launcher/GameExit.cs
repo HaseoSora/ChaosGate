@@ -34,7 +34,7 @@ public sealed class GameExit : IDisposable
     public int? Code() => WaitForSingleObject(_handle, 0) == 0 && GetExitCodeProcess(_handle, out var code) ? code : null;
 
     /// <summary>A Windows error code or a panic of the client. A normal close gives 0, ending it by force 1 or -1.</summary>
-    public static bool IsCrash(int code) => code == 101 || (code < -1 && code != ControlC);
+    public static bool IsCrash(int code) => code == 101 || (code < -1 && code != ControlC && !ClientDlls.IsLoadFailure(code));
 
     private const int ControlC = unchecked((int)0xC000013A);
 
@@ -63,7 +63,20 @@ public sealed class GameExit : IDisposable
         return false;
     }
 
-    public static string Text(int code) => code is >= 0 and < 0x10000 ? code.ToString() : $"0x{code:X8}";
+    public static string Text(int code) => (code is >= 0 and < 0x10000 ? code.ToString() : $"0x{code:X8}") + unchecked((uint)code) switch
+    {
+        101 => " (panic)",
+        0xC0000005 => " (access violation)",
+        0xC000001D => " (illegal instruction)",
+        0xC000007B => " (damaged or 32-bit DLL)",
+        0xC00000FD => " (stack overflow)",
+        0xC0000135 => " (DLL not found)",
+        0xC0000139 => " (function missing in a DLL)",
+        0xC0000142 => " (DLL failed to start)",
+        0xC0000374 => " (heap corruption)",
+        0xC0000409 => " (abort)",
+        _ => "",
+    };
 
     public void Dispose() => _handle.Dispose();
 

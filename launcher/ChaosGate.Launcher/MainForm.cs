@@ -1504,7 +1504,7 @@ public sealed class MainForm : Form
     {
         try
         {
-            var r = await StartWatch.WaitAsync(game, install.LogsDir, overlay, overlay ? Plugins.LaunchArguments() : "");
+            var r = await StartWatch.WaitAsync(game, install.LogsDir, overlay, overlay ? Plugins.LaunchArguments() : "", client: install.Client);
             if (r == null)
                 return null;
             Program.Log(r.Log);
