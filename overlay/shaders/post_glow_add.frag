@@ -20,7 +20,10 @@ void main()
 {
     vec4 c = texelFetch(copy, ivec2(gl_FragCoord.xy), 0);
     vec4 g = Light((gl_FragCoord.xy - pc.picture.xy) / 8.0);
-    vec3 light = min(g.rgb * pc.look.x * (1.0 - smoothstep(0.14, 0.42, g.a)), vec3(1.0));
+    vec3 light = g.rgb * (1.0 - smoothstep(0.14, 0.42, g.a));
+    // A lamp fills little of the blur. Lava fills much of it and would hide its dark crust.
+    float wide = max(light.r, max(light.g, light.b)) * 20.0;
+    light = min(light * pc.look.x / (1.0 + wide * wide * wide), vec3(1.0));
     float lit = c.a < 0.5 || c.a > pc.look.y || max(light.r, max(light.g, light.b)) < 0.001 ? 0.0 : 1.0;
     // A dark scene shows the steps of an 8-bit gradient.
     float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
