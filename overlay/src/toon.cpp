@@ -23,6 +23,7 @@
 #include "light.h"
 #include "log.h"
 #include "memory.h"
+#include "order.h"
 #include "place.h"
 #include "scenery.h"
 #include "shadow.h"
@@ -817,6 +818,8 @@ struct Result {
 
 void Converted(Result* r, const Lights* lights, uint32_t params, const float* matrix)
 {
+    if (const order::Cloud cloud = scenery::TakeCloud(); cloud != order::Cloud::kNone)
+        order::Made(cloud, r->indices.size);
     if (!r->vertices.size)
         return;
     if (lights && scenery::On())
@@ -1162,6 +1165,7 @@ void Install(bool vulkan)
     scenery::SetReady();
     shadow::Install(uint64_t(image));
     spell::Install(uint64_t(image));
+    order::Install();
 }
 
 #endif

@@ -2,6 +2,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "order.h"
+
 // Sunlight and coloured shade for models the client does not light: scenery, whose light is stored in its vertex colours.
 namespace cg::scenery {
 
@@ -26,6 +28,8 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
 // The client lights the pieces of a new field.
 void FieldLoaded();
 bool On();
+// The cloud layer Part was last called for on this thread, once.
+order::Cloud TakeCloud();
 // The strength set for flames and spells, 0 to 1.
 float Flames();
 void SetReady();

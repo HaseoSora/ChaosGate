@@ -645,6 +645,9 @@ void FieldLoaded()
 
 static bool Changed(uint64_t tick);
 
+static thread_local order::Cloud t_cloud = order::Cloud::kNone;
+order::Cloud TakeCloud() { return std::exchange(t_cloud, order::Cloud::kNone); }
+
 void Part(const uint8_t* mesh, const float* normals, const float* screen, const float* clip, float* colour, size_t count, uint32_t params)
 {
     // Frame copies and water draw the finished picture again. The sky is drawn without fog.
@@ -655,7 +658,9 @@ void Part(const uint8_t* mesh, const float* normals, const float* screen, const 
         if (count == 5392) {
             uint64_t at[2];
             std::memcpy(at, mesh + 0x20, sizeof at);
-            if (at[0] && at[1] == count && Hash(reinterpret_cast<const uint8_t*>(at[0]), count) == 0x402B2746)
+            const uint32_t key = at[0] && at[1] == count ? Hash(reinterpret_cast<const uint8_t*>(at[0]), count) : 0;
+            t_cloud = key == 0x402B2746 ? order::Cloud::kFloor : key == 0xF9E61BEC ? order::Cloud::kUpper : order::Cloud::kNone;
+            if (t_cloud == order::Cloud::kFloor)
                 for (size_t i = 0; i < count; i++)
                     colour[i * 4 + 3] = 640.0f;
         }
