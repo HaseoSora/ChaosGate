@@ -81,6 +81,7 @@ static class Program
         Application.ThreadException += (_, e) => Crash(e.Exception, fatal: false);
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Crash(e.ExceptionObject as Exception, fatal: true);
         ApplicationConfiguration.Initialize();
+        Log($"ChaosGate {LauncherUpdate.Version}: {HostInfo.Describe()}");
         Application.Run(new MainForm());
     }
 

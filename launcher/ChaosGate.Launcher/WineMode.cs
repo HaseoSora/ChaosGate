@@ -12,8 +12,11 @@ public static class WineMode
     private const string LayerKey = @"Software\Khronos\Vulkan\ExplicitLayers";
     private const string ManifestName = "VkLayer_chaosgate_overlay.json";
 
-    public static bool IsWine { get; } = WineVersion() != null;
-    public static string HostSystem { get; } = IsWine ? HostSysname() : "";
+    public static string Version { get; } = NtdllText("wine_get_version") ?? "";
+    public static string Build { get; } = NtdllText("wine_get_build_id") ?? "";
+    public static bool IsWine => Version.Length > 0;
+    public static string HostSystem { get; } = Host().System;
+    public static string HostRelease { get; } = Host().Release;
     public static bool OnLinux => IsWine && HostSystem.Equals("Linux", StringComparison.OrdinalIgnoreCase);
     public static bool OnMac => IsWine && HostSystem.Equals("Darwin", StringComparison.OrdinalIgnoreCase);
 
@@ -204,26 +207,24 @@ public static class WineMode
         return Convert.ToHexString(SHA256.HashData(s));
     }
 
-    private static string? WineVersion()
+    // Null on Windows, which has none of Wine's exports.
+    private static string? NtdllText(string export)
     {
-        var ntdll = GetModuleHandleW("ntdll.dll");
-        if (ntdll == IntPtr.Zero)
-            return null;
-        var f = GetProcAddress(ntdll, "wine_get_version");
-        return f == IntPtr.Zero ? null : Marshal.PtrToStringAnsi(Marshal.GetDelegateForFunctionPointer<GetVersionFn>(f)());
+        var f = GetProcAddress(GetModuleHandleW("ntdll.dll"), export);
+        return f == IntPtr.Zero ? null : Marshal.PtrToStringAnsi(Marshal.GetDelegateForFunctionPointer<GetTextFn>(f)());
     }
 
-    private static string HostSysname()
+    private static (string System, string Release) Host()
     {
         var f = GetProcAddress(GetModuleHandleW("ntdll.dll"), "wine_get_host_version");
         if (f == IntPtr.Zero)
-            return "";
-        Marshal.GetDelegateForFunctionPointer<GetHostVersionFn>(f)(out var sys, out _);
-        return Marshal.PtrToStringAnsi(sys) ?? "";
+            return ("", "");
+        Marshal.GetDelegateForFunctionPointer<GetHostVersionFn>(f)(out var system, out var release);
+        return (Marshal.PtrToStringAnsi(system) ?? "", Marshal.PtrToStringAnsi(release) ?? "");
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate IntPtr GetVersionFn();
+    private delegate IntPtr GetTextFn();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void GetHostVersionFn(out IntPtr sysname, out IntPtr release);
