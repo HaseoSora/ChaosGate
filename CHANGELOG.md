@@ -5,6 +5,9 @@
 - Old profiles get your current plugin settings the next time the game starts.
 - Profiles also keep the ChaosGate theme and your custom colours.
 - Root Town - Weather and Time works again while Inkwell is on.
+- If a missing or damaged DLL keeps the game from starting, the launcher names it.
+- The launcher log shows your Windows, Wine or Proton version.
+- View log works on Wine and Proton.
 
 ## 0.8.46
 
