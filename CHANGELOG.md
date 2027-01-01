@@ -9,6 +9,7 @@
 - The launcher log shows your Windows, Wine or Proton version.
 - View log works on Wine and Proton.
 - On a Wine version that is too old for the game, the launcher says so before it starts.
+- Updates work when ChaosGate isn't in a folder of its own, for example right in D:\. Unzip this version over the old one once.
 
 ## 0.8.46
 

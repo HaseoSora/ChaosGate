@@ -7,7 +7,7 @@ Unofficial launcher and plugins for .hack//Epitaph (.hack//fragment). It doesn't
 ## Install
 
 1. Install the [.NET 8 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/8.0).
-2. Unzip the [latest release](https://github.com/dotChaosGate/ChaosGate/releases/latest) into a new folder, not the game's folder.
+2. Unzip the [latest release](https://github.com/dotChaosGate/ChaosGate/releases/latest) into a new folder, for example `C:\ChaosGate`. Don't use the game's folder.
 3. Start `ChaosGate Launcher.exe` and press Play.
 
 In game, press Insert to open the plugin manager. If nothing opens, close the game and set the renderer to Automatic, Vulkan or DirectX 12 under Game settings. OpenGL doesn't work.
