@@ -22,6 +22,7 @@
 #include "overlay.h"
 #include "post.h"
 #include "renderer.h"
+#include "smoothfields.h"
 #include "textures.h"
 #include "textures_dx12.h"
 #include "texswap.h"
@@ -681,6 +682,13 @@ uint8_t HudLayoutInfo(HudInfo* out, uint32_t size)
     memcpy(out, &info, sizeof(info));
     return 1;
 }
+static_assert(sizeof(HudClipOverride) == sizeof(hudlayout::ClipOverride) && sizeof(HudClipOverride) == 48);
+uint8_t HudClipsSet(const HudClipOverride* items, uint32_t count, uint32_t size)
+{
+    if (size != sizeof(HudClipOverride))
+        return 0;
+    return hudlayout::SetClipOverrides(reinterpret_cast<const hudlayout::ClipOverride*>(items), count);
+}
 uint32_t HudLayoutSeenClips(HudSeen* out, uint32_t max)
 {
     return hudlayout::SeenClips(reinterpret_cast<hudlayout::Seen*>(out), max);
@@ -752,6 +760,11 @@ uint32_t TexSwapAddScaled(const TexSwapKey* k, const void* rgba, uint32_t width,
     return SwapUnavailable() ? 0 : texswap::Add(reinterpret_cast<const texswap::Key*>(k), rgba, width, height, stride, name);
 }
 uint8_t TexSwapEnable(uint32_t id, uint8_t on) { return SwapUnavailable() ? 0 : texswap::Enable(id, on); }
+// The DX12 backend doesn't rewrite live textures for new pixels yet: refused there, so a plugin keeps its other look.
+uint8_t TexSwapUpdate(uint32_t id, const void* rgba, uint32_t width, uint32_t height, uint32_t stride)
+{
+    return overlay::Dx12Mode() ? 0 : texswap::Update(id, rgba, width, height, stride);
+}
 uint8_t TexSwapInfo_(uint32_t id, TexSwapInfo* out)
 {
     return SwapUnavailable() ? 0 : texswap::GetInfo(id, reinterpret_cast<texswap::Info*>(out));
@@ -852,6 +865,10 @@ const NativeApi kTable = {
     UiPanelsBegin, UiPanelsEnd, UiPanelsSet, UiPanelsSeen,
     HudLayoutInfo,
     memory::ArmAny,
+    [](uint8_t enabled, int32_t taps, float softness) { smoothfields::SetSettings(enabled != 0, taps, softness); },
+    TexSwapUpdate,
+    HudClipsSet,
+    hudlayout::ClipOverrideHits,
 };
 
 } // namespace

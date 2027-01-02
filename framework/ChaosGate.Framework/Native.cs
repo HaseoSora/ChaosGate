@@ -198,6 +198,10 @@ internal unsafe struct NativeApi
     public delegate* unmanaged<NativePanel*, uint, uint> UiPanelsSeen;
     public delegate* unmanaged<NativeHudInfo*, uint, byte> HudLayoutInfo;
     public delegate* unmanaged<int, ulong, int*, uint*, byte> RootArmAny;
+    public delegate* unmanaged<byte, int, float, void> SmoothFieldsSet;
+    public delegate* unmanaged<uint, void*, uint, uint, uint, byte> TexSwapUpdate;
+    public delegate* unmanaged<NativeHudClip*, uint, uint, byte> HudClipsSet;
+    public delegate* unmanaged<uint> HudClipsHits;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -238,6 +242,13 @@ internal unsafe struct NativeHudGroup
     public int Left, Top, Right, Bottom;
     public uint RuleCount;
     public fixed int Rules[MaxRules * 8];
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct NativeHudClip
+{
+    public int MinLeft, MaxLeft, MinTop, MaxTop, MinRight, MaxRight, MinBottom, MaxBottom;
+    public int Left, Top, Right, Bottom;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -323,10 +334,11 @@ internal struct Vec4
 
 internal static unsafe class Native
 {
+// One more slot than 0.8.44 (SmoothFieldsSet), as the overlay's api.h.
 #if CHAOSGATE_EXT
-    public const uint ApiVersion = 34;
+    public const uint ApiVersion = 35;
 #else
-    public const uint ApiVersion = 33;
+    public const uint ApiVersion = 34;
 #endif
     public static NativeApi* Api;
     private static string? _clientVersion;

@@ -16,9 +16,8 @@ const std::vector<VkPatch>& VkList()
     static const std::vector<VkPatch> list = [] {
         std::vector<VkPatch> l;
         try {
+            // Smooth Fields no longer patches the GS shader: it twins the GS pipeline (smoothfields.cpp).
             ultrawide::AddVkPatches(l);
-            // Last: it replaces the GS fragment shader whole, Ultrawide's scene remap included.
-            smoothfields::AddVkPatches(l);
         } catch (...) {
             l.clear();
         }
@@ -175,11 +174,11 @@ uint64_t Fnv1a(const void* data, size_t size)
 bool VkWanted() { return !VkList().empty() || earlyz::Armed(); }
 bool DxWanted() { return !DxList().empty() || earlyz::Armed(); }
 
-VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShaderModuleCreateInfo* ci,
-                  const VkAllocationCallbacks* alloc, VkShaderModule* out)
+namespace {
+
+VkResult CreateVkPatched(PFN_vkCreateShaderModule next, VkDevice device, const VkShaderModuleCreateInfo* ci,
+                         const VkAllocationCallbacks* alloc, VkShaderModule* out, std::vector<uint32_t>& used)
 {
-    if (!ci || !ci->pCode || ci->codeSize % sizeof(uint32_t))
-        return next(device, ci, alloc, out);
     const auto& list = VkList();
     bool sized = false;
     for (const VkPatch& p : list)
@@ -215,7 +214,30 @@ VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShader
     Report(applied, n, r == VK_SUCCESS, long(r));
     if (early)
         earlyz::Report(r == VK_SUCCESS);
-    return r == VK_SUCCESS ? r : next(device, ci, alloc, out);
+    if (r != VK_SUCCESS)
+        return next(device, ci, alloc, out);
+    used = std::move(code);
+    return r;
+}
+
+} // namespace
+
+VkResult CreateVk(PFN_vkCreateShaderModule next, VkDevice device, const VkShaderModuleCreateInfo* ci,
+                  const VkAllocationCallbacks* alloc, VkShaderModule* out)
+{
+    if (!ci || !ci->pCode || ci->codeSize % sizeof(uint32_t))
+        return next(device, ci, alloc, out);
+    std::vector<uint32_t> used;
+    const VkResult r = CreateVkPatched(next, device, ci, alloc, out, used);
+    // Smooth Fields keeps the code each module was built from, to rebuild the GS pipeline's twin later.
+    if (r == VK_SUCCESS && out && smoothfields::HooksWanted()) {
+        const uint64_t stock = Fnv1a(ci->pCode, ci->codeSize);
+        if (used.empty())
+            smoothfields::OnShaderModuleCreated(device, *out, ci->pCode, ci->codeSize, stock, ci->codeSize);
+        else
+            smoothfields::OnShaderModuleCreated(device, *out, used.data(), used.size() * sizeof(uint32_t), stock, ci->codeSize);
+    }
+    return r;
 }
 
 HRESULT CreateDx(CreatePipelineFn next, ID3D12Device2* device, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid,

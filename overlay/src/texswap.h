@@ -41,6 +41,9 @@ State Current();
 uint32_t Add(const Key* key, const void* rgba, uint32_t width, uint32_t height, uint32_t stride, const char* name);
 void Remove(uint32_t id);
 uint8_t Enable(uint32_t id, uint8_t on);
+// New pixels for a registered entry, of the size it was registered with; textures showing it are written again at
+// the game's next submit. No log line, so it can run every frame (a video). 0 when refused.
+uint8_t Update(uint32_t id, const void* rgba, uint32_t width, uint32_t height, uint32_t stride);
 uint8_t GetInfo(uint32_t id, Info* out);
 uint8_t GetShown(uint32_t id, Shown* out);
 

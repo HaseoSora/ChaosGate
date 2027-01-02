@@ -124,6 +124,9 @@ struct Live {
     // Fields below: d->lock.
     // Entry id shown, 0 = the game's own pixels, kShownUnknown until the upload is submitted.
     uint32_t shown = kShownUnknown;
+    // The entry's artGen when the layer last wrote it; an upload's own replacement leaves 0 (written again only if the
+    // entry's pixels were ever updated).
+    uint32_t shownGen = 0;
     // Without promo: layout after the last submitted command buffer that touched the image, and its queue.
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkQueue queue = VK_NULL_HANDLE;
@@ -272,8 +275,10 @@ struct Fill {
     // Pixels at sw x sh, which CheapScale turns into tw x th: the entry's art, or the live image's game pixels.
     std::shared_ptr<const std::vector<uint8_t>> px;
     uint32_t sw = 0, sh = 0, tw = 0, th = 0;
-    // Entry id shown once written, and the game content the write was made for.
-    uint32_t id = 0;
+    // Entry id shown once written, its artGen, and the game content the write was made for.
+    uint32_t id = 0, gen = 0;
+    // Set when written: the texture showed something else before (a write of the same entry's new pixels isn't logged).
+    bool changed = false;
     uint64_t exact = 0;
     // fromGame: no staging; the HD image is blitted from the game image.
     bool hd = false, art = false, fromGame = false;
@@ -2881,7 +2886,7 @@ void Pump(Dev* d, VkQueue queue)
         };
         for (auto& lv : lives) {
             Entry* want = desired(*lv);
-            const uint32_t id = want ? want->id : 0;
+            const uint32_t id = want ? want->id : 0, gen = want ? want->artGen : 0;
             VkImage target = VK_NULL_HANDLE;
             VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
             bool gaveUp = false, writable = false, hd = false, noOrig = false, fromGame = false, note = false;
@@ -2890,7 +2895,7 @@ void Pump(Dev* d, VkQueue queue)
             {
                 std::lock_guard<std::mutex> lk(d->lock);
                 auto li = d->lives.find(lv->game);
-                if (li == d->lives.end() || li->second != lv || lv->failed || lv->shown == id)
+                if (li == d->lives.end() || li->second != lv || lv->failed || (lv->shown == id && lv->shownGen == gen))
                     continue;
                 if (lv->promo && (!lv->promo->active || !lv->promo->hd)) {
                     lv->failed = true;
@@ -2928,6 +2933,7 @@ void Pump(Dev* d, VkQueue queue)
             Fill f;
             f.live = lv;
             f.id = id;
+            f.gen = gen;
             f.exact = lv->exact;
             f.tw = tw;
             f.th = th;
@@ -3198,7 +3204,9 @@ void Pump(Dev* d, VkQueue queue)
         std::lock_guard<std::mutex> lk(d->lock);
         for (auto& w : work) {
             Fill& f = d->fills[w.fill];
+            f.changed = f.live->shown != f.id;
             f.live->shown = f.id;
+            f.live->shownGen = f.gen;
             f.live->inflight++;
             f.live->waits = 0;
             f.live->filling = false;
@@ -3207,7 +3215,7 @@ void Pump(Dev* d, VkQueue queue)
     for (auto& w : work) {
         Fill& f = d->fills[w.fill];
         g_liveWrites++;
-        if (g_swapLogs.fetch_add(1) < kMaxSwapLogs)
+        if (f.changed && g_swapLogs.fetch_add(1) < kMaxSwapLogs)
             Log("texswap: live change of %p (%ux%u): shows %s%s at %s", (void*)f.live->game, f.live->w, f.live->h,
                 f.id ? "id " : "the game's pixels", f.id ? std::to_string(f.id).c_str() : "", f.hd ? "HD" : "the texture's size");
         f.live.reset();
@@ -3838,6 +3846,7 @@ void ApplyRecs(Dev* d, VkQueue queue, VkCommandBuffer cmd)
         // A write Pump queued before this batch may be overwritten by it; the next submit reconciles.
         if ((r.what & kRecShown) && lv.shown != r.shown) {
             lv.shown = r.shown;
+            lv.shownGen = 0;
             ListWaitLocked(d, r.live, kListSubmit);
         }
     }

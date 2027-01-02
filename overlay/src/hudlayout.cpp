@@ -31,8 +31,8 @@ struct Layout {
     bool moved[kMaxGroups];
 };
 
-// Off in this release; overlay.ini [hudlayout] enabled is ignored.
-constexpr bool kAvailable = false;
+// On: plugins with API level 23 can move the HUD.
+constexpr bool kAvailable = true;
 // Readers take a snapshot pointer and use it for one call; a writer fills the next slot. A reader would have to stay
 // inside one call across seven layout changes to see a slot rewritten.
 constexpr uint32_t kSlots = 8;
@@ -51,8 +51,19 @@ std::atomic<int8_t> g_groupSide[kMaxGroups];
 std::atomic<uint64_t> g_discoverUntil{0};
 
 // Hook fast path. Bit 0: the layout has groups. Bit 1: clip discovery is on. Bit 2: a cleared layout is still put back
-// in lists recorded before it. The rest counts each time all were off and one turned on, so older tracks are dropped.
-constexpr uint32_t kGroupsLive = 1, kDiscoverLive = 2, kDrainLive = 4, kLiveBits = 7, kEpochStep = 8;
+// in lists recorded before it. Bit 3: clip overrides are set. The rest counts each time all were off and one turned
+// on, so older tracks are dropped.
+constexpr uint32_t kGroupsLive = 1, kDiscoverLive = 2, kDrainLive = 4, kClipsLive = 8, kLiveBits = 15, kEpochStep = 16;
+
+// Clip overrides, published like the layout: a writer fills the next slot.
+struct Clips {
+    uint32_t count = 0;
+    ClipOverride items[kMaxClipOverrides];
+};
+Clips g_clipSets[kSlots];
+std::atomic<const Clips*> g_clips{&g_clipSets[0]};
+uint32_t g_nextClips = 1;
+std::atomic<uint32_t> g_clipHits{0};
 std::atomic<uint32_t> g_live{0};
 std::atomic<uint64_t> g_drainUntil{0};
 constexpr uint64_t kDrainMs = 500;
@@ -353,6 +364,30 @@ bool Set(const Group* groups, uint32_t count)
     return true;
 }
 
+bool SetClipOverrides(const ClipOverride* items, uint32_t count)
+{
+    if (!Enabled() || count > kMaxClipOverrides || (count && !items))
+        return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const ClipOverride& c = items[i];
+        if (c.right <= c.left || c.bottom <= c.top || !InRange(c.left, kHudWidth) || !InRange(c.right, kHudWidth) ||
+            !InRange(c.top, kHudHeight) || !InRange(c.bottom, kHudHeight))
+            return false;
+    }
+    std::lock_guard lock(g_writeLock);
+    Clips& c = g_clipSets[g_nextClips];
+    g_nextClips = (g_nextClips + 1) % kSlots;
+    c.count = count;
+    for (uint32_t i = 0; i < count; ++i)
+        c.items[i] = items[i];
+    g_clips.store(&c, std::memory_order_release);
+    g_clipHits.store(0, std::memory_order_relaxed);
+    SetLive(kClipsLive, count != 0);
+    return true;
+}
+
+uint32_t ClipOverrideHits() { return g_clipHits.load(std::memory_order_relaxed); }
+
 uint32_t SeenGroups()
 {
     const uint64_t now = GetTickCount64();
@@ -445,12 +480,31 @@ bool OnScissor(const void* list, int32_t left, int32_t top, int32_t right, int32
     const Layout* l = g_layout.load(std::memory_order_acquire);
     const bool discovering = (live & kDiscoverLive) != 0;
     Track* t = FindTrack(list, live);
-    // With groups set but none moved, only which groups are drawn is noted, for the editor.
-    if (!l->count && !discovering)
-        return t && t->hud && t->haveGame && Restore(t, t->game, out);
     const float unit = t && t->hud ? t->unit : 1;
     const auto hud = [unit](int32_t v) { return int32_t(std::lround(v / unit)); };
     const int32_t hl = hud(left), ht = hud(top), hr = hud(right), hb = hud(bottom);
+    // A clip override: the game's viewport (put back if a group had moved it), the override's rect.
+    if ((live & kClipsLive) && t && t->hud && t->haveGame) {
+        const Clips* c = g_clips.load(std::memory_order_acquire);
+        for (uint32_t i = 0; i < c->count; ++i) {
+            if (!Matches(c->items[i].match, hl, ht, hr, hb))
+                continue;
+            g_clipHits.fetch_add(1, std::memory_order_relaxed);
+            if (live & kDiscoverLive)
+                Record(hl, ht, hr, hb, -1);
+            Restore(t, t->game, out);
+            const ClipOverride& o = c->items[i];
+            out.remap = true;
+            out.left = Edge(std::floor(o.left * unit));
+            out.top = Edge(std::floor(o.top * unit));
+            out.right = std::max(out.left, Edge(std::ceil(o.right * unit)));
+            out.bottom = std::max(out.top, Edge(std::ceil(o.bottom * unit)));
+            return true;
+        }
+    }
+    // With groups set but none moved, only which groups are drawn is noted, for the editor.
+    if (!l->count && !discovering)
+        return t && t->hud && t->haveGame && Restore(t, t->game, out);
     const int group = FindGroup(*l, hl, ht, hr, hb);
     if (group >= 0) {
         g_groupSeen[group].store(GetTickCount64(), std::memory_order_relaxed);

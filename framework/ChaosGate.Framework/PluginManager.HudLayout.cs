@@ -11,7 +11,7 @@ internal static partial class PluginManager
 {
     // What the overlay read from overlay.ini at this game start, and what the next start will read.
     // Matches kAvailable in overlay/src/hudlayout.cpp.
-    private const bool HudLayoutAvailable = false;
+    private const bool HudLayoutAvailable = true;
     private static bool _hlNow, _hlNext, _hlKnown;
     private static string? _hlError;
     private static readonly HashSet<string> HlAsked = new(StringComparer.OrdinalIgnoreCase);
