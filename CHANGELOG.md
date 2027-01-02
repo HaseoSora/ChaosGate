@@ -1,5 +1,11 @@
 # Changelog
 
+## Next
+
+- Plugins can move, resize and hide parts of the game's own HUD, by XeroOmega. HUD Layout Editor works without the Core Pack.
+- Smooth Fields, also by XeroOmega, works without the Core Pack too. It calms the flicker in the blurred distance. Vulkan only.
+- For plugin makers: `TextureSwap.Update` and `HudLayout.SetClipOverrides` (API level 29).
+
 ## 0.8.47
 
 - Old profiles get your current plugin settings the next time the game starts.
