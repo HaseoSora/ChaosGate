@@ -538,6 +538,37 @@ bool OnUltrawideScissor(int backend, const void* list, int32_t left, int32_t top
     const uint32_t live = Live();
     const Layout* l = g_layout.load(std::memory_order_acquire);
     const bool discovering = (live & kDiscoverLive) != 0;
+    if (live & kClipsLive) {
+        const Clips* c = g_clips.load(std::memory_order_acquire);
+        int clipSide = 0;
+        Wide w;
+        for (uint32_t i = 0; i < c->count; ++i) {
+            const ClipOverride& o = c->items[i];
+            if (!Matches(o.match, left, top, right, bottom))
+                continue;
+            w.on = ultrawide::HudSide(list, clipSide) && ultrawide::HudGeometry(ultrawide::Backend(backend), w.k, w.hudOffset);
+            if (!w.on)
+                break;
+            g_clipHits.fetch_add(1, std::memory_order_relaxed);
+            if (discovering)
+                Record(left, top, right, bottom, -1);
+            // ultrawide's own viewport for this side, or the one a moved group left behind.
+            Track* t = FindTrack(list, live);
+            if (uw.setViewport) {
+                if (t)
+                    t->applied = Transform{};
+            } else {
+                Restore(t, {float(clipSide * w.hudOffset), baseY, float(kHudWidth), baseHeight, 0, 1}, out);
+            }
+            const double base = w.hudOffset * (1 + clipSide);
+            out.remap = true;
+            out.left = Edge(std::floor(o.left * double(w.k) + base));
+            out.top = Edge(float(o.top));
+            out.right = std::max(out.left, Edge(std::ceil(o.right * double(w.k) + base)));
+            out.bottom = std::max(out.top, Edge(float(o.bottom)));
+            return true;
+        }
+    }
     if (!l->count && !discovering) {
         Track* t = FindTrack(list, live);
         if (uw.setViewport && t)
