@@ -53,6 +53,10 @@ public readonly record struct DrawnPanel(string Key, Vector2 Pos, Vector2 Size, 
     public string Window => Key[(Key.IndexOf('/') + 1)..];
 }
 
+/// <summary>A HUD clip rect drawn with another rect instead: what is drawn with it stays where it is, only where it is cut
+/// off changes (e.g. character select's character box opened to the whole picture).</summary>
+public readonly record struct HudClipOverride(HudClipRule Match, HudRect Clip);
+
 /// <summary>A clip rect the game drew its HUD with recently, for finding parts that no group covers yet.</summary>
 public readonly record struct HudClip(HudRect Rect, uint Hits, int Group);
 
@@ -135,8 +139,47 @@ public static unsafe class HudLayout
                 ClearLocked();
             if (_panelOwner == caller)
                 ClearPanelsLocked();
+            if (_clipsOwner == caller)
+                ClearClipsLocked();
         }
     }
+
+    /// <summary>Replaces the clip overrides, from the next frame (up to 8; an empty list clears them). A HUD scissor that
+    /// matches an item's rule is set to the item's rect, the viewport left as the game set it. Independent of the layout
+    /// and its owner (groups still move the other clips); the first plugin to set overrides owns them until it clears
+    /// them or unloads. Vulkan only. False when another plugin owns them, this ChaosGate has none, or the overlay refused
+    /// them (HUD layout off in overlay.ini).</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static bool SetClipOverrides(IReadOnlyList<HudClipOverride> items)
+    {
+        var caller = AssemblyLoadContext.GetLoadContext(Assembly.GetCallingAssembly()) as PluginLoadContext;
+        if (Native.Api == null || Native.Api->HudClipsSet == null || items.Count > 8)
+            return false;
+        var native = new NativeHudClip[items.Count];
+        for (var i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            ref var n = ref native[i];
+            (n.MinLeft, n.MaxLeft, n.MinTop, n.MaxTop) = (item.Match.MinLeft, item.Match.MaxLeft, item.Match.MinTop, item.Match.MaxTop);
+            (n.MinRight, n.MaxRight, n.MinBottom, n.MaxBottom) = (item.Match.MinRight, item.Match.MaxRight, item.Match.MinBottom, item.Match.MaxBottom);
+            (n.Left, n.Top, n.Right, n.Bottom) = (item.Clip.Left, item.Clip.Top, item.Clip.Right, item.Clip.Bottom);
+        }
+        lock (Lock)
+        {
+            if (caller is { Released: true } || (_clipsOwner != null && _clipsOwner != caller))
+                return false;
+            byte ok;
+            fixed (NativeHudClip* p = native)
+                ok = Native.Api->HudClipsSet(p, (uint)native.Length, (uint)sizeof(NativeHudClip));
+            if (ok == 0)
+                return false;
+            _clipsOwner = native.Length == 0 ? null : caller;
+            return true;
+        }
+    }
+
+    /// <summary>How many scissors the current clip overrides replaced since they were set (0 without them).</summary>
+    public static uint ClipOverrideHits => Native.Api == null || Native.Api->HudClipsHits == null ? 0 : Native.Api->HudClipsHits();
 
     public static HudLayoutStatus Status
     {
@@ -270,6 +313,14 @@ public static unsafe class HudLayout
     }
 
     private static PluginLoadContext? _panelOwner;
+    private static PluginLoadContext? _clipsOwner;
+
+    private static void ClearClipsLocked()
+    {
+        _clipsOwner = null;
+        if (Native.Api != null && Native.Api->HudClipsSet != null)
+            Native.Api->HudClipsSet(null, 0, (uint)sizeof(NativeHudClip));
+    }
 
     private static void ClearLocked()
     {
@@ -293,6 +344,8 @@ public static unsafe class HudLayout
                 ClearLocked();
             if (_panelOwner == alc)
                 ClearPanelsLocked();
+            if (_clipsOwner == alc)
+                ClearClipsLocked();
         }
     }
 }

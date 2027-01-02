@@ -5,10 +5,11 @@
 // Strings are NUL-terminated UTF-8. bool is uint8_t. Colours are RGBA floats in sRGB.
 namespace cg::api {
 
+// One more slot than 0.8.44 (smoothFieldsSet), so an older framework refuses this overlay and the other way round.
 #ifdef CG_EXT
-constexpr uint32_t kApiVersion = 34;
+constexpr uint32_t kApiVersion = 35;
 #else
-constexpr uint32_t kApiVersion = 33;
+constexpr uint32_t kApiVersion = 34;
 #endif
 
 constexpr int32_t kMaxPolyPoints = 1024;
@@ -66,6 +67,8 @@ struct HudGroup {
     HudRule rules[16];
 };
 struct HudSeen { int32_t left, top, right, bottom; uint32_t hits; int32_t group; };
+// Mirrors hudlayout::ClipOverride.
+struct HudClipOverride { HudRule match; int32_t left, top, right, bottom; };
 
 // Panel layout: a plugin window (or a plugin's foreground drawing, window "#overlay") is keyed "<plugin>/<window>".
 struct UiPanelMove { char key[128]; float offsetX, offsetY, scale; uint32_t flags; };
@@ -326,6 +329,18 @@ struct NativeApi {
     // Arms a root on any free slot, by entry hook where the address allows it (memory.h ArmAny). *slot is the slot for
     // rootLatest and rootDisarm; reasons as in rootArmEx.
     uint8_t (*rootArmAny)(int32_t preferred, uint64_t address, int32_t* slot, uint32_t* reason);
+    // Smooth Fields live settings: on/off, taps 2 to 8, softness 0 or 1 to 3. The pipeline hooks are always in, so
+    // this applies at any time.
+    void (*smoothFieldsSet)(uint8_t enabled, int32_t taps, float softness);
+    // New pixels for a swap, at the size it was registered with (texswap::Update): textures showing it are written again
+    // at the game's next submit, without a log line, so it can run every frame. 0 when refused. Vulkan only for now.
+    uint8_t (*texSwapUpdate)(uint32_t id, const void* rgba, uint32_t width, uint32_t height, uint32_t stride);
+    // HUD clip overrides (hudlayout::SetClipOverrides): a HUD scissor matching an item's rule is set to its rect, the
+    // viewport left as the game set it. Count 0 clears; independent of the layout's owner. 0 when refused (bad item
+    // size, count > 8, hudlayout off). Vulkan only.
+    uint8_t (*hudClipsSet)(const HudClipOverride* items, uint32_t count, uint32_t itemSize);
+    // Scissors the current overrides replaced since they were set.
+    uint32_t (*hudClipsHits)();
 };
 
 // Filled in by the framework's Initialize.

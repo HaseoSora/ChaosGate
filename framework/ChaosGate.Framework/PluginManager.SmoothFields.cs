@@ -11,7 +11,7 @@ internal static partial class PluginManager
 {
     // What the overlay read from overlay.ini at this game start, and what the next start will read.
     // Matches kAvailable in overlay/src/smoothfields.cpp.
-    private const bool SmoothFieldsAvailable = false;
+    private const bool SmoothFieldsAvailable = true;
     private static bool _sfNow, _sfNext, _sfKnown;
     private static string? _sfError;
     private static readonly HashSet<string> SfAsked = new(StringComparer.OrdinalIgnoreCase);
@@ -35,7 +35,11 @@ internal static partial class PluginManager
             SfAsked.Add(name);
         var had = State.SmoothFields.Contains(name, StringComparer.OrdinalIgnoreCase);
         if (wanted == had && _sfKnown && _sfError == null)
+        {
+            // A plugin asks again after writing its settings, so they reach the overlay live.
+            PushSmoothFieldsLive(_sfNext);
             return _sfNext;
+        }
         if (wanted != had)
         {
             State.SmoothFields.RemoveAll(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
@@ -46,8 +50,24 @@ internal static partial class PluginManager
         return SyncSmoothFields();
     }
 
+    // The overlay's pipeline hooks are in when a plugin asked at this start (overlay.ini enabled=1), and then on, off
+    // and settings apply live (the overlay and this framework ship together; the API version check refuses any other pair).
+    private static unsafe bool SmoothFieldsLive => SmoothFieldsAvailable && _sfNow && Native.Api != null && Native.Api->SmoothFieldsSet != null;
+
+    // Render thread. Sends on/off and overlay.ini [smoothfields] taps and softness to the overlay.
+    private static unsafe void PushSmoothFieldsLive(bool on)
+    {
+        if (!SmoothFieldsLive)
+            return;
+        var (taps, softness) = OverlayIni.SmoothFieldsTuning(OverlayIniPath);
+        Native.Api->SmoothFieldsSet(on ? (byte)1 : (byte)0, taps, softness);
+    }
+
     public static string? SmoothFieldsRestart(PluginEntry e)
     {
+        // Neither off nor on again needs a restart while the hooks are in.
+        if (SmoothFieldsLive)
+            return null;
         if (e.Installed == null || _sfNext == _sfNow)
             return null;
         var requested = State.SmoothFields.Contains(e.InternalName, StringComparer.OrdinalIgnoreCase);
@@ -63,6 +83,7 @@ internal static partial class PluginManager
         try
         {
             var changed = OverlayIni.SyncSmoothFields(OverlayIniPath, wanted);
+            PushSmoothFieldsLive(wanted);
             if (changed || (_sfKnown ? wanted != _sfNext : wanted))
                 Host.Log($"smooth fields {(wanted ? "on" : "off")} from the next game start");
             if (wanted != _sfNext)
@@ -88,6 +109,18 @@ internal static partial class OverlayIni
     public const string SmoothFieldsSection = "smoothfields";
 
     public static bool SmoothFields(string path) => GetPrivateProfileIntW(SmoothFieldsSection, "enabled", 0, path) == 1;
+
+    // taps= (default 4) and softness= (default 1), as the plugin wrote them.
+    public static (int Taps, float Softness) SmoothFieldsTuning(string path)
+    {
+        var taps = (int)GetPrivateProfileIntW(SmoothFieldsSection, "taps", 4, path);
+        var buffer = new char[32];
+        var n = GetPrivateProfileStringW(SmoothFieldsSection, "softness", "1", buffer, (uint)buffer.Length, path);
+        if (!float.TryParse(new string(buffer, 0, (int)n), System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var softness))
+            softness = 1f;
+        return (taps, softness);
+    }
 
     // True when the file changed. Throws IOException when it cannot be written.
     public static bool SyncSmoothFields(string path, bool on)

@@ -94,6 +94,8 @@ std::atomic<uint32_t> g_readFaults{0};
 // Lock order: g_regLock, then one of g_cache.lock, g_queue.lock and g_open.lock. Pack::fileLock is held alone.
 // All outlive static destruction, as the worker may still run then.
 uint64_t ArtKey(uint32_t id, uint32_t w, uint32_t h) { return (uint64_t(id) << 32) | (uint64_t(w) << 16) | h; }
+// With the entry's pixel generation folded in, so art scaled before an Update is never shown after it.
+uint64_t ArtKey(const Entry& e, uint32_t w, uint32_t h) { return ArtKey(e.id, w, h) ^ (uint64_t(e.artGen) * 0x9E3779B97F4A7C15ull); }
 
 using Pixels = std::shared_ptr<const std::vector<uint8_t>>;
 
@@ -592,7 +594,7 @@ void Enqueue(const Entry& e, uint32_t w, uint32_t h)
         return;
     Request r;
     r.pack = pack;
-    r.key = ArtKey(e.id, w, h);
+    r.key = ArtKey(e, w, h);
     r.row = e.streamRow;
     r.artW = e.artW;
     r.artH = e.artH;
@@ -607,7 +609,7 @@ void EnqueueScale(const Entry& e, uint32_t w, uint32_t h)
 {
     Request r;
     r.kind = Kind::Scale;
-    r.key = ArtKey(e.id, w, h);
+    r.key = ArtKey(e, w, h);
     r.art = e.rgba;
     r.artW = e.artW;
     r.artH = e.artH;
@@ -646,7 +648,7 @@ Pixels StreamPixels(const Entry& e, uint32_t w, uint32_t h)
         return nullptr;
     {
         std::lock_guard<std::mutex> lk(g_cache.lock);
-        auto it = g_cache.byKey.find(ArtKey(e.id, w, h));
+        auto it = g_cache.byKey.find(ArtKey(e, w, h));
         if (it != g_cache.byKey.end()) {
             g_cache.lru.splice(g_cache.lru.begin(), g_cache.lru, it->second);
             g_hits++;
@@ -922,7 +924,7 @@ ArtState LiveArt(const Entry& e, uint32_t w, uint32_t h, ArtSrc* src)
         src->h = e.artH;
         return ArtState::Ready;
     }
-    const uint64_t key = ArtKey(e.id, w, h);
+    const uint64_t key = ArtKey(e, w, h);
     {
         std::lock_guard<std::mutex> lk(g_cache.lock);
         if (g_cache.scaleFailed.count(key))

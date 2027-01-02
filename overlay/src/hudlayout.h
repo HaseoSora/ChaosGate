@@ -48,6 +48,19 @@ uint8_t State();
 // Any thread. Replaces the whole layout; count 0 clears it. False when refused (bad input or not State 1).
 bool Set(const Group* groups, uint32_t count);
 
+// A clip override: a HUD scissor matching the rule is set to the rect instead (HUD units), the viewport left as the
+// game set it, so what is drawn stays where it is and only its clip changes (character select's character box opened
+// to the picture). Independent of the layout and its owner; checked before the groups.
+constexpr uint32_t kMaxClipOverrides = 8;
+struct ClipOverride {
+    Rule match;
+    int32_t left, top, right, bottom;
+};
+// Any thread. Replaces the overrides; count 0 clears them. False when refused (bad input or hudlayout off).
+bool SetClipOverrides(const ClipOverride* items, uint32_t count);
+// Scissors the current overrides replaced since they were set.
+uint32_t ClipOverrideHits();
+
 // Groups seen drawn in the last half second, one bit each.
 uint32_t SeenGroups();
 // Any thread. Copies up to max recently drawn HUD clips, most drawn first; returns how many.

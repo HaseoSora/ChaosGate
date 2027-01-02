@@ -176,6 +176,24 @@ public sealed unsafe partial class TextureSwap : IDisposable
         }
     }
 
+    /// <summary>New straight-alpha RGBA pixels for this swap, width x height as it was registered with (the texture's
+    /// size or its HD size). Textures showing it change at the game's next frame, without a log line, so it can run
+    /// every frame (a video). False when refused: another size, a texture pack row, swap unavailable, or the DX12
+    /// renderer (not supported there yet). Plugins that also run on older ChaosGate builds should find this method by
+    /// reflection.</summary>
+    public bool Update(ReadOnlySpan<byte> rgba, int width, int height, int stride = 0)
+    {
+        var id = _id;
+        if (id == 0 || width <= 0 || height <= 0 || stride < 0 || Native.Api == null || Native.Api->TexSwapUpdate == null)
+            return false;
+        var row = width * 4;
+        var pitch = stride == 0 ? row : stride;
+        if (pitch < row || (long)pitch * (height - 1) + row > rgba.Length)
+            return false;
+        fixed (byte* p = rgba)
+            return Native.Api->TexSwapUpdate(id, p, (uint)width, (uint)height, (uint)stride) != 0;
+    }
+
     /// <summary>How many uploads were replaced so far.</summary>
     public long Hits => (long)Info().Hits;
 

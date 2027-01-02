@@ -911,6 +911,41 @@ void Remove(uint32_t id)
     }
 }
 
+uint8_t Update(uint32_t id, const void* rgba, uint32_t width, uint32_t height, uint32_t stride)
+{
+    if (g_backendFailed.load() || !rgba || width == 0 || height == 0 || width > kMaxSide || height > kMaxSide)
+        return 0;
+    const size_t row = size_t(width) * 4;
+    if (stride != 0 && stride < row)
+        return 0;
+    const size_t pitch = stride ? stride : row, bytes = row * height;
+    // Copied before the registry lock: a frame of HD art is megabytes, and uploads wait on the lock.
+    std::shared_ptr<std::vector<uint8_t>> px;
+    try {
+        px = std::make_shared<std::vector<uint8_t>>(bytes);
+    } catch (...) {
+        return 0;
+    }
+    for (uint32_t y = 0; y < height; ++y)
+        memcpy(px->data() + y * row, static_cast<const uint8_t*>(rgba) + y * pitch, row);
+    std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
+    if (!LockRegistry(lk))
+        return 0;
+    for (auto& e : g_entries) {
+        if (e->id != id)
+            continue;
+        // Same size as registered (so the memory count and the HD factor stay); texture pack rows have no pixels here.
+        if (IsStream(*e) || !e->rgba || e->artW != width || e->artH != height)
+            return 0;
+        // Fills and the pack worker hold the old pixels by their shared pointer; they finish with those.
+        e->rgba = std::move(px);
+        e->artGen++;
+        g_regGen++;
+        return 1;
+    }
+    return 0;
+}
+
 uint8_t Enable(uint32_t id, uint8_t on)
 {
     std::unique_lock<std::mutex> lk(g_regLock, std::defer_lock);
