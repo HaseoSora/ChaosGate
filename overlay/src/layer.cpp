@@ -1327,7 +1327,7 @@ VKAPI_ATTR void VKAPI_CALL CG_CmdSetScissor(VkCommandBuffer cmd, uint32_t first,
     // so a clip goes in converted to that space (as ultrawide's own matching does) and what comes back is converted to
     // the game's scale again.
     bool matched = false;
-    if (hud.scale >= 1 && hud.scale <= 16) {
+    if (cg::hudlayout::Enabled() && hud.scale >= 1 && hud.scale <= 16) {
         const double toHud = 8.0 / hud.scale, toGame = hud.scale / 8.0;
         auto in = [&](int32_t x) { return int32_t(std::lround(x * toHud)); };
         const cg::hudlayout::UltrawideIn uw8{hud.setViewport, hud.remap, in(hud.left), in(hud.right)};
