@@ -3,11 +3,8 @@
 #include <cstdint>
 #include <vulkan/vulkan.h>
 
-// Smooth Fields: the game's small copies of the frame (the blurred distance in fields) read the frame averaged over
-// each copy texel instead of at one spot. The stock GS pipeline is kept and a smoothed twin is built beside it; the
-// twin is bound in its place at draw time and rebuilt when a setting changes, so settings apply live.
-// The hooks are always in; overlay.ini [smoothfields] enabled=1 at game start only sets the first
-// on/off. On, off and settings are live.
+// The game's small copies of the frame read it averaged over each copy texel: a smoothed twin of the GS pipeline is bound
+// at draw time. The hooks need overlay.ini [smoothfields] enabled=1 at game start; on, off and settings are live then.
 namespace cg::smoothfields {
 
 // Whether the pipeline hooks are wanted for this game start (read once).

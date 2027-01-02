@@ -85,7 +85,7 @@ internal static partial class PluginManager
             var changed = OverlayIni.SyncSmoothFields(OverlayIniPath, wanted);
             PushSmoothFieldsLive(wanted);
             if (changed || (_sfKnown ? wanted != _sfNext : wanted))
-                Host.Log($"smooth fields {(wanted ? "on" : "off")} from the next game start");
+                Host.Log($"smooth fields {(wanted ? "on" : "off")}{(SmoothFieldsLive ? "" : " from the next game start")}");
             if (wanted != _sfNext)
                 StatusChanged();
             _sfNext = wanted;
