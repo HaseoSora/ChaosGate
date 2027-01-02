@@ -144,11 +144,8 @@ public static unsafe class HudLayout
         }
     }
 
-    /// <summary>Replaces the clip overrides, from the next frame (up to 8; an empty list clears them). A HUD scissor that
-    /// matches an item's rule is set to the item's rect, the viewport left as the game set it. Independent of the layout
-    /// and its owner (groups still move the other clips); the first plugin to set overrides owns them until it clears
-    /// them or unloads. Vulkan only. False when another plugin owns them, this ChaosGate has none, or the overlay refused
-    /// them (HUD layout off in overlay.ini).</summary>
+    /// <summary>Replaces the clip overrides, up to 8, from the next frame (API level 29). A HUD part whose clip rect matches
+    /// is cut at the item's rect and stays where it is. One plugin owns them. False when refused.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static bool SetClipOverrides(IReadOnlyList<HudClipOverride> items)
     {

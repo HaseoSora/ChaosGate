@@ -176,11 +176,8 @@ public sealed unsafe partial class TextureSwap : IDisposable
         }
     }
 
-    /// <summary>New straight-alpha RGBA pixels for this swap, width x height as it was registered with (the texture's
-    /// size or its HD size). Textures showing it change at the game's next frame, without a log line, so it can run
-    /// every frame (a video). False when refused: another size, a texture pack row, swap unavailable, or the DX12
-    /// renderer (not supported there yet). Plugins that also run on older ChaosGate builds should find this method by
-    /// reflection.</summary>
+    /// <summary>New straight-alpha RGBA pixels at the size the swap was registered with, shown from the game's next frame
+    /// (API level 29). Vulkan only. False when refused: another size, a texture pack row or no swap.</summary>
     public bool Update(ReadOnlySpan<byte> rgba, int width, int height, int stride = 0)
     {
         var id = _id;
