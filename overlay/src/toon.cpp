@@ -177,7 +177,8 @@ bool Rewrite(char* text, size_t size, std::string& why, bool wide)
         out.insert(out.find(pos) + pos.size(), R"(
 let x = v.clip.x;
 let y = v.clip.y;
-let chat = v.colour.b >= v.colour.r && v.colour.b >= v.colour.g && v.clip.w == 1.0 && all(v.uv == vec2<f32>(0.001953125)) && (v.params & 0xAFFFFFFFu) == 0u &&
+let caret = y < -0.52 && x < 0.35 && v.colour.r > v.colour.g && v.colour.g >= v.colour.b && v.colour.g > 0.0;
+let chat = (caret || (v.colour.b >= v.colour.r && v.colour.b >= v.colour.g)) && v.clip.w == 1.0 && all(v.uv == vec2<f32>(0.001953125)) && (v.params & 0xAFFFFFFFu) == 0u &&
     x > -1.0001 && x < -0.490013 && y > -0.630013 && y < -0.222013 &&
     ((y > -0.650 && (y < 0.533 || y > 0.547)) || x < -0.4739 || (x > -0.464 && x < -0.0635) || x > -0.0535 || y < -0.565013);
 o.pos.x = x * 1.000017 + select(0.0, 0.000017, chat);)");

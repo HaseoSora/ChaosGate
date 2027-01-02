@@ -372,6 +372,9 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
         0x4002b, 3, first+11, Bits(-.0535f),
         0x4002b, 3, first+18, Bits(.533f),
         0x4002b, 3, first+19, Bits(.547f),
+        0x4002b, 3, first+31, Bits(-.52f),
+        0x4002b, 3, first+32, Bits(.35f),
+        0x4002b, 3, first+41, Bits(0.f),
     };
     Put(out, guards);
     Put(out, code, functionStart, positionStore);
@@ -405,14 +408,26 @@ bool PatchWorld(std::vector<uint32_t>& code, FillBounds box)
         0x500be, 0x65, first+27, first+26, first+24,
         0x500be, 0x65, first+28, first+26, first+25,
         0x500a7, 0x65, first+29, first+27, first+28,
-        0x500a7, 0x65, first+30, first+8, first+29,
+        // The input caret inherits the channel colour. World can have
+        // R > G == B. Keep the input bounds and exclude pure red.
+        0x500b8, 0x65, first+33, 0x6f, first+31,
+        0x500b8, 0x65, first+34, 0x6e, first+32,
+        0x500a7, 0x65, first+35, first+33, first+34,
+        0x500ba, 0x65, first+36, first+24, first+25,
+        0x500be, 0x65, first+37, first+25, first+26,
+        0x500ba, 0x65, first+42, first+25, first+41,
+        0x500a7, 0x65, first+43, first+37, first+42,
+        0x500a7, 0x65, first+38, first+36, first+43,
+        0x500a7, 0x65, first+39, first+35, first+38,
+        0x500a6, 0x65, first+40, first+29, first+39,
+        0x500a7, 0x65, first+30, first+8, first+40,
     };
     Put(out,predicate);
     const auto tail=out.size();
     out.insert(out.end(),chatBackdropPosition+at,std::end(chatBackdropPosition));
     out[tail+3]=first+30;
     Put(out, code, positionStore + 3, words);
-    out[kBound] = first+31;
+    out[kBound] = first+44;
     code.swap(out);
     return true;
 }
@@ -650,6 +665,11 @@ ChatClip AdaptiveChat(int l,int y,int r,int end) {
     if(l<0 || r>4096 || y<0 || end>3584 || w<=0 || h<=0) return {};
     if(l<=32 && w>=240 && h>=64 && end>=1976 && end<3520 && w<=3376)
         return {true,kBodyLow};
+    // The editable text has a separate wide clip immediately
+    // after the channel button. Its inset and width scale with row height.
+    if(y>=1976 && h>=24 && h<=320 && l>32 && l<=640 &&
+       l>=h && l<=4*h && w>=5*h && w<=22*h && w<=3376)
+        return {true,1u<<10};
     // Short tab, channel and dropdown clips on the left.
     if((y>=832 || (l<=2200 && w>=h*1.35 && w<=h*2.95)) && h>=16 && h<=320 && w>=16 && w<=820 &&
        ((l<=32 && w>=h*.9 && w<=h*3.3) || (l>32 && w>=h*1.35 && w<=h*2.95 && l<=2200)))
